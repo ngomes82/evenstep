@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run from the Rattle Bazel workspace with engine/ mounted at ./evenstep.
+set -euo pipefail
+tests="$(cd "$(dirname "$0")" && pwd)"
+python3 -B "$tests/test_replay.py"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Ask Bazel for the launch command once, then replay in two fresh processes.
+bazel --batch run --script_path="$work/run" //evenstep:evenstep
+bash "$work/run" > "$work/first.csv"
+bash "$work/run" > "$work/second.csv"
+diff -u "$tests/replay.csv" "$work/first.csv"
+diff -u "$work/first.csv" "$work/second.csv"
+cat "$work/first.csv"
+echo "Both Evenstep runs match the reference."

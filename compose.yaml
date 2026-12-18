@@ -1,0 +1,20 @@
+services:
+  reference:
+    image: python:3.12-slim-bookworm
+    network_mode: none
+    volumes:
+      - ./tests:/tests:ro
+    command: ["python3", "-B", "/tests/test_replay.py"]
+
+  rattle:
+    profiles: [compiler]
+    platform: linux/amd64
+    build:
+      context: ./docker
+    volumes:
+      - ./engine:/opt/rattle/rattle/evenstep:ro
+      - ./tests:/tests:ro
+      - bazel-cache:/home/dev/.cache
+
+volumes:
+  bazel-cache:

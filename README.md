@@ -8,6 +8,24 @@ an AI agent can make the simulation faster while preserving the exact state
 at every tick. The long-term test is to compare a scalar CPU implementation
 with SIMD, parallel CPU and GPU versions against the same specification.
 
+## v0.2 · Signed motion
+
+The [motion module](engine/src/motion.rt) advances a point at 60 ticks per
+second. Positions and velocities use signed Q16.16. One world unit is 65,536
+raw units. Velocity is measured per second. The [scalar contract](engine/specs/Lib.antt)
+truncates `velocity / 60` toward zero each tick, then adds the displacement
+and clamps the result to the signed 32-bit range on each axis. Remainders
+are discarded, so speeds below 60 raw units per second produce no movement.
+
+Pass `x y vx vy ticks` in raw integers to print `tick,x,y` starting at tick
+zero. This example crosses the origin at tick 2.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep:evenstep -- -65536 32768 1966110 -983099 3
+```
+
+With no arguments the binary still prints the original replay.
+
 ## v0.1 · First replay
 
 A point moves by `(3, 2)` on each tick. The first step takes x past the
@@ -21,10 +39,7 @@ integer. One more step would overflow.
 | 2 | 65,540 | 4,294,967,293 |
 | 3 | 65,543 | 4,294,967,295 |
 
-This starter exercises the development environment and an integer motion
-contract. Signed fixed-point math, collisions and GPU execution are future work.
-
-### Quick CPU check
+## Quick CPU check
 
 From the repository root, run the reference tests with Docker Compose.
 
@@ -43,37 +58,29 @@ as `start + speed * tick` using arbitrary-precision integers. It compares the
 result with [replay.csv](tests/replay.csv) and checks boundary cases. Run the
 separate compiler check below to test the Rattle code itself.
 
-### Build and check Rattle
+## Build and check Rattle
 
 Use Linux on x86-64 with AVX2 and Docker Compose v2. On Windows, use Linux
-containers with WSL2. Allocate at least 32 GiB of memory to the build and
-allow extra disk space for compiler artifacts and the Bazel cache.
-[Upstream](https://github.com/anthropics/rattle/blob/main/rattle/README.md#building-from-source)
-estimates four to six hours on 12 cores for the initial compiler bootstrap.
-The build needs network access and can be quiet for long stretches.
+containers with WSL2. Compose uses the pinned Rattle Toolchain 0.1 image.
+The first Bazel build needs network access for dependencies.
 
 ```sh
-docker compose build rattle
 docker compose run --rm rattle
 ```
 
-The compiler image is separate from the engine source. After an edit, repeat
-only the second command. Compose mounts [engine/](engine) read-only as the
+Compose mounts [engine/](engine) read-only as the
 `//evenstep` package inside Rattle's Bazel workspace and retains a local cache.
 
 The [runner](tests/check-rattle.sh) checks the reference, builds with proofs
-enabled, then launches two separate processes. Both outputs must match the
-recorded CSV byte for byte. The [advance contract](engine/src/main.rt) says
-that when the sum fits in a `u32`, advancing one axis returns that exact sum.
-The contract covers arithmetic. The replay test checks the emitted trace.
+enabled and runs every replay twice. It compares the original CSV and
+[signed motion cases](tests/check_motion.py) byte for byte against the reference.
 
-The [Dockerfile](docker/Dockerfile) pins [Rattle at `3237c149`](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56).
-To test another commit, pass `--build-arg RATTLE_REV=<full SHA>` to
-`docker compose build`. To inspect the built environment, run
+To use another compiler, set `RATTLE_IMAGE` to its image name. For example,
+to bootstrap from the [Dockerfile](docker/Dockerfile) locally, run
 
 ```sh
-docker compose run --rm rattle cat /home/dev/rattle-revision
-docker compose run --rm rattle bash
+docker build -t evenstep-local ./docker
+RATTLE_IMAGE=evenstep-local docker compose run --rm rattle
 ```
 
 Use a private build cache and trusted code only. Rattle and AnTT are
@@ -81,7 +88,5 @@ Use a private build cache and trusted code only. Rattle and AnTT are
 
 ## Next experiment
 
-Define signed fixed-point coordinates, rounding and overflow behavior.
-Prove one scalar update against that definition. Then measure whether a
-faster implementation preserves the result, recording proof effort alongside
-simulation throughput.
+Compare a batched implementation with the scalar step at every tick.
+Record proof effort alongside simulation throughput.

@@ -1,0 +1,21 @@
+//! Constant velocity at 60 Hz. One world unit is 65,536 raw Q16.16 units.
+
+/// Velocity is in raw units per second. Each tick discards any remainder.
+#[total]
+pub fn advance_axis(position: i32, velocity: i32) -> i32
+    ensures { result ≡ specs.advance_axis position velocity }
+{
+    position.saturating_add(velocity / 60)
+}
+
+/// Advance both coordinates independently, even if one has saturated.
+#[total]
+pub fn step(position: (i32, i32), velocity: (i32, i32)) -> (i32, i32)
+    ensures x { result.0 ≡ specs.advance_axis position.0 velocity.0 }
+    ensures y { result.1 ≡ specs.advance_axis position.1 velocity.1 }
+{
+    (
+        advance_axis(position.0, velocity.0),
+        advance_axis(position.1, velocity.1),
+    )
+}

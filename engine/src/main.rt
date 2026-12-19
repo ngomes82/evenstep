@@ -1,3 +1,5 @@
+pub mod motion;
+
 // One tick of constant motion on a nonnegative integer axis.
 // Contracts operate on mathematical naturals, so the bound cannot wrap.
 #[total]
@@ -11,7 +13,7 @@ pub fn advance(position: u32, speed: u32) -> u32
 // Unroll the first three ticks so every call has a concrete bound.
 // The CSV rows include the initial state.
 #[unconfined]
-fn main() {
+fn first_replay() {
     let x0 = 65534u32;
     let y0 = 4294967289u32;
     let vx = 3u32;
@@ -29,4 +31,41 @@ fn main() {
     let x3 = advance(x2, vx);
     let y3 = advance(y2, vy);
     println!("3,{},{}", x3, y3);
+}
+
+#[unconfined]
+fn replay(mut position: (i32, i32), velocity: (i32, i32), ticks: u32) {
+    println!("0,{},{}", position.0, position.1);
+    for tick in 1..=ticks {
+        position = motion::step(position, velocity);
+        println!("{},{},{}", tick, position.0, position.1);
+    }
+}
+
+#[unconfined]
+fn run() -> Option<()> {
+    let mut args = std::env::args().skip(1);
+    let Some(first) = args.next() else {
+        first_replay();
+        return Some(());
+    };
+    let x = first.parse::<i32>().ok()?;
+    let y = args.next()?.parse::<i32>().ok()?;
+    let vx = args.next()?.parse::<i32>().ok()?;
+    let vy = args.next()?.parse::<i32>().ok()?;
+    let ticks = args.next()?.parse::<u32>().ok()?;
+    if args.next().is_some() {
+        return None;
+    }
+    replay((x, y), (vx, vy), ticks);
+    Some(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    if run().is_none() {
+        eprintln!("Usage: evenstep [x y vx vy ticks]");
+        return 2;
+    }
+    0
 }

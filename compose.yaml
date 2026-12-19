@@ -8,13 +8,13 @@ services:
 
   rattle:
     profiles: [compiler]
+    image: "${RATTLE_IMAGE:-ghcr.io/ngomes82/rattle-toolchain@sha256:501c5389f850cc1356c63205587d2d76e04bedc8c134a5a1dbdc0458b72d5972}"
     platform: linux/amd64
-    build:
-      context: ./docker
+    command: ["bash", "/tests/check-rattle.sh"]
     volumes:
       - ./engine:/opt/rattle/rattle/evenstep:ro
       - ./tests:/tests:ro
-      - bazel-cache:/home/dev/.cache
+      - bazel-cache:/home/ubuntu/.cache
 
 volumes:
   bazel-cache:

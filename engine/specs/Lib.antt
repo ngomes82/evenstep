@@ -1,0 +1,8 @@
+from Rattle.core.specs.Numbers.Int use quotient, saturated
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+
+-- Both arguments are raw signed Q16.16 values. Round the displacement
+-- toward zero before adding it to the position, then clamp to i32.
+abbrev pub advance_axis : ℤ → ℤ → ℤ
+advance_axis position velocity =
+    saturated 32 (position +ℤ quotient velocity (pos 60))

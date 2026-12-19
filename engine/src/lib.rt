@@ -15,5 +15,6 @@ mod scene;
 pub mod world;
 
 pub use collision::{Aabb, Body};
+pub use ccd::{CcdLimits, CcdStats};
 pub use rotation::Spin;
 pub use world::{Settings, World};

@@ -1,13 +1,40 @@
-//! Time of impact on the free-flight chord. Search time intervals in order.
-//! Only skip an interval if a fixed world axis separates the entire sweep.
+//! Time of impact along quadratic center and angular trajectories.
+//! Bound the separation over an interval on fixed or interpolated axes.
 
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
 use crate::rotation::{self, ONE, Spin, UNIT};
 
-pub(crate) const MAX_EVENTS: u32 = 64;
-const MAX_INTERVALS: u32 = 512;
+/// Per-island impact times and per-pair interval visits, respectively.
+#[derive(Drop)]
+pub struct CcdLimits {
+    pub events: u32,
+    pub intervals: u32,
+}
+
+impl CcdLimits {
+    pub fn standard() -> Self { Self { events: 64, intervals: 512 } }
+}
+
+/// Counters for the most recent step, including unsuccessful pair searches.
+#[derive(Drop)]
+pub struct CcdStats {
+    pub pairs: u64,
+    pub intervals: u64,
+    pub impacts: u64,
+    pub event_limits: u64,
+    pub search_limits: u64,
+    pub precision_limits: u64,
+    pub limited_bodies: usize,
+}
+
+impl CcdStats {
+    pub(crate) fn empty() -> Self {
+        Self { pairs: 0, intervals: 0, impacts: 0, event_limits: 0, search_limits: 0,
+               precision_limits: 0, limited_bodies: 0 }
+    }
+}
 
 pub(crate) type Pose = (i128, i128, i128);
 
@@ -15,6 +42,8 @@ pub(crate) type Pose = (i128, i128, i128);
 pub(crate) struct Path {
     start: Pose,
     delta: Pose,
+    curve: Pose,
+    pub elapsed: i64,
     w: i128,
     h: i128,
     duration: i64,
@@ -34,8 +63,24 @@ fn fraction(value: i128, time: i64, duration: i64) -> i128 {
     value.saturating_mul(time as i128).checked_div(duration as i128).expect("positive interval")
 }
 
+fn abs(x: i128) -> i128 { if x < 0 { 0i128.saturating_sub(x) } else { x } }
+
+// Interpolate the integrator's endpoint and initial slope. For constant
+// acceleration RK4 this is x0 + v0*t + a*t²/2, up to fixed-point rounding.
+// Divide in stages to keep the products in i128 for the full input range.
+fn offset(delta: i128, curve: i128, t: i64, duration: i64) -> i128 {
+    let linear = fraction(delta, t, duration);
+    let correction = fraction(fraction(curve, t, duration), duration.saturating_sub(t), duration);
+    linear.saturating_sub(correction)
+}
+
+fn curvature(slope: i32, first: i32, duration: i64) -> i128 {
+    (slope as i128).saturating_sub(first as i128).saturating_mul(duration as i128)
+}
+
 impl Path {
-    pub(crate) fn new(b: &Body, s: &Spin, carry: Pose, slope: (i32, i32, i32), duration: i64) -> Self {
+    pub(crate) fn new(b: &Body, s: &Spin, carry: Pose, slope: (i32, i32, i32),
+                      first: (i32, i32, i32), duration: i64) -> Self {
         let x = wide(b.position.0).saturating_add(carry.0);
         let y = wide(b.position.1).saturating_add(carry.1);
         let angle = wide(s.angle).saturating_add(carry.2);
@@ -43,19 +88,24 @@ impl Path {
             start: (x, y, angle),
             delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
                     (slope.2 as i128).saturating_mul(duration as i128)),
+            curve: (curvature(slope.0, first.0, duration), curvature(slope.1, first.1, duration),
+                    curvature(slope.2, first.2, duration)),
+            elapsed: 0,
             w: wide(b.half_size.0), h: wide(b.half_size.1), duration,
         }
     }
 
     fn wall(s: &Aabb, duration: i64) -> Self {
         let r = obb::fixed(s);
-        Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), w: r.w, h: r.h, duration }
+        Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
+               elapsed: 0, w: r.w, h: r.h, duration }
     }
 
     fn pose(&self, t: i64) -> Pose {
-        (self.start.0.saturating_add(fraction(self.delta.0, t, self.duration)),
-         self.start.1.saturating_add(fraction(self.delta.1, t, self.duration)),
-         self.start.2.saturating_add(fraction(self.delta.2, t, self.duration)))
+        let time = self.elapsed.saturating_add(t);
+        (self.start.0.saturating_add(offset(self.delta.0, self.curve.0, time, self.duration)),
+         self.start.1.saturating_add(offset(self.delta.1, self.curve.1, time, self.duration)),
+         self.start.2.saturating_add(offset(self.delta.2, self.curve.2, time, self.duration)))
     }
 
     pub(crate) fn shape(&self, t: i64) -> Rect {
@@ -74,25 +124,77 @@ impl Path {
                   p.2.saturating_sub(wide(angle)));
     }
 
-    // For a corner of radius r, deviation from the line between its
-    // endpoints is bounded by r * theta² / 8 (linear interpolation
-    // remainder), and by 2r for arbitrarily many turns. Use the L1 radius.
-    // Include the unequal raw quarter lengths and Q30 trig rounding.
-    fn bend(&self, span: i64) -> i128 {
-        if self.delta.2 == 0 {
+    // The peak deviation of a quadratic from its chord is |c|*(dt/T)²/4.
+    fn deviation(&self, coefficient: i128, span: i64) -> i128 {
+        let scaled = fraction(coefficient, span, self.duration);
+        fraction(scaled, span, self.duration) / 4
+    }
+
+    // For a corner at radius r the second derivative contributes both
+    // r*omega² and r*|alpha|. Use maximum speed, not net rotation, since
+    // torque can reverse the rotation within the interval.
+    fn angular_bound(&self, span: i64) -> i128 {
+        if self.delta.2 == 0 && self.curve.2 == 0 {
             return 0;
         }
-        let da = fraction(self.delta.2, span, self.duration);
-        let amount = if da < 0 { 0i128.saturating_sub(da) } else { da };
+        let amount = fraction(abs(self.delta.2).saturating_add(abs(self.curve.2)), span, self.duration);
         let theta = (amount / ONE).saturating_add(1);
         let radius = self.w.saturating_add(self.h);
         if theta >= UNIT.saturating_mul(4) {
             return radius.saturating_mul(2);
         }
-        let error = theta.saturating_mul(theta) / UNIT / 8;
+        let spin = theta.saturating_mul(theta) / UNIT / 8;
+        let error = spin.saturating_add(abs(self.deviation(self.curve.2, span)) / ONE);
+        // Include the unequal raw quarter lengths and Q30 trig rounding.
         let bound = error.saturating_add(theta / 20000).saturating_add(24);
         radius.saturating_mul(bound) / UNIT
     }
+}
+
+// Evaluate relative curvature before taking magnitudes. Common gravity
+// cancels, and acceleration parallel to a face cannot close its gap.
+fn relative_curve(a: &Path, b: &Path, span: i64) -> (i128, i128) {
+    (a.deviation(a.curve.0, span).saturating_sub(b.deviation(b.curve.0, span)),
+     a.deviation(a.curve.1, span).saturating_sub(b.deviation(b.curve.1, span)))
+}
+
+fn projected(curve: (i128, i128), n: (i128, i128)) -> i128 {
+    let dot = curve.0.saturating_mul(n.0).saturating_add(curve.1.saturating_mul(n.1));
+    // Cover the fixed-point divisions in offset, deviation and projection.
+    (abs(dot) / UNIT).saturating_add(12)
+}
+
+fn distance(a: (i128, i128), b: (i128, i128)) -> i128 {
+    abs(a.0.saturating_sub(b.0)).saturating_add(abs(a.1.saturating_sub(b.1)))
+}
+
+// Bound the endpoint displacement of any corner relative to its center.
+// The second local axis is perpendicular to u and has the same L1 change.
+fn corner_change(start: &Rect, end: &Rect) -> i128 {
+    let radius = start.w.saturating_add(start.h);
+    radius.saturating_mul(distance(start.u, end.u)).saturating_add(UNIT - 1) / UNIT
+}
+
+// Interpolate the endpoint separating normals as well as the corner
+// chords. For each relative vertex r and normal n the projection is
+// lerp(r0.n0, r1.n1) - u(1-u) * (r1-r0).(n1-n0). The product is bounded
+// by the relative vertex travel times the normal change, divided by four.
+// This works even if the supporting vertex switches within the interval.
+fn rotating_clear(a0: &Rect, a1: &Rect, b0: &Rect, b1: &Rect,
+                  n: (i128, i128), m: (i128, i128), clearance: i128,
+                  limit: i128, error: i128) -> bool {
+    let change = distance(n, m);
+    // Keep the interpolated axis away from zero. A sharp change of face
+    // is handled by the fixed-axis checks and chronological subdivision.
+    if change > UNIT / 2 { return false; }
+    let start = (a0.center.0.saturating_sub(b0.center.0), a0.center.1.saturating_sub(b0.center.1));
+    let end = (a1.center.0.saturating_sub(b1.center.0), a1.center.1.saturating_sub(b1.center.1));
+    let travel = distance(start, end).saturating_add(corner_change(a0, a1))
+        .saturating_add(corner_change(b0, b1));
+    let cross = (travel.saturating_mul(change) / UNIT / 4).saturating_add(1);
+    // A shorter axis scales down the permitted penetration as well.
+    let shrink = (abs(limit).saturating_mul(change.saturating_add(32)) / UNIT).saturating_add(1);
+    clearance > limit.saturating_add(error).saturating_add(cross).saturating_add(shrink)
 }
 
 fn nearest(x: i128) -> i32 {
@@ -105,29 +207,60 @@ fn nearest(x: i128) -> i32 {
 #[derive(Drop)]
 pub(crate) struct Sweep {
     pub time: i64,
-    pub limited: bool,
+    events: Vec<Event>,
 }
 
-// The relative center moves on a line. The sum of half-extents bounds
-// the radius at every orientation, including turns greater than 2 pi.
+const IMPACT: u32 = 0;
+const SEARCH_LIMIT: u32 = 1;
+const PRECISION_LIMIT: u32 = 2;
+
+#[derive(Drop)]
+struct Event {
+    a: usize,
+    b: usize,
+    kind: u32,
+}
+
+// Equal IDs denote a wall, whose ID must never join two islands. Keep
+// ties, including hits exactly at the end of the proposed flight.
+fn record(best: &mut Sweep, pair: (usize, usize), time: i64, kind: u32) {
+    if time < best.time {
+        best.time = time;
+        best.events = Vec::new();
+    }
+    best.events.push(Event { a: pair.0, b: pair.1, kind });
+}
+
+// Enclose the relative center chord plus both quadratic deviations.
 fn outside(start: i128, delta: i128, reach: i128) -> bool {
     let end = start.saturating_add(delta);
     let low = 0i128.saturating_sub(reach);
     (start > reach && end > reach) || (start < low && end < low)
 }
 
-// All projected vertex differences on the chord are linear. If the two
-// endpoint gaps on the SAME directed axis exceed the sum of both arc
-// bounds, no pair of vertices can close that gap anywhere in between.
-fn search(a: &Path, b: &Path, best: &mut Sweep) {
-    if best.time == 0 || (a.delta.0 == b.delta.0 && a.delta.1 == b.delta.1
-        && a.delta.2 == 0 && b.delta.2 == 0) {
+// Try the cheap fixed-axis bounds first. When a face turns under a
+// sliding contact, a moving axis can certify much longer intervals.
+fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
+          limits: &CcdLimits, stats: &mut CcdStats) {
+    if best.time == 0 { return; }
+    stats.pairs = stats.pairs.saturating_add(1);
+    let p = a.pose(0);
+    let q = b.pose(0);
+    let end_a = a.pose(best.time);
+    let end_b = b.pose(best.time);
+    let x = p.0.saturating_sub(q.0);
+    let y = p.1.saturating_sub(q.1);
+    let dx = end_a.0.saturating_sub(end_b.0).saturating_sub(x);
+    let dy = end_a.1.saturating_sub(end_b.1).saturating_sub(y);
+    let curve = relative_curve(a, b, best.time);
+    let extra = abs(curve.0).saturating_add(abs(curve.1));
+    if dx == 0 && dy == 0 && extra == 0 && a.delta.2 == 0 && b.delta.2 == 0
+        && a.curve.2 == 0 && b.curve.2 == 0 {
         return;
     }
-    let reach = a.w.saturating_add(a.h).saturating_add(b.w).saturating_add(b.h);
-    if outside(a.start.0.saturating_sub(b.start.0), a.delta.0.saturating_sub(b.delta.0), reach)
-        || outside(a.start.1.saturating_sub(b.start.1), a.delta.1.saturating_sub(b.delta.1), reach)
-    {
+    let reach = a.w.saturating_add(a.h).saturating_add(b.w).saturating_add(b.h)
+        .saturating_add(extra).saturating_add(12);
+    if outside(x, dx, reach) || outside(y, dy, reach) {
         return;
     }
     let start_a = a.shape(0);
@@ -140,31 +273,52 @@ fn search(a: &Path, b: &Path, best: &mut Sweep) {
         let base = if initial < 0 { initial } else { 0 };
         base.saturating_sub(UNIT / 2)
     } else { 0 };
+    // The Q30 trigonometry error remains even at zero span. At the
+    // finest time resolution, an existing face inside this uncertainty
+    // band needs a new constraint pass. Do not walk the band one quantum
+    // at a time. Keep the full separation bound for skipping intervals.
+    let rounding = a.angular_bound(0).saturating_add(b.angular_bound(0));
+    let uncertainty = if rounding > UNIT / 4 { UNIT / 4 } else { rounding };
+    let contact_limit = if initial <= UNIT / 2 {
+        limit.saturating_add(uncertainty).saturating_add(12)
+    } else { limit };
     let mut pending = Vec::new();
     pending.push((0i64, best.time));
-    let mut budget = MAX_INTERVALS;
+    let mut budget = limits.intervals;
     while let Some((lo, hi)) = pending.pop() {
         if budget == 0 {
             // The entire prefix up to lo was certified clear.
-            best.time = lo;
-            best.limited = true;
+            record(best, pair, lo, SEARCH_LIMIT);
             return;
         }
         budget = budget.saturating_sub(1);
+        stats.intervals = stats.intervals.saturating_add(1);
         let span = hi.saturating_sub(lo);
         let a0 = a.shape(lo);
         let b0 = b.shape(lo);
         let a1 = a.shape(hi);
         let b1 = b.shape(hi);
         let (left, n) = obb::separation(&a0, &b0);
-        let margin = limit.saturating_add(a.bend(span)).saturating_add(b.bend(span));
+        let bend = a.angular_bound(span).saturating_add(b.angular_bound(span));
+        let deviation = relative_curve(a, b, span);
+        let error_n = bend.saturating_add(projected(deviation, n));
+        let margin = limit.saturating_add(error_n);
         let end_gap = obb::gap(&a1, &b1, n);
         if left > margin && end_gap > margin {
             continue;
         }
         let (right, m) = obb::separation(&a1, &b1);
-        if right > margin && obb::gap(&a0, &b0, m) > margin {
+        let error_m = bend.saturating_add(projected(deviation, m));
+        let other_margin = limit.saturating_add(error_m);
+        if right > other_margin && obb::gap(&a0, &b0, m) > other_margin {
             continue;
+        }
+        let clearance = if left < right { left } else { right };
+        if clearance > limit {
+            let error = if error_n > error_m { error_n } else { error_m };
+            if rotating_clear(&a0, &a1, &b0, &b1, n, m, clearance, limit, error) {
+                continue;
+            }
         }
         if span <= 1 {
             // A single time quantum may still move an exceptionally
@@ -172,11 +326,8 @@ fn search(a: &Path, b: &Path, best: &mut Sweep) {
             // Check the *original* plane as well. Looking only at the
             // endpoint SAT minimum can mistake an exit for an entry.
             let entering = initial > UNIT / 2 && right < left && right <= UNIT / 2;
-            if (right <= limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
-                if hi < best.time {
-                    best.time = hi;
-                    best.limited = false;
-                }
+            if (right <= contact_limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
+                record(best, pair, hi, IMPACT);
             } else if right > limit && left > margin.saturating_sub(UNIT / 4)
                 && end_gap > margin.saturating_sub(UNIT / 4)
             {
@@ -184,8 +335,7 @@ fn search(a: &Path, b: &Path, best: &mut Sweep) {
                 // unit, still on the same side of the supporting plane.
                 continue;
             } else {
-                best.time = lo;
-                best.limited = true;
+                record(best, pair, lo, PRECISION_LIMIT);
             }
             return;
         }
@@ -195,24 +345,113 @@ fn search(a: &Path, b: &Path, best: &mut Sweep) {
     }
 }
 
-pub(crate) fn earliest(paths: &[Path], solids: &[Aabb], states: &[Control], duration: i64) -> Sweep {
-    let mut best = Sweep { time: duration, limited: false };
+pub(crate) fn earliest(paths: &[Path], solids: &[Aabb], states: &[Control], duration: i64,
+                       limits: &CcdLimits, stats: &mut CcdStats) -> Sweep {
+    let mut best = Sweep { time: duration, events: Vec::new() };
     for (id, a) in paths.iter().enumerate() {
         let state = states.get(id).expect("owner");
         if !state.live { continue; }
-        if !state.sleeping {
+        if !state.sleeping && !state.frozen {
             for wall in solids.iter() {
                 if wall.x.0 < wall.x.1 {
-                    search(a, &Path::wall(wall, duration), &mut best);
+                    search(a, &Path::wall(wall, duration), (id, id), &mut best, limits, stats);
                 }
             }
         }
         for (peer, b) in paths.iter().take(id).enumerate() {
             let other = states.get(peer).expect("peer");
-            if other.live && !(state.sleeping && other.sleeping) {
-                search(a, b, &mut best);
+            if other.live && !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
+                search(a, b, (id, peer), &mut best, limits, stats);
             }
         }
     }
     best
+}
+
+#[derive(Drop)]
+struct Budget {
+    used: u32,
+    hit: bool,
+    stop: bool,
+}
+
+// A stopped island remains an obstacle. A new contact with it must not
+// apply impulses from a later time to bodies already held at a safe pose.
+pub(crate) fn propagate(states: &mut [Control]) {
+    let mut any = false;
+    for s in states.iter() {
+        if s.live && s.frozen {
+            any = true;
+            break;
+        }
+    }
+    if !any { return; }
+    let mut stopped = Vec::new();
+    for _ in states.iter() { stopped.push(false); }
+    for s in states.iter() {
+        if s.live && s.frozen {
+            *stopped.get_mut(s.island).expect("island") = true;
+        }
+    }
+    for s in states.iter_mut() {
+        if s.live && *stopped.get(s.island).expect("island") {
+            s.frozen = true;
+            s.disturbed = true;
+        }
+    }
+}
+
+fn mark(states: &[Control], budgets: &mut [Budget], id: usize, impact: bool) {
+    let root = states.get(id).expect("participant").island;
+    let budget = budgets.get_mut(root).expect("budget");
+    if impact { budget.hit = true; } else { budget.stop = true; }
+}
+
+// Simultaneous impacts consume one event per connected component. Merged
+// components inherit the highest use count. Split members keep that count.
+pub(crate) fn charge(hit: &Sweep, states: &mut [Control], remaining: i64,
+                     limits: &CcdLimits, stats: &mut CcdStats) {
+    if hit.events.is_empty() { return; }
+    let mut budgets = Vec::new();
+    for _ in states.iter() {
+        budgets.push(Budget { used: 0, hit: false, stop: false });
+    }
+    for s in states.iter() {
+        if s.live {
+            let entry = budgets.get_mut(s.island).expect("island");
+            if s.ccd_events > entry.used { entry.used = s.ccd_events; }
+            if s.frozen { entry.stop = true; }
+        }
+    }
+    for event in hit.events.iter() {
+        if event.kind == IMPACT {
+            stats.impacts = stats.impacts.saturating_add(1);
+        } else if event.kind == SEARCH_LIMIT {
+            stats.search_limits = stats.search_limits.saturating_add(1);
+        } else {
+            stats.precision_limits = stats.precision_limits.saturating_add(1);
+        }
+        mark(states, budgets.as_mut_slice(), event.a, event.kind == IMPACT);
+        if event.b != event.a {
+            mark(states, budgets.as_mut_slice(), event.b, event.kind == IMPACT);
+        }
+    }
+    for entry in budgets.iter_mut() {
+        if entry.hit {
+            entry.used = entry.used.saturating_add(1);
+            if !entry.stop && remaining > 0 && entry.used >= limits.events {
+                entry.stop = true;
+                stats.event_limits = stats.event_limits.saturating_add(1);
+            }
+        }
+    }
+    for s in states.iter_mut() {
+        if !s.live { continue; }
+        let entry = budgets.get(s.island).expect("island");
+        s.ccd_events = entry.used;
+        if entry.stop {
+            s.frozen = true;
+            s.disturbed = true;
+        }
+    }
 }

@@ -61,13 +61,21 @@ fn apply(world: &mut World, event: &Event) -> Option<()> {
 }
 
 #[unconfined]
-fn frame(world: &World, tick: u32) {
+fn frame(world: &World, tick: u32, stats: bool) {
     println!("W,{},{}", tick, world.last_active());
+    if stats {
+        let c = world.ccd_stats();
+        println!("D,{},{},{},{},{},{},{},{}", tick, c.pairs, c.intervals, c.impacts,
+                 c.event_limits, c.search_limits, c.precision_limits, c.limited_bodies);
+    }
     if world.ccd_limited() {
         println!("L,{}", tick);
     }
     for id in 0..world.slots() {
         if let Some(b) = world.body(id) {
+            if stats && world.body_ccd_limited(id).expect("live body") {
+                println!("F,{},{}", tick, id);
+            }
             let (island, quiet, asleep) = world.status(id).expect("live body");
             let flag = if asleep { 1u32 } else { 0u32 };
             println!("B,{},{},{},{},{},{},{},{},{}", tick, id, b.position.0, b.position.1,
@@ -94,9 +102,10 @@ fn frame(world: &World, tick: u32) {
 }
 
 #[unconfined]
-pub fn run(world: &mut World, ticks: u32, events: &[Event], euler: bool, final_only: bool) -> Option<()> {
+pub fn run(world: &mut World, ticks: u32, events: &[Event], euler: bool, final_only: bool,
+           stats: bool) -> Option<()> {
     if !final_only || ticks == 0 {
-        frame(world, 0);
+        frame(world, 0, stats);
     }
     for tick in 1..=ticks {
         for event in events.iter() {
@@ -110,7 +119,7 @@ pub fn run(world: &mut World, ticks: u32, events: &[Event], euler: bool, final_o
             world.step();
         }
         if !final_only || tick == ticks {
-            frame(world, tick);
+            frame(world, tick, stats);
         }
     }
     Some(())

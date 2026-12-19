@@ -7,7 +7,7 @@ Evenstep is a deterministic 2D physics engine written in
 and emits CSV replays. The goal is to compare CPU, SIMD and GPU implementations
 against the same state at every tick.
 
-## v0.8 · Continuous collision detection
+## v0.8.1 · Accelerated continuous collision detection
 
 The `rigid` and `rigid-final` commands now search for the first impact
 between moving, rotating boxes and static walls. This box travels four
@@ -19,20 +19,35 @@ docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid 0 1 
   0 0 15728640 0 2 100 65536 65536 0 0   65659 -65536 65660 65536
 ```
 
-The [sweep](engine/src/ccd.rt) uses the integrator's displacement over
-the remaining tick as a straight path for the center. Rotation follows
-the full angular displacement, including complete revolutions. A fixed
-separating axis can rule out a time interval when its clearance exceeds
-the maximum deviation of the corners from their chords. Otherwise the
-search splits the interval and checks the earlier half first.
+The [sweep](engine/src/ccd.rt) fits a quadratic to the initial slope and
+integrated displacement of each free axis, including angle. Gravity and
+torque can reverse motion within one tick even when the endpoints match.
+The search bounds relative acceleration and rotating corners, then checks
+uncertain intervals in time order at a resolution of 2⁻³⁰ ticks. The
+quadratic follows constant-acceleration RK4 up to rounding. A custom
+integrator with higher-order motion is approximated by the same curve.
 
-All bodies advance to the earliest impact. The solver handles simultaneous
-contacts together, then predicts new paths for the remaining time. The
-time resolution is 2⁻³⁰ ticks. Accelerated paths are approximated by chords.
-The search allows 512 intervals per pair per sweep and 64 advances per
-tick. If the engine cannot resolve a crossing within these limits, it
-stops the world at the last safe time and discards the remaining fraction
-of that tick. Check `World::ccd_limited()` or the `L,tick` replay record.
+This box rises under downward gravity, hits a ceiling at a quarter tick
+and falls. Its free trajectory would have ended at the starting height.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats -943718400 1 1 \
+  0 0 0 7864320 64 8 65536 0 0 0   -65536 24584 65536 24585
+```
+
+The default budget is 512 intervals per pair per sweep and 64 impact
+times per island per tick. Simultaneous hits in an island use one event.
+Merged islands inherit the highest count and split members keep their
+count. When a budget or time resolution is exhausted, affected bodies
+stop at the last safe time for that tick. Unrelated bodies finish the
+tick. A stopped body remains an obstacle and a body reaching it also
+stops. Budgets reset on the next tick.
+
+Use `World::set_ccd_limits(CcdLimits { events: 64, intervals: 512 })`
+to set positive limits. `World::ccd_stats()` reports the last step,
+`World::ccd_limited()` flags any early stop and `World::body_ccd_limited(id)`
+identifies affected bodies. Add `--stats` for the optional replay records
+or `--limits 64 512` to adjust the budgets.
 
 ### Use Evenstep as a Rattle library
 
@@ -57,9 +72,13 @@ fn simulate(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>) -> Option<Wor
 for the CLI. From this repository, build the library with
 `docker compose run --rm rattle bazel --batch build //evenstep`.
 
-Each successful push to `main` runs the [release workflow](.github/workflows/release.yml).
-After the proof and replay checks, it publishes `v0.8.<run number>` for
-the pushed commit. Each release includes a source archive, a Linux x86-64
+The [workflow](.github/workflows/release.yml) builds and checks every
+push to `main`. Successful runs retain downloadable artifacts for seven
+days. Adding or increasing the repository [VERSION](VERSION) file in
+`MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
+commit. For example, `0.8.1` produces the tag `v0.8.1`. Unchanged versions
+skip publishing. Existing tags and published artifacts are never replaced.
+Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
 `SHA256SUMS`. Match precompiled files to the compiler revision and image
 in `evenstep/toolchain.txt`. The source archive is the Bazel dependency.
@@ -84,7 +103,7 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [rk4|euler] ay ticks count
+rigid [--stats] [--limits events intervals] [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
   [at T action args...]...
@@ -127,11 +146,15 @@ in input order before integration.
 | Tag | Fields after the tag |
 | --- | --- |
 | `W` | tick, number of bodies active at the start of the step |
-| `L` | tick where the continuous sweep stopped early, omitted on complete ticks |
+| `L` | tick where at least one island stopped early, omitted on complete ticks |
+| `D` | with `--stats`, tick, pair checks, interval visits, swept impacts, island event limits, pair search limits, time precision stops, limited body count |
+| `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
 | `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated impulse |
 
+Swept impacts count pairs at the selected times, excluding resting
+constraints. A pair can be checked more than once in a tick.
 Each touching pair has one or two `P` rows. Points are in world coordinates,
 normals point toward A and impulses use raw mass × raw velocity. A frame
 shows contacts still present at its end. A bounce can separate the boxes
@@ -229,9 +252,16 @@ Compose mounts [engine/](engine) read-only as the
 The [runner](tests/check-rattle.sh) checks the reference, builds with proofs
 enabled and compares independent runs of the [motion](tests/check_motion.py),
 [stacking and sleep](tests/check_scene.py), [rotation](tests/check_rotation.py)
-and [continuous collision](tests/check_ccd.py) replays. To include the
-optional 10,000-body workload, run
+and [continuous collision](tests/check_ccd.py) replays. The
+[stability checks](tests/check_stability.py) cover acceleration reversals,
+island limits, momentum, kinetic energy and seeded stress cases.
+To include the optional 10,000-body workload, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
+
+Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`
+for optional JSON benchmark results. The [engineering targets](docs/engine-direction.md)
+describe how to evaluate each subsystem against Box2D and Rapier. No
+cross-engine performance comparison has been established.
 
 To use another compiler, set `RATTLE_IMAGE` to its image name. For example,
 to bootstrap from the [Dockerfile](docker/Dockerfile) locally, run

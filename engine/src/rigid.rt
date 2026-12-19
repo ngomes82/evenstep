@@ -1,7 +1,7 @@
-//! Prepare a free-flight chord, solve existing constraints and advance only
-//! as far as the earliest impact. All bodies share the same event clock.
+//! Quadratic free flight between contact events. Bodies share a clock, but
+//! an unrelated impact must not restart a body's integration or rounding.
 
-use crate::ccd::{self, Path, Pose, Sweep};
+use crate::ccd::{self, CcdLimits, CcdStats, Path, Pose, Sweep};
 use crate::collision::{Aabb, Body};
 use crate::contacts::Contact;
 use crate::dynamics::Control;
@@ -12,81 +12,145 @@ use crate::rotation::{self, Spin};
 
 #[derive(Drop)]
 struct Prediction {
+    origin: (i32, i32, i32),
     initial: (i32, i32, i32),
     x: (i32, i32),
     y: (i32, i32),
     turn: (i32, i32),
+    duration: i64,
+    reusable: bool,
 }
 
-fn slope(predicted: (i32, i32), solved: i32) -> i32 {
-    if predicted.1 == solved { predicted.0 } else { solved / 60 }
+#[derive(Drop)]
+pub(crate) struct Flights {
+    predictions: Vec<Prediction>,
+    paths: Vec<Path>,
+    carry: Vec<Pose>,
 }
 
-// Free axes use the integrator's speed at impact. A constraint that
-// replaced the predicted velocity already supplied the segment speed.
+impl Flights {
+    pub(crate) fn new() -> Self {
+        Self { predictions: Vec::new(), paths: Vec::new(), carry: Vec::new() }
+    }
+}
+
+// The average and instantaneous slopes determine a quadratic. Contact
+// constraints supply a constant replacement speed for a blocked axis.
+fn slopes<I: Integrator>(integrator: &I, origin: i32, initial: i32, acceleration: i32,
+                         predicted: (i32, i32), solved: i32) -> (i32, i32) {
+    if predicted.1 != solved { return (solved / 60, solved / 60); }
+    let first = if acceleration == 0 {
+        predicted.0
+    } else {
+        integrator.integrate(origin, initial, acceleration, 0).0
+    };
+    (predicted.0, first)
+}
+
 fn incoming<I: Integrator>(integrator: &I, position: i32, initial: i32, acceleration: i32,
                            predicted: i32, solved: i32, time: i64) -> i32 {
-    if predicted != solved {
-        return solved;
-    }
+    if predicted != solved { return solved; }
     integrator.integrate(position, initial, acceleration, time).1
 }
 
-pub(crate) fn advance<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &mut [Control],
-                                     solids: &[Aabb], contacts: &mut [Contact], carry: &mut [Pose],
-                                     gravity: i32, duration: i64, integrator: &I,
-                                     iterations: u32, threshold: i32, warm: bool) -> (Sweep, Vec<Rect>) {
-    let mut predictions = Vec::new();
+fn predict<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
+                           contacts: &[Contact], flights: &mut Flights, gravity: i32,
+                           duration: i64, integrator: &I, warm: bool) {
+    let mut touching = Vec::new();
+    for _ in bodies.iter() { touching.push(false); }
+    for c in contacts.iter() {
+        *touching.get_mut(c.a).expect("owner") = true;
+        if !c.wall { *touching.get_mut(c.b).expect("peer") = true; }
+    }
     for (id, b) in bodies.iter_mut().enumerate() {
         let state = states.get(id).expect("state");
         let spin = spins.get_mut(id).expect("spin");
-        let initial = (b.velocity.0, b.velocity.1, spin.omega);
-        if !state.live || state.sleeping {
-            predictions.push(Prediction { initial, x: (0, 0), y: (0, 0), turn: (0, 0) });
-            continue;
+        let active = state.live && !state.sleeping && !state.frozen;
+        let free = active && !*touching.get(id).expect("contact flag");
+        if !warm && free {
+            let previous = flights.predictions.get(id).expect("previous prediction");
+            if previous.reusable {
+                b.velocity = (previous.x.1, previous.y.1);
+                spin.omega = previous.turn.1;
+                continue;
+            }
         }
-        let x = integrator.integrate(b.position.0, b.velocity.0, 0, duration);
-        let y = integrator.integrate(b.position.1, b.velocity.1, gravity, duration);
-        let alpha = rotation::acceleration(b, spin);
-        let turn = integrator.integrate(spin.angle, spin.omega, alpha, duration);
-        b.velocity = (x.1, y.1);
-        spin.omega = turn.1;
-        predictions.push(Prediction { initial, x, y, turn });
+        let origin = (b.position.0, b.position.1, spin.angle);
+        let initial = (b.velocity.0, b.velocity.1, spin.omega);
+        let mut p = Prediction {
+            origin, initial, x: (0, 0), y: (0, 0), turn: (0, 0), duration, reusable: free,
+        };
+        if active {
+            p.x = integrator.integrate(origin.0, initial.0, 0, duration);
+            p.y = integrator.integrate(origin.1, initial.1, gravity, duration);
+            let alpha = rotation::acceleration(b, spin);
+            p.turn = integrator.integrate(origin.2, initial.2, alpha, duration);
+            b.velocity = (p.x.1, p.y.1);
+            spin.omega = p.turn.1;
+        }
+        if warm {
+            flights.predictions.push(p);
+            flights.carry.push((0, 0, 0));
+        } else {
+            *flights.predictions.get_mut(id).expect("prediction") = p;
+        }
     }
-    rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm);
-    let mut paths = Vec::new();
+}
+
+pub(crate) fn advance<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &mut [Control],
+                                     solids: &[Aabb], contacts: &mut [Contact], flights: &mut Flights,
+                                     gravity: i32, duration: i64, integrator: &I, iterations: u32,
+                                     threshold: i32, limits: &CcdLimits, stats: &mut CcdStats) -> (Sweep, Vec<Rect>) {
+    let warm = flights.paths.is_empty();
+    let mut leaving = Vec::new();
+    for c in contacts.iter() {
+        leaving.push(rigid_solver::departing(bodies, spins, c));
+    }
+    predict(bodies, spins, states, contacts, flights, gravity, duration, integrator, warm);
+    rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
+                        Some(leaving.as_slice()));
     for (id, b) in bodies.iter().enumerate() {
         let state = states.get(id).expect("state");
         let spin = spins.get(id).expect("spin");
-        let p = predictions.get(id).expect("prediction");
-        let speed = if state.live && !state.sleeping {
-            (slope(p.x, b.velocity.0), slope(p.y, b.velocity.1), slope(p.turn, spin.omega))
-        } else { (0, 0, 0) };
-        paths.push(Path::new(b, spin, *carry.get(id).expect("carry"), speed, duration));
+        let p = flights.predictions.get(id).expect("prediction");
+        if p.reusable && p.duration > duration {
+            flights.paths.get_mut(id).expect("path").elapsed = p.duration.saturating_sub(duration);
+            continue;
+        }
+        let (speed, first) = if state.live && !state.sleeping && !state.frozen {
+            let x = slopes(integrator, p.origin.0, p.initial.0, 0, p.x, b.velocity.0);
+            let y = slopes(integrator, p.origin.1, p.initial.1, gravity, p.y, b.velocity.1);
+            let alpha = rotation::acceleration(b, spin);
+            let a = slopes(integrator, p.origin.2, p.initial.2, alpha, p.turn, spin.omega);
+            ((x.0, y.0, a.0), (x.1, y.1, a.1))
+        } else { ((0, 0, 0), (0, 0, 0)) };
+        let carry = *flights.carry.get(id).expect("carry");
+        let path = Path::new(b, spin, carry, speed, first, duration);
+        if warm {
+            flights.paths.push(path);
+        } else {
+            *flights.paths.get_mut(id).expect("path") = path;
+        }
     }
-    let hit = ccd::earliest(paths.as_slice(), solids, states, duration);
+    let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats);
     let mut shapes = Vec::new();
     for (id, b) in bodies.iter_mut().enumerate() {
         let state = states.get_mut(id).expect("state");
-        let path = paths.get(id).expect("path");
+        let path = flights.paths.get(id).expect("path");
         shapes.push(path.shape(hit.time));
-        if !state.live || state.sleeping { continue; }
+        if !state.live || state.sleeping || state.frozen { continue; }
         let spin = spins.get_mut(id).expect("spin");
-        let p = predictions.get(id).expect("prediction");
+        let p = flights.predictions.get(id).expect("prediction");
         if hit.time < duration {
-            b.velocity.0 = incoming(integrator, b.position.0, p.initial.0, 0,
-                                    p.x.1, b.velocity.0, hit.time);
-            b.velocity.1 = incoming(integrator, b.position.1, p.initial.1, gravity,
-                                    p.y.1, b.velocity.1, hit.time);
+            let t = path.elapsed.saturating_add(hit.time);
+            b.velocity.0 = incoming(integrator, p.origin.0, p.initial.0, 0, p.x.1, b.velocity.0, t);
+            b.velocity.1 = incoming(integrator, p.origin.1, p.initial.1, gravity, p.y.1, b.velocity.1, t);
             let alpha = rotation::acceleration(b, spin);
-            spin.omega = incoming(integrator, spin.angle, p.initial.2, alpha,
-                                  p.turn.1, spin.omega, hit.time);
+            spin.omega = incoming(integrator, p.origin.2, p.initial.2, alpha, p.turn.1, spin.omega, t);
         }
         let angle = spin.angle;
-        path.advance(b, spin, carry.get_mut(id).expect("carry"), hit.time);
-        if spin.angle != angle {
-            state.disturbed = true;
-        }
+        path.advance(b, spin, flights.carry.get_mut(id).expect("carry"), hit.time);
+        if spin.angle != angle { state.disturbed = true; }
     }
     (hit, shapes)
 }

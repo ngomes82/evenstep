@@ -14,15 +14,25 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
     return x, y, vx, vy, w, h, mass, e, angle, omega
 
 
-def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False, invalid=False):
-    args = [method, gravity, ticks, len(bodies)]
+def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
+                   final=False, stats=False, limits=None):
+    args = ["--stats"] if stats else []
+    if limits is not None:
+        args.extend(("--limits", *limits))
+    args.extend((method, gravity, ticks, len(bodies)))
     for body in bodies:
         args.extend(body)
     args.extend(wall)
     for event in events:
         args.extend(("at", *event))
     mode = "rigid-final" if final else "rigid"
-    command = ["bash", launcher, mode, *map(str, args)]
+    return ["bash", launcher, mode, *map(str, args)]
+
+
+def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
+           invalid=False, stats=False, limits=None):
+    command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
+                             method=method, final=final, stats=stats, limits=limits)
     if invalid:
         result = subprocess.run(command, capture_output=True)
         assert result.returncode == 2, (command, result)
@@ -35,7 +45,13 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
         tick = int(tick)
         row = tuple(map(int, values))
         if tag == "W":
-            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": [], "limited": False}
+            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": [], "limited": False, "frozen": []}
+        elif tag == "D":
+            fields = ("pairs", "intervals", "impacts", "events_exhausted",
+                      "searches_exhausted", "precision_stops", "limited_bodies")
+            frames[tick]["stats"] = dict(zip(fields, row, strict=True))
+        elif tag == "F":
+            frames[tick]["frozen"].append(row[0])
         elif tag == "L":
             frames[tick]["limited"] = True
         elif tag in ("B", "R"):
@@ -47,6 +63,10 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
     assert list(frames) == ([ticks] if final else list(range(ticks + 1)))
     for frame in frames.values():
         assert frame["B"].keys() == frame["R"].keys()
+        assert ("stats" in frame) == stats
+        if stats:
+            assert frame["stats"]["limited_bodies"] == len(frame["frozen"]), frame
+            assert frame["limited"] == bool(frame["frozen"]), frame
     return frames
 
 

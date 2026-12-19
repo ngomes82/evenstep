@@ -12,6 +12,8 @@ const ONE: i128 = 65536;
 pub(crate) struct Control {
     pub live: bool,
     pub sleeping: bool,
+    pub frozen: bool,
+    pub ccd_events: u32,
     pub island: usize,
     pub quiet: u32,
     pub supported: bool,

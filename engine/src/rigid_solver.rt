@@ -52,14 +52,24 @@ fn speeds(body: &Body, spin: &Spin, n: Pair, r: Pair) -> Pair {
      linear.saturating_add(w.saturating_mul(r.1)) / ONE)
 }
 
-fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, row: &Row) -> Pair {
+fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, ra: Pair, rb: Pair) -> Pair {
     let n = c.manifold.as_ref().expect("oriented contact").direction;
-    let a = speeds(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"), n, row.a);
+    let a = speeds(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"), n, ra);
     if c.wall {
         return a;
     }
-    let b = speeds(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"), n, row.b);
+    let b = speeds(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"), n, rb);
     (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1))
+}
+
+// A fully separating face can come back under acceleration. Let CCD find
+// that later time instead of reacting to the predicted end speed now.
+pub(crate) fn departing(bodies: &[Body], spins: &[Spin], c: &Contact) -> bool {
+    let m = c.manifold.as_ref().expect("oriented contact");
+    let a = arms(bodies.get(c.a).expect("owner"), m);
+    let b = if c.wall { (0, 0) } else { arms(bodies.get(c.b).expect("peer"), m) };
+    let v = relative(bodies, spins, c, a, b);
+    v.0 > 0 && (m.second.is_none() || v.1 > 0)
 }
 
 fn bounce(speed: i128, e: i32, threshold: i32) -> i128 {
@@ -95,7 +105,7 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         }
     }
     // Capture both incoming speeds before applying any cached impulses.
-    let v = relative(bodies, spins, c, &row);
+    let v = relative(bodies, spins, c, row.a, row.b);
     row.target = (bounce(v.0, e, threshold), bounce(v.1, e, threshold));
     row
 }
@@ -164,10 +174,18 @@ fn project(row: &Row, v: Pair, two: bool) -> Pair {
 }
 
 pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
-                    contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool) {
+                    contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool,
+                    leaving: Option<&[bool]>) {
     let mut rows = Vec::new();
-    for (index, c) in contacts.iter().enumerate() {
-        if !states.get(c.a).expect("owner").sleeping {
+    for (index, c) in contacts.iter_mut().enumerate() {
+        let owner = states.get(c.a).expect("owner");
+        if !owner.sleeping && !owner.frozen {
+            if let Some(flags) = leaving {
+                if *flags.get(index).expect("contact flag") {
+                    c.clear();
+                    continue;
+                }
+            }
             rows.push(prepare(bodies, spins, c, index, threshold, warm));
         }
     }
@@ -178,7 +196,7 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         for row in rows.iter_mut() {
             let c = contacts.get(row.index).expect("contact");
             let two = c.manifold.as_ref().expect("oriented contact").second.is_some();
-            let next = project(row, relative(bodies, spins, c, row), two);
+            let next = project(row, relative(bodies, spins, c, row.a, row.b), two);
             let delta = (next.0.saturating_sub(row.load.0), next.1.saturating_sub(row.load.1));
             apply(bodies, spins, c, row, delta);
             row.load = next;
@@ -207,7 +225,9 @@ pub(crate) fn separate(bodies: &mut [Body], states: &[Control], contacts: &[Cont
     let mut moved = false;
     for c in contacts.iter() {
         let m = c.manifold.as_ref().expect("oriented contact");
-        if m.depth <= 0 || states.get(c.a).expect("owner").sleeping {
+        let owner = states.get(c.a).expect("owner");
+        if m.depth <= 0 || owner.sleeping || owner.frozen
+            || (!c.wall && states.get(c.b).expect("peer").frozen) {
             continue;
         }
         let x = m.depth.saturating_mul(m.direction.0).saturating_add(ONE / 2).div_euclid(ONE);

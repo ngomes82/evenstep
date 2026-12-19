@@ -6,19 +6,52 @@ on:
 
 permissions: {}
 
-env:
-  VERSION: v0.8.${{ github.run_number }}
-
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Compare VERSION across the entire push
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          number=$(cat VERSION)
+          [[ "$number" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "::error file=VERSION::Expected a single MAJOR.MINOR.PATCH version"
+            exit 1
+          }
+          previous=""
+          if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              echo "::warning::Previous commit unavailable. Building artifacts without publishing."
+              previous="$number"
+            elif git cat-file -e "$BEFORE:VERSION" 2>/dev/null; then
+              previous=$(git show "$BEFORE:VERSION")
+            fi
+          fi
+          publish=false
+          if [[ "$number" != "$previous" ]]; then
+            if [[ -n "$previous" ]] && ! printf '%s\n' "$previous" "$number" | sort -V -C; then
+              echo "::error file=VERSION::Expected a version newer than $previous"
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "VERSION=v$number" >> "$GITHUB_ENV"
+          echo "version=v$number" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
       - name: Check the toolchain and run proof and replay checks
         run: |
@@ -34,10 +67,10 @@ jobs:
           mkdir -p dist
           binary="dist/evenstep-$VERSION-linux-amd64.tar.gz"
           source="dist/evenstep-$VERSION-source.tar.gz"
-          docker compose run --rm -T rattle bash /tests/package-library.sh "$GITHUB_SHA" "$image" > "$binary"
-          git archive --format=tar.gz --prefix=evenstep/ "$GITHUB_SHA:engine" > "$source"
+          docker compose run --rm -T rattle bash /tests/package-library.sh "$GITHUB_SHA" "$image" "$VERSION" > "$binary"
+          git archive --format=tar.gz --prefix=evenstep/ --add-file=VERSION "$GITHUB_SHA:engine" > "$source"
           tar -tzf "$binary"
-          tar -tzf "$source" evenstep/BUILD.bazel evenstep/src/lib.rt evenstep/replay/src/main.rt
+          tar -tzf "$source" evenstep/VERSION evenstep/BUILD.bazel evenstep/src/lib.rt evenstep/replay/src/main.rt
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -50,6 +83,9 @@ jobs:
 
   release:
     needs: build
+    if: needs.build.outputs.publish == 'true'
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -80,10 +116,18 @@ jobs:
               gh release upload "$VERSION" --clobber *.tar.gz SHA256SUMS
               gh release edit "$VERSION" --draft=false --latest="$latest"
             else
-              [[ "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" == "$GITHUB_SHA" ]]
+              if [[ "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" != "$GITHUB_SHA" ]]; then
+                echo "::error::$VERSION was published from a different commit. Choose an unused VERSION."
+                exit 1
+              fi
               echo "Already published $VERSION for $GITHUB_SHA"
             fi
             exit 0
+          fi
+          # Never attach a new release to an older tag with the same name.
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$VERSION" <<< "$tags"; then
+            [[ "$(gh api "repos/$GH_REPO/commits/$VERSION" --jq .sha)" == "$GITHUB_SHA" ]]
           fi
           gh release create "$VERSION" --target "$GITHUB_SHA" --latest="$latest" \
             --title "Evenstep $VERSION" --generate-notes \

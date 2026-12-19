@@ -23,6 +23,7 @@ test -s "$stage/evenstep/lib/evenstep.rts"
 
 {
     echo "target=//evenstep:evenstep"
+    echo "version=${3:-local}"
     echo "platform=linux-amd64"
     echo "commit=${1:?expected the Evenstep commit}"
     echo "rattle=${RATTLE_REV:?expected a pinned toolchain}"

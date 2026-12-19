@@ -109,8 +109,19 @@ fn run() -> Option<()> {
 
     // The original gravity command puts acceleration and ticks after its body.
     let mut euler = false;
+    let mut stats = false;
+    let mut limits = evenstep::CcdLimits::standard();
     let (count, header) = if multi {
-        let setting = args.next()?;
+        let mut setting = args.next()?;
+        if rigid && setting.as_str() == "--stats" {
+            stats = true;
+            setting = args.next()?;
+        }
+        if rigid && setting.as_str() == "--limits" {
+            limits.events = args.next()?.parse::<u32>().ok()?;
+            limits.intervals = args.next()?.parse::<u32>().ok()?;
+            setting = args.next()?;
+        }
         let gravity = if simulate && (setting.as_str() == "rk4" || setting.as_str() == "euler") {
             euler = setting.as_str() == "euler";
             args.next()?.parse::<i32>().ok()?
@@ -196,7 +207,10 @@ fn run() -> Option<()> {
         } else {
             world::World::new(bodies, solids, gravity)?
         };
-        return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only);
+        if rigid {
+            scene.set_ccd_limits(limits)?;
+        }
+        return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only, stats);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
         return None;
@@ -217,7 +231,7 @@ fn main() -> u8 {
         eprintln!("       evenstep world ay ticks count (x y vx vy half_width half_height)... [left bottom right top]...");
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
-        eprintln!("       evenstep rigid|rigid-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
+        eprintln!("       evenstep rigid|rigid-final [--stats] [--limits events intervals] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
         return 2;
     }
     0

@@ -1,6 +1,6 @@
 //! Persistent simulation. Body and solid IDs are never reused.
 
-use crate::ccd;
+use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
 use crate::constraints;
 use crate::contacts::{self, Contact};
@@ -38,7 +38,8 @@ pub struct World {
     settings: Settings,
     awake: bool,
     last_active: usize,
-    ccd_limited: bool,
+    ccd_limits: CcdLimits,
+    ccd_stats: CcdStats,
 }
 
 impl World {
@@ -80,13 +81,13 @@ impl World {
         let mut states = Vec::new();
         for id in 0..bodies.len() {
             states.push(Control {
-                live: true, sleeping: false, island: id, quiet: 0,
+                live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
                 supported: false, disturbed: false, x: None, y: None,
             });
         }
         let mut world = Self {
             bodies, spins, solids, states, contacts: Vec::new(), gravity, settings,
-            awake: true, last_active: 0, ccd_limited: false,
+            awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
         world.refresh();
         for state in world.states.iter_mut() {
@@ -163,9 +164,26 @@ impl World {
         self.last_active
     }
 
-    /// True when the last tick stopped at a safe pose with time left over.
+    /// True if any island had to stop before the end of the last tick.
     pub fn ccd_limited(&self) -> bool {
-        self.ccd_limited
+        self.ccd_stats.limited_bodies != 0
+    }
+
+    pub fn ccd_stats(&self) -> &CcdStats {
+        &self.ccd_stats
+    }
+
+    pub fn body_ccd_limited(&self, id: usize) -> Option<bool> {
+        let s = self.states.get(id)?;
+        if s.live { Some(s.frozen) } else { None }
+    }
+
+    pub fn set_ccd_limits(&mut self, limits: CcdLimits) -> Option<()> {
+        if self.spins.is_empty() || limits.events == 0 || limits.intervals == 0 {
+            return None;
+        }
+        self.ccd_limits = limits;
+        Some(())
     }
 
     pub fn wake(&mut self, id: usize) -> Option<()> {
@@ -322,7 +340,7 @@ impl World {
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.last_active = 0;
-        self.ccd_limited = false;
+        self.ccd_stats = CcdStats::empty();
         if !self.awake {
             return;
         }
@@ -369,18 +387,22 @@ impl World {
     }
 
     fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
-        let mut carry = Vec::new();
-        for _ in self.spins.iter() {
-            carry.push((0i128, 0i128, 0i128));
+        let mut flights = rigid::Flights::new();
+        for state in self.states.iter_mut() {
+            state.frozen = false;
+            state.ccd_events = 0;
         }
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
         let mut remaining = TICK;
-        for event in 0..ccd::MAX_EVENTS {
+        // Each pass either consumes time or freezes the unresolved pair's
+        // islands. A stopped island never re-enters this tick's active set.
+        while remaining > 0 {
             let (hit, shapes) = rigid::advance(
                 self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
-                self.solids.as_slice(), self.contacts.as_mut_slice(), carry.as_mut_slice(),
-                self.gravity, remaining, integrator, iterations, threshold, event == 0,
+                self.solids.as_slice(), self.contacts.as_mut_slice(), &mut flights,
+                self.gravity, remaining, integrator, iterations, threshold,
+                &self.ccd_limits, &mut self.ccd_stats,
             );
             remaining = remaining.saturating_sub(hit.time);
             // Build all simultaneous contacts at the swept pose, before
@@ -388,16 +410,19 @@ impl World {
             let next = obb::refresh_shapes(shapes.as_slice(), self.solids.as_slice(),
                                            self.states.as_mut_slice(), self.contacts.as_slice());
             self.install(next);
+            ccd::propagate(self.states.as_mut_slice());
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),
-                                iterations, threshold, false);
-            if remaining == 0 || hit.limited || hit.time == 0 {
-                break;
+                                iterations, threshold, false, None);
+            ccd::charge(&hit, self.states.as_mut_slice(), remaining,
+                        &self.ccd_limits, &mut self.ccd_stats);
+        }
+        for s in self.states.iter() {
+            if s.live && s.frozen {
+                self.ccd_stats.limited_bodies = self.ccd_stats.limited_bodies.saturating_add(1);
             }
         }
-        // Never drift through an unchecked remainder after exhausting a
-        // budget. Reconcile the final quantized pose with the contact cache.
-        self.ccd_limited = remaining > 0;
+        // Reconcile the final quantized pose with the contact cache.
         self.refresh();
         for _ in 0..iterations {
             if !rigid_solver::separate(self.bodies.as_mut_slice(), self.states.as_slice(),

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Evenstep · Simulation viewer</title>
+  <link rel="stylesheet" href="/viewer.css">
+  <script type="module" src="/viewer.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4l12 8L7 20z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M5 5v14m13-13L9 12l9 6z"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M19 5v14M6 6l9 6-9 6z"/></symbol>
+    <symbol id="i-rewind" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1 7M4 4v6h6"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M2 8l10-5 10 5-10 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+  </svg>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M10 3h21l-4 7H6zm-5 10h20l-4 6H1zm4 9h20l-4 7H5z"/></svg>
+      Evenstep
+    </div>
+    <span class="divider"></span><span class="subtitle">Simulation viewer</span>
+    <span class="spacer"></span>
+    <span id="source"></span>
+    <span class="status" id="status" role="status">Connecting</span>
+    <button id="panel" title="Toggle inspector" aria-label="Toggle inspector" aria-controls="inspector" aria-expanded="true"><svg><use href="#i-panel"/></svg></button>
+  </header>
+  <main>
+    <section class="workspace" aria-label="Simulation">
+      <div id="stage">
+        <canvas id="world" aria-label="Physics viewport. Select a box to inspect it, drag to pan, scroll to zoom."></canvas>
+        <div class="caption">
+          <h1 id="title">Loading scene</h1>
+          <div id="description"></div>
+        </div>
+        <div class="camera">
+          <button id="minus" title="Zoom out" aria-label="Zoom out">−</button>
+          <span id="zoom">100%</span>
+          <button id="plus" title="Zoom in" aria-label="Zoom in">+</button>
+          <button id="fit" title="Fit scene (F)" aria-label="Fit scene"><svg><use href="#i-fit"/></svg></button>
+        </div>
+        <div class="scale"><span id="scaleText"></span><i id="scaleLine"></i></div>
+        <div id="warning" hidden>CCD limit reached</div>
+        <div id="notice" role="alert" hidden></div>
+        <div class="hint">Drag to pan <b>·</b> Scroll to zoom <b>·</b> Select a body</div>
+      </div>
+      <div class="transport">
+        <div class="time">
+          <span id="elapsed">00:00.00</span>
+          <input id="seek" type="range" aria-label="Seek buffered frames" min="0" max="1" value="0">
+          <span id="duration">00:00.00</span>
+        </div>
+        <div class="playback">
+          <div class="buttons">
+            <button id="first" title="Oldest buffered frame (Home)" aria-label="Oldest buffered frame"><svg><use href="#i-rewind"/></svg></button>
+            <button id="back" title="Previous tick (←)" aria-label="Previous tick"><svg><use href="#i-back"/></svg></button>
+            <button id="play" title="Play or pause (Space)" aria-label="Pause"><svg><use id="playerIcon" href="#i-pause"/></svg></button>
+            <button id="next" title="Next tick (→)" aria-label="Next tick"><svg><use href="#i-next"/></svg></button>
+          </div>
+          <div class="readout">Tick <strong id="tick">0</strong> <span id="total"></span></div>
+          <div class="speed">
+            <label for="speed">Speed</label>
+            <select id="speed" aria-label="Playback speed">
+              <option value="0.125">⅛×</option><option value="0.25">¼×</option>
+              <option value="0.5">½×</option><option value="1" selected>1×</option>
+              <option value="2">2×</option><option value="4">4×</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+    <aside id="inspector">
+      <section>
+        <h2>World</h2>
+        <div class="counts">
+          <div><strong id="bodyCount">—</strong>Bodies</div>
+          <div><strong id="awakeCount">—</strong>Awake</div>
+          <div><strong id="contacts">—</strong>Contacts</div>
+        </div>
+        <dl>
+          <dt>Gravity Y</dt><dd id="gravity">—</dd>
+          <dt>Broad-phase candidates</dt><dd id="candidates">—</dd>
+          <dt>CCD impacts</dt><dd id="impacts">—</dd>
+        </dl>
+      </section>
+      <section>
+        <h2>Body inspector</h2>
+        <div class="selection">
+          <i id="swatch"></i><select id="body" aria-label="Inspect body"></select>
+          <span id="state">—</span>
+          <button id="follow" title="Follow selected body" aria-label="Follow selected body" aria-pressed="false"><svg><use href="#i-target"/></svg></button>
+        </div>
+        <dl>
+          <dt>Position</dt><dd id="position">—</dd>
+          <dt>Velocity</dt><dd id="velocity">—</dd>
+          <dt>Angle</dt><dd id="angle">—</dd>
+          <dt>Angular speed</dt><dd id="spin">—</dd>
+          <dt>Mass</dt><dd id="mass">—</dd>
+          <dt>Island</dt><dd id="island">—</dd>
+        </dl>
+      </section>
+      <section>
+        <h2><svg><use href="#i-layers"/></svg>Display layers</h2>
+        <div class="layers">
+          <label>Grid<input type="checkbox" id="grid" checked></label>
+          <label>Body IDs<input type="checkbox" id="ids" checked></label>
+          <label>Velocity vectors<input type="checkbox" id="vectors" checked></label>
+          <label>Contact normals<input type="checkbox" id="normals" checked></label>
+          <label>Selected trail<input type="checkbox" id="trail" checked></label>
+          <label>Spatial queries<input type="checkbox" id="queries" checked></label>
+        </div>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

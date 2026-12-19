@@ -1,0 +1,91 @@
+# Evenstep simulation viewer
+
+Watch a running `rigid` or `scene` replay and inspect individual ticks. The
+viewer uses Python's standard library and a browser canvas. Evenstep computes
+all motion and collisions. The browser converts Q16.16 to display units.
+
+## Run the tower demo
+
+From the repository root, use the same terminal you use for Docker Compose.
+On Windows this can be your WSL terminal.
+
+```sh
+python3 tools/viewer/serve.py
+```
+
+Open [127.0.0.1:8765](http://127.0.0.1:8765/) in your browser. The first
+connection starts the replay through the project's `rattle` Compose service.
+The initial layout stays visible while Bazel starts. Check the terminal for
+build output. Use `--port 8766` to change the port or `--open` to open a browser
+on the same host. **Ctrl+C** stops the server.
+
+The [tower scene](tower-strike.txt) has 14 moving bodies and three static
+walls. Watch body 0 hit the tower, then look for its second impulse at tick
+240. At normal speed, 600 ticks take ten seconds if the source keeps up.
+
+| Control | Effect |
+| --- | --- |
+| Space | Pause or resume playback |
+| ← / → | Step one tick backward or forward |
+| Timeline, Home / End | Seek within the buffered history, or jump to its ends |
+| Speed | Play at ⅛× through 4× |
+| Click a box or select its ID | Inspect position, velocity, angle, spin, mass and island |
+| Target icon | Follow the selected body |
+| Drag, scroll, F | Pan, zoom or fit the current scene |
+| Panel icon | Show or hide the inspector and display layers |
+
+Hatched rectangles are static walls. Sleeping boxes turn grey. Red boxes
+indicate a per-body CCD limit. Coral markers show contact points and normals.
+For axis-aligned `scene` contacts the viewer estimates the point from the
+overlap midpoint. Yellow outlines and markers show queries and their hits
+on the requested tick. Use `rigid --stats` to see broad-phase candidates,
+CCD impacts and per-body limits.
+
+## Supply a scene
+
+Pass the replay arguments after `--`. For example, this drops a spinning
+box onto a floor and casts a ray on tick 30.
+
+```sh
+python3 tools/viewer/serve.py -- rigid --stats -642908 240 1 \
+  0 327680 0 0 32768 32768 65536 32768 0 65536 \
+  -327680 -32768 327680 0 \
+  query 30 ray 0 524288 0 -65536
+```
+
+You can also copy [tower-strike.txt](tower-strike.txt), edit it and pass
+`--scene my-scene.txt`. A scene file contains replay arguments separated by
+whitespace. Lines can include `#` comments. Use a full replay starting at tick
+zero. The `rigid-final` and `scene-final` commands omit intermediate frames.
+
+## Other sources
+
+Use a local replay executable, a captured CSV file, or a live pipe. Supply
+the **same scene arguments** that produced the stream. CSV rows omit box
+sizes, wall geometry, scheduled edits and query shapes.
+
+```sh
+python3 tools/viewer/serve.py --executable ./replay --scene my-scene.txt
+python3 tools/viewer/serve.py --input run.csv --scene my-scene.txt
+```
+
+To pipe a replay in a POSIX shell, keep stdout for CSV and leave diagnostics
+on stderr. The following example uses shell positional arguments to pass
+the same geometry to both programs.
+
+```sh
+set -- scene -642908 240 1 0 327680 0 0 32768 32768 65536 0 -327680 -32768 327680 0
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- "$@" | \
+  python3 tools/viewer/serve.py --input - -- "$@"
+```
+
+The reader publishes a tick when the next `W` header arrives or the stream
+ends. Playback targets 60 ticks per second at 1× and waits if the source
+falls behind. Producer buffering can delay updates. Pausing or rewinding
+stops new requests once a small buffer fills, so a piped producer can block.
+Tabs share a single run. The browser keeps up to 1,801 frames, fewer for
+large scenes. Restart the launcher to repeat a run from the beginning once
+the initial frames have been discarded.
+
+Run the viewer reader checks with `python3 -B tools/viewer/test_viewer.py`.
+They use synthetic CSV and require no Rattle build.

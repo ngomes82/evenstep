@@ -4,6 +4,7 @@
 use crate::broad_phase::{BroadPhase, Index};
 use crate::ccd::{self, CcdLimits, CcdStats, Path, Pose, Sweep};
 use crate::collision::{Aabb, Body};
+use crate::collider::{Colliders, Tracker};
 use crate::contacts::Contact;
 use crate::dynamics::Control;
 use crate::integrator::Integrator;
@@ -116,6 +117,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     solids: &[Aabb], contacts: &mut [Contact], flights: &mut Flights,
     gravity: i32, duration: i64, integrator: &I, iterations: u32,
     threshold: i32, limits: &CcdLimits, stats: &mut CcdStats, index: &mut Index<B>,
+    colliders: &Colliders, tracker: &mut Tracker,
 ) -> (Sweep, Vec<Rect>) {
     let warm = flights.paths.is_empty();
     let mut leaving = Vec::new();
@@ -191,7 +193,8 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             *flights.paths.get_mut(id).expect("path") = path;
         }
     }
-    let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats, index);
+    let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats,
+                            index, colliders, tracker);
     let shortened = hit.time < duration && !saved.is_empty();
     if shortened {
         // Do not spend a full tick of friction each time another island

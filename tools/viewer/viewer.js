@@ -25,14 +25,27 @@ function decode(frame) {
     const [, , , , w, h, m] = meta.bodies[id];
     return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
             a: a / ONE, spin: spin / ONE, w: w / ONE, h: h / ONE, mass: m / ONE,
-            island, quiet, sleep, frozen: frozen.has(id)};
+            shape: meta.shapes[id], filter: meta.filters[id], island, quiet, sleep, frozen: frozen.has(id)};
   });
   frame.byId = new Map(frame.bodies.map(b => [b.id, b]));
   frame.gravity = meta.gravity / ONE;
-  for (const [t, action, id, value] of meta.events) {
+  frame.wallFilters = meta.wallFilters;
+  frame.activity = [];
+  if (frame.sensorLimits) frame.activity.push('Unresolved sensor sweeps · ' + frame.sensorLimits);
+  for (const [t, action, id, ...args] of meta.events) {
     if (t > frame.tick) break;
+    if (t === frame.tick) frame.activity.push(action === 'gravity' ? 'Gravity changed' : action + ' ' + id);
     if (action === 'gravity') frame.gravity = id / ONE;
-    if (action === 'material' && frame.byId.has(id)) frame.byId.get(id).mass = value / ONE;
+    if (action === 'material' && frame.byId.has(id)) frame.byId.get(id).mass = args[0] / ONE;
+    if (action === 'filter' && frame.byId.has(id)) frame.byId.get(id).filter = args;
+    if (action === 'wall-filter') {
+      if (frame.wallFilters === meta.wallFilters) frame.wallFilters = meta.wallFilters.slice();
+      frame.wallFilters[id] = args;
+    }
+  }
+  for (const [a, b, wall, sensor, begin] of frame.E) {
+    const name = sensor ? 'Sensor' : 'Contact';
+    frame.activity.push(name + (begin ? ' begin' : ' end') + ' · ' + a + ' / ' + (wall ? 'wall ' : '') + b);
   }
   delete frame.B;
   delete frame.R;
@@ -49,6 +62,17 @@ function updateInspector(frame) {
   text('gravity', frame.gravity.toFixed(2));
   text('candidates', frame.Q?.[2] ?? '—');
   text('impacts', frame.D?.[2] ?? '—');
+  text('sensorCount', meta.report && frame !== preview ? frame.S.length : '—');
+  let message = '';
+  for (let t = tick; t >= Math.max(oldest, tick - 44); --t) {
+    const items = history.get(t)?.activity;
+    if (items?.length) {
+      message = items.slice(0, 3).map(item => t + '  ' + item).join('\n');
+      if (items.length > 3) message += '\n+' + (items.length - 3) + ' more';
+      break;
+    }
+  }
+  text('activity', message);
   const menu = el('body');
   if (!frame.byId.has(selected)) {
     selected = bodies[0]?.id ?? null;
@@ -70,6 +94,8 @@ function updateInspector(frame) {
   text('angle', body ? (body.a * 180 / Math.PI).toFixed(1) + '°' : '—');
   text('spin', body ? body.spin.toFixed(3) + ' rad/s' : '—');
   text('mass', body ? body.mass.toFixed(3) : '—');
+  text('shape', body ? body.shape + (body.filter[3] ? ' · sensor' : '') : '—');
+  text('filter', body ? body.filter[0] + ' / ' + body.filter[1] : '—');
   text('island', body && frame !== preview ? body.island : '—');
   el('warning').hidden = !frame.limited;
 }
@@ -282,7 +308,7 @@ async function main() {
   capacity = Math.max(12, Math.min(1801, Math.floor(150000 / meta.bodies.length)));
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
-  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [],
+  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [],
     B: meta.bodies.map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
     R: meta.bodies.map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);

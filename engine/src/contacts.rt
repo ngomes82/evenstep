@@ -5,7 +5,7 @@ use crate::dynamics::Control;
 use crate::friction::Friction;
 use crate::world::{overlap, span};
 
-/// Clipped oriented-box face in world coordinates. Both points use the
+/// Rigid contact in world coordinates. Both points use the
 /// same Q16.16 unit normal. The feature identifies faces and endpoint(s).
 #[derive(Drop)]
 pub struct Manifold {
@@ -99,6 +99,11 @@ pub(crate) fn refresh(bodies: &[Body], solids: &[Aabb], states: &mut [Control],
 fn same_face(p: &Contact, c: &Contact) -> bool {
     if let Some(old) = p.manifold.as_ref() {
         if let Some(new) = c.manifold.as_ref() {
+            if old.feature >= 256 {
+                let dot = old.direction.0.saturating_mul(new.direction.0)
+                    .saturating_add(old.direction.1.saturating_mul(new.direction.1));
+                if dot < 3865470566 { return false; }
+            }
             return old.feature == new.feature;
         }
         return false;

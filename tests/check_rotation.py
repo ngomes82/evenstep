@@ -16,8 +16,11 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
-                   final=False, stats=False, limits=None, friction=None, broad_phase=None, queries=()):
+                   final=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
+                   colliders=(), report=False):
     args = ["--stats"] if stats else []
+    if report:
+        args.append("--events")
     if broad_phase is not None:
         args.extend(("--broad-phase", broad_phase))
     if limits is not None:
@@ -28,6 +31,8 @@ def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method=
     for body in bodies:
         args.extend(body)
     args.extend(wall)
+    for spec in colliders:
+        args.extend(spec)
     for event in events:
         args.extend(("at", *event))
     for request in queries:
@@ -48,15 +53,18 @@ def physical_rows(raw):
 
 
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
-           invalid=False, stats=False, limits=None, friction=None, broad_phase=None, queries=()):
+           invalid=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
+           colliders=(), report=False):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                              method=method, final=final, stats=stats, limits=limits,
-                             friction=friction, broad_phase=broad_phase, queries=queries)
+                             friction=friction, broad_phase=broad_phase, queries=queries,
+                             colliders=colliders, report=report)
     reference = None
     if broad_phase is None:
         reference = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                                    method=method, final=final, stats=stats, limits=limits,
-                                   friction=friction, broad_phase="exhaustive", queries=queries)
+                                   friction=friction, broad_phase="exhaustive", queries=queries,
+                                   colliders=colliders, report=report)
     if invalid:
         for cmd in (command, reference):
             if cmd is not None:
@@ -94,6 +102,12 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick][tag][row[0]] = row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
+        elif tag == "Y":
+            assert report and len(row) == 1 and row[0] > 0, line
+            frames[tick]["sensor_limits"] = row[0]
+        elif tag in ("E", "S"):
+            assert report and len(row) == (5 if tag == "E" else 3), line
+            frames[tick].setdefault(tag, []).append(row)
         elif tag == "U":
             index, count = row
             assert 0 <= index < len(queries) and queries[index][0] == tick and index not in counts

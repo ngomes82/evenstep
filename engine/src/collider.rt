@@ -1,0 +1,156 @@
+//! One collider per rigid body or static wall. IDs are the world's stable slots.
+
+#[derive(Drop)]
+pub struct CollisionFilter {
+    pub category: u32,
+    pub mask: u32,
+    pub group: i32,
+    pub sensor: bool,
+}
+
+impl CollisionFilter {
+    pub fn standard() -> Self {
+        Self { category: 1, mask: u32::MAX, group: 0, sensor: false }
+    }
+
+    pub fn allows(&self, other: &Self) -> bool {
+        if self.group != 0 && self.group == other.group { return self.group > 0; }
+        (self.category & other.mask) != 0 && (other.category & self.mask) != 0
+    }
+
+    pub(crate) fn blocks(&self, other: &Self) -> bool {
+        !self.sensor && !other.sensor && self.allows(other)
+    }
+}
+
+/// The body's half sizes describe the local bounding rectangle. For a disk
+/// they must be equal. A capsule's spine lies along local X.
+#[derive(Drop)]
+pub struct Collider {
+    pub filter: CollisionFilter,
+    pub(crate) kind: u8,
+}
+
+impl Collider {
+    pub fn rectangle() -> Self { Self { filter: CollisionFilter::standard(), kind: 0 } }
+    pub fn circle() -> Self { Self { filter: CollisionFilter::standard(), kind: 1 } }
+    pub fn capsule() -> Self { Self { filter: CollisionFilter::standard(), kind: 2 } }
+
+    pub fn is_circle(&self) -> bool { self.kind == 1 }
+    pub fn is_capsule(&self) -> bool { self.kind == 2 }
+
+    pub fn set_shape(&mut self, shape: Collider) { self.kind = shape.kind; }
+
+    pub(crate) fn valid(&self, size: (i32, i32)) -> bool {
+        if self.is_circle() { size.0 == size.1 }
+        else if self.is_capsule() { size.0 >= size.1 }
+        else { true }
+    }
+}
+
+#[derive(Drop)]
+pub struct Colliders {
+    pub bodies: Vec<Collider>,
+    pub walls: Vec<CollisionFilter>,
+}
+
+impl Colliders {
+    pub fn new(bodies: usize, walls: usize) -> Self {
+        let mut result = Self { bodies: Vec::new(), walls: Vec::new() };
+        for _ in 0..bodies { result.bodies.push(Collider::rectangle()); }
+        for _ in 0..walls { result.walls.push(CollisionFilter::standard()); }
+        result
+    }
+
+    pub(crate) fn filter(&self, wall: bool, id: usize) -> &CollisionFilter {
+        if wall { self.walls.get(id).expect("wall filter") }
+        else { &self.bodies.get(id).expect("body collider").filter }
+    }
+
+    pub(crate) fn blocks(&self, a: usize, wall: bool, b: usize) -> bool {
+        self.filter(false, a).blocks(self.filter(wall, b))
+    }
+}
+
+/// A is a body. For body pairs A has the higher ID. B is a wall if wall is true.
+#[derive(Drop)]
+pub struct ContactPair {
+    pub a: usize,
+    pub b: usize,
+    pub wall: bool,
+    pub sensor: bool,
+}
+
+#[derive(Drop)]
+pub struct ContactEvent {
+    pub pair: ContactPair,
+    pub begin: bool,
+}
+
+impl ContactPair {
+    fn before(&self, other: &Self) -> bool {
+        if self.a != other.a { self.a < other.a }
+        else if self.wall != other.wall { self.wall }
+        else { self.b < other.b }
+    }
+
+    fn event(&self, begin: bool) -> ContactEvent {
+        let pair = ContactPair { a: self.a, b: self.b, wall: self.wall, sensor: self.sensor };
+        ContactEvent { pair, begin }
+    }
+}
+
+// Track pair identity separately from manifold features and warm starts.
+// Reconcile every accepted CCD pose, so a rebound may begin and end in one tick.
+#[derive(Drop)]
+pub(crate) struct Tracker {
+    pub pairs: Vec<ContactPair>,
+    pub events: Vec<ContactEvent>,
+    edited: bool,
+}
+
+impl Tracker {
+    pub(crate) fn new() -> Self {
+        Self { pairs: Vec::new(), events: Vec::new(), edited: false }
+    }
+
+    pub(crate) fn edit(&mut self) {
+        if !self.edited { self.events.clear(); }
+        self.edited = true;
+    }
+
+    pub(crate) fn step(&mut self) {
+        if !self.edited { self.events.clear(); }
+        self.edited = false;
+    }
+
+    pub(crate) fn crossing(&mut self, pair: &ContactPair) {
+        self.events.push(pair.event(true));
+        self.events.push(pair.event(false));
+    }
+
+    pub(crate) fn reconcile(&mut self, next: Vec<ContactPair>) {
+        let mut previous = self.pairs.iter();
+        let mut old = previous.next();
+        for pair in next.iter() {
+            while let Some(p) = old {
+                if !p.before(pair) { break; }
+                self.events.push(p.event(false));
+                old = previous.next();
+            }
+            if let Some(p) = old {
+                if !pair.before(p) {
+                    old = previous.next();
+                    if pair.sensor == p.sensor { continue; }
+                    self.events.push(p.event(false));
+                }
+            }
+            self.events.push(pair.event(true));
+        }
+        while let Some(p) = old {
+            self.events.push(p.event(false));
+            old = previous.next();
+        }
+        self.pairs = next;
+    }
+}

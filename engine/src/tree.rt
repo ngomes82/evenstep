@@ -1,7 +1,7 @@
 //! Persistent binary AABB trees. Nodes use pool indices, while leaves keep
 //! stable world IDs. A rotation or recycled slot never changes a pair key.
 
-use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, expand, overlaps, union};
+use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, expand, overlaps, swept_bounds, union};
 use crate::rotation::UNIT;
 
 const NONE: usize = usize::MAX;
@@ -13,6 +13,19 @@ fn contains(a: Bounds, b: Bounds) -> bool {
 // Half perimeter has the same ordering as perimeter in two dimensions.
 fn cost(b: Bounds) -> i128 {
     b.2.saturating_sub(b.0).saturating_add(b.3.saturating_sub(b.1))
+}
+
+// The swept envelope checks X and Y. For a diagonal cast, also project
+// onto the perpendicular to travel. Every offset p reached by the segment
+// satisfies p.x * dy == p.y * dx. Reject whole subtrees off that line.
+fn crosses(start: Bounds, node: Bounds, delta: (i128, i128)) -> bool {
+    let x0 = node.0.saturating_sub(start.2).saturating_mul(delta.1);
+    let x1 = node.2.saturating_sub(start.0).saturating_mul(delta.1);
+    let y0 = node.1.saturating_sub(start.3).saturating_mul(delta.0);
+    let y1 = node.3.saturating_sub(start.1).saturating_mul(delta.0);
+    let (lx, hx) = if delta.1 > 0 { (x0, x1) } else { (x1, x0) };
+    let (ly, hy) = if delta.0 > 0 { (y0, y1) } else { (y1, y0) };
+    lx <= hy && ly <= hx
 }
 
 #[derive(Drop)]
@@ -221,14 +234,17 @@ impl Tree {
         }
     }
 
-    fn query(&mut self, bounds: Bounds, end: usize, out: &mut Vec<usize>,
-             stats: &mut BroadPhaseStats) {
+    fn query(&mut self, start: Bounds, delta: (i128, i128), end: usize,
+             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
         if self.root == NONE { return; }
+        let diagonal = delta.0 != 0 && delta.1 != 0;
+        let bounds = swept_bounds(start, delta);
         self.stack.push(self.root);
         while let Some(index) = self.stack.pop() {
             let node = self.nodes.get(index).expect("query node");
             stats.visits = stats.visits.saturating_add(1);
             if !overlaps(bounds, node.bounds) { continue; }
+            if diagonal && !crosses(start, node.bounds, delta) { continue; }
             if node.left == NONE {
                 if node.id < end { out.push(node.id); }
             } else {
@@ -279,10 +295,15 @@ impl BroadPhase for DynamicTree {
 
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
              stats: &mut BroadPhaseStats) {
+        self.cast(wall, bounds, (0, 0), end, out, stats);
+    }
+
+    fn cast(&mut self, wall: bool, start: Bounds, delta: (i128, i128), end: usize,
+            out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
         if wall {
-            self.walls.query(bounds, end, out, stats);
+            self.walls.query(start, delta, end, out, stats);
         } else {
-            self.bodies.query(bounds, end, out, stats);
+            self.bodies.query(start, delta, end, out, stats);
         }
     }
 

@@ -19,6 +19,13 @@ pub fn expand(a: Bounds, x: i128, y: i128) -> Bounds {
      a.2.saturating_add(x), a.3.saturating_add(y))
 }
 
+/// Bounding box of a translating region. Both inputs use the guard bits
+/// of Bounds, including the signed translation.
+pub fn swept_bounds(a: Bounds, delta: (i128, i128)) -> Bounds {
+    union(a, (a.0.saturating_add(delta.0), a.1.saturating_add(delta.1),
+              a.2.saturating_add(delta.0), a.3.saturating_add(delta.1)))
+}
+
 pub fn overlaps(a: Bounds, b: Bounds) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
 }
@@ -52,6 +59,11 @@ pub trait BroadPhase: Drop {
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats);
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
              stats: &mut BroadPhaseStats);
+    /// Optional cast acceleration. A region query is always a safe fallback.
+    fn cast(&mut self, wall: bool, start: Bounds, delta: (i128, i128), end: usize,
+            out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
+        self.query(wall, swept_bounds(start, delta), end, out, stats);
+    }
     /// Tree height and total/root perimeter in thousandths. Optional diagnostics.
     fn quality(&self, _wall: bool) -> (usize, i128) { (0, 0) }
 }
@@ -89,31 +101,42 @@ impl BroadPhase for Exhaustive {
     }
 }
 
+pub(crate) trait Order {
+    fn less(&self, a: usize, b: usize) -> bool;
+}
+
+#[derive(Drop)]
+struct IdOrder {}
+
+impl Order for IdOrder {
+    fn less(&self, a: usize, b: usize) -> bool { a < b }
+}
+
 // In-place heapsort bounds the cost of ordering a dense query. Most
 // queries have zero, one or already sorted hits and skip sorting entirely.
-fn sift(ids: &mut [usize], mut root: usize, end: usize) {
+fn sift<O: Order>(ids: &mut [usize], mut root: usize, end: usize, order: &O) {
     let value = *ids.get(root).expect("heap root");
     loop {
         let mut child = root.saturating_mul(2).saturating_add(1);
         if child >= end { break; }
         let other = child.saturating_add(1);
-        if other < end && *ids.get(other).expect("right") > *ids.get(child).expect("left") {
+        if other < end && order.less(*ids.get(child).expect("left"), *ids.get(other).expect("right")) {
             child = other;
         }
         let next = *ids.get(child).expect("child");
-        if value >= next { break; }
+        if !order.less(value, next) { break; }
         *ids.get_mut(root).expect("parent") = next;
         root = child;
     }
     *ids.get_mut(root).expect("heap slot") = value;
 }
 
-fn sort(ids: &mut [usize]) {
+pub(crate) fn sort<O: Order>(ids: &mut [usize], order: &O) {
     let mut end = ids.len();
     let mut root = end / 2;
     while root > 0 {
         root = root.saturating_sub(1);
-        sift(ids, root, end);
+        sift(ids, root, end, order);
     }
     while end > 1 {
         end = end.saturating_sub(1);
@@ -121,7 +144,7 @@ fn sort(ids: &mut [usize]) {
         let last = *ids.get(end).expect("last");
         *ids.get_mut(end).expect("last") = top;
         *ids.get_mut(0).expect("top") = last;
-        sift(ids, 0, end);
+        sift(ids, 0, end, order);
     }
 }
 
@@ -136,7 +159,7 @@ fn canonical(ids: &mut Vec<usize>, end: usize) {
         previous = *id;
     }
     if ordered { return; }
-    sort(ids.as_mut_slice());
+    sort(ids.as_mut_slice(), &IdOrder {});
     let mut write = 0usize;
     for i in 0..ids.len() {
         let id = *ids.get(i).expect("candidate");
@@ -177,6 +200,25 @@ impl<B: BroadPhase> Index<B> {
 
     pub(crate) fn remove(&mut self, wall: bool, id: usize) {
         self.backend.remove(wall, id, &mut self.stats);
+    }
+
+    // External queries may reuse scratch storage but must leave the
+    // simulation's work counters unchanged. Legacy scenes have no index.
+    pub(crate) fn spatial(&mut self, wall: bool, start: Bounds, delta: (i128, i128),
+                          end: usize, legacy: bool) -> &[usize] {
+        self.hits.clear();
+        if legacy {
+            for id in 0..end { self.hits.push(id); }
+        } else if end > 0 {
+            let mut work = BroadPhaseStats::empty();
+            if delta.0 == 0 && delta.1 == 0 {
+                self.backend.query(wall, start, end, &mut self.hits, &mut work);
+            } else {
+                self.backend.cast(wall, start, delta, end, &mut self.hits, &mut work);
+            }
+            canonical(&mut self.hits, end);
+        }
+        self.hits.as_slice()
     }
 
     pub(crate) fn query(&mut self, wall: bool, bounds: Bounds, end: usize) -> &[usize] {

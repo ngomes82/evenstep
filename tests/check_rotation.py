@@ -16,7 +16,7 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
-                   final=False, stats=False, limits=None, friction=None, broad_phase=None):
+                   final=False, stats=False, limits=None, friction=None, broad_phase=None, queries=()):
     args = ["--stats"] if stats else []
     if broad_phase is not None:
         args.extend(("--broad-phase", broad_phase))
@@ -30,6 +30,8 @@ def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method=
     args.extend(wall)
     for event in events:
         args.extend(("at", *event))
+    for request in queries:
+        args.extend(("query", *request))
     mode = "rigid-final" if final else "rigid"
     return ["bash", launcher, mode, *map(str, args)]
 
@@ -46,15 +48,15 @@ def physical_rows(raw):
 
 
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
-           invalid=False, stats=False, limits=None, friction=None, broad_phase=None):
+           invalid=False, stats=False, limits=None, friction=None, broad_phase=None, queries=()):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                              method=method, final=final, stats=stats, limits=limits,
-                             friction=friction, broad_phase=broad_phase)
+                             friction=friction, broad_phase=broad_phase, queries=queries)
     reference = None
     if broad_phase is None:
         reference = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                                    method=method, final=final, stats=stats, limits=limits,
-                                   friction=friction, broad_phase="exhaustive")
+                                   friction=friction, broad_phase="exhaustive", queries=queries)
     if invalid:
         for cmd in (command, reference):
             if cmd is not None:
@@ -68,6 +70,7 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
         for actual, baseline in zip_longest(physical_rows(raw), physical_rows(expected)):
             assert actual == baseline, ("broad-phase mismatch", actual, baseline, command)
     frames = {}
+    counts = {}
     for line in raw.decode("ascii").splitlines():
         tag, tick, *values = line.split(",")
         tick = int(tick)
@@ -91,9 +94,19 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick][tag][row[0]] = row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
+        elif tag == "U":
+            index, count = row
+            assert 0 <= index < len(queries) and queries[index][0] == tick and index not in counts
+            counts[index] = count
+            frames[tick].setdefault("queries", {})[index] = []
+        elif tag in ("O", "H"):
+            assert len(row) == (3 if tag == "O" else 11), line
+            frames[tick]["queries"][row[0]].append(row[1:])
         else:
             raise AssertionError(line)
     assert list(frames) == ([ticks] if final else list(range(ticks + 1)))
+    for index, request in enumerate(queries):
+        assert len(frames[request[0]]["queries"][index]) == counts[index], request
     for frame in frames.values():
         assert frame["B"].keys() == frame["R"].keys()
         assert ("stats" in frame) == stats

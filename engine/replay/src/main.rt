@@ -1,3 +1,4 @@
+mod queries;
 mod scene_replay;
 
 use evenstep::{Aabb, Body, collision, integrator, motion, rotation, world};
@@ -176,8 +177,49 @@ fn run() -> Option<()> {
     };
     let mut solids = Vec::new();
     let mut events = Vec::new();
+    let mut requests = Vec::new();
     let mut last_tick = 0u32;
     while let Some(left) = args.next() {
+        if persistent && left.as_str() == "query" {
+            let tick = args.next()?.parse::<u32>().ok()?;
+            if tick > ticks || (final_only && tick != ticks) { return None; }
+            let mut filter = evenstep::QueryFilter::all();
+            let mut kind = args.next()?;
+            if kind.as_str() == "bodies" || kind.as_str() == "walls" {
+                filter.walls = kind.as_str() == "walls";
+                filter.bodies = !filter.walls;
+                kind = args.next()?;
+            }
+            if kind.as_str() == "awake" {
+                filter.sleeping = false;
+                kind = args.next()?;
+            }
+            if kind.as_str() == "skip-body" {
+                filter.exclude_body = Some(args.next()?.parse::<usize>().ok()?);
+                kind = args.next()?;
+            }
+            if kind.as_str() == "skip-wall" {
+                filter.exclude_wall = Some(args.next()?.parse::<usize>().ok()?);
+                kind = args.next()?;
+            }
+            let start = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
+            let mut size = (0i32, 0i32);
+            let mut angle = 0i32;
+            let mut end = start;
+            let cast = kind.as_str() == "cast" || kind.as_str() == "cast-all";
+            if cast || kind.as_str() == "box" {
+                size = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
+                angle = args.next()?.parse::<i32>().ok()?;
+            } else if kind.as_str() == "circle" {
+                size.0 = args.next()?.parse::<i32>().ok()?;
+            }
+            if cast || kind.as_str() == "ray" || kind.as_str() == "ray-all" || kind.as_str() == "aabb" {
+                end = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
+            }
+            requests.push(queries::Request { tick, kind, filter, start, end, size, angle });
+            continue;
+        }
+        if !requests.is_empty() { return None; }
         if persistent && left.as_str() == "at" {
             let tick = args.next()?.parse::<u32>().ok()?;
             if tick == 0 || tick > ticks || tick < last_tick {
@@ -223,7 +265,8 @@ fn run() -> Option<()> {
             )?;
             scene.set_ccd_limits(limits)?;
             scene.set_all_friction(friction)?;
-            return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only, stats);
+            return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
+                                     euler, final_only, stats);
         }
         let mut scene = if rigid {
             world::World::new_rigid(bodies, spins, solids, gravity)?
@@ -234,7 +277,8 @@ fn run() -> Option<()> {
             scene.set_ccd_limits(limits)?;
             scene.set_all_friction(friction)?;
         }
-        return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only, stats);
+        return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
+                                 euler, final_only, stats);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
         return None;
@@ -256,6 +300,7 @@ fn main() -> u8 {
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         eprintln!("       evenstep rigid|rigid-final [--stats] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
+        eprintln!("       append [query tick [bodies|walls] [awake] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");
         return 2;
     }
     0

@@ -7,9 +7,103 @@ Evenstep is a deterministic 2D physics engine written in
 and emits CSV replays. The goal is to compare CPU, SIMD and GPU implementations
 against the same state at every tick.
 
-## v0.8.3 · Replaceable broad phase
+## Watch a simulation
 
-Rigid worlds now use [dynamic AABB trees](engine/src/tree.rt) to find
+![Evenstep’s tower demo at tick 216 with body 0 selected and contact normals visible](tools/viewer/example.png)
+
+Run the standalone [simulation viewer](tools/viewer/README.md) from the
+repository root in a terminal where Docker Compose works.
+
+```sh
+python3 tools/viewer/serve.py
+```
+
+Open [127.0.0.1:8765](http://127.0.0.1:8765/) to launch the tower demo.
+At tick 240 (4 seconds), the [demo script](tools/viewer/tower-strike.txt)
+gives body 0 an off-center kick that sends it back toward the tower.
+Press **Space** to pause, use **←** and **→** to step through a collision,
+and click a box to inspect it. Stop the viewer with **Ctrl+C**.
+
+The viewer reads CSV from the replay program and runs outside the physics
+library. It needs only Python 3 and a browser in addition to the replay source.
+
+## v0.8.4 · Raycasts, box casts and spatial queries
+
+Find the first obstacle along a path, check whether a box will fit, or
+list nearby bodies without advancing the world. Queries use the current
+poses of bodies and walls. They leave velocities, contacts, sleep state
+and simulation counters unchanged.
+
+### Try a ray and a box cast
+
+This scene places a box at `(3, 0)` and a wall at `x = 6`. Both casts
+travel from `(0, 0)` to `(8, 0)`. The final query lists everything
+within two units of the origin. Inputs use Q16.16, so `65536` is one unit.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid 0 0 1 \
+  196608 0 0 0 65536 65536 65536 0 0 0 \
+  393216 -65536 458752 65536 \
+  query 0 ray-all 0 0 524288 0 \
+  query 0 cast 0 0 32768 32768 0 524288 0 \
+  query 0 circle 0 0 131072
+```
+
+| Request | Expected result |
+| --- | --- |
+| `ray-all` | Body 0 at 25% of the path, then wall 0 at 75% |
+| `cast` | The moving box first touches body 0 at `x = 2` while its center is at `x = 1.5` |
+| `circle` | Body 0 touches the circle at its boundary |
+
+### Query a world from Rattle
+
+```rust
+use evenstep::{CastHit, QueryBox, QueryFilter, World};
+
+fn clearance(world: &mut World, self_id: usize) -> Option<CastHit> {
+    let mut filter = QueryFilter::all();
+    filter.exclude_body = Some(self_id);
+    let probe = QueryBox::new((0, 0), (32768, 32768), 0)?;
+    world.shape_cast(&probe, (524288, 0), &filter)
+}
+```
+
+The [world methods](engine/src/scene.rt) take a mutable borrow to reuse
+index storage. Pass `&QueryFilter` as the last argument. The default
+filter includes sleeping bodies and walls. Set `bodies`, `walls` or
+`sleeping` to `false` to exclude a group, or use `exclude_body` and
+`exclude_wall` to skip individual IDs.
+
+| Library method | Replay arguments | Result |
+| --- | --- | --- |
+| `query_point` | `point x y` | Targets containing the point |
+| `query_aabb` | `aabb left bottom right top` | Targets intersecting a closed axis-aligned region |
+| `query_box` | `box x y hx hy angle` | Targets intersecting an oriented box |
+| `query_circle` | `circle x y radius` | Targets intersecting a disk |
+| `ray_cast`, `ray_cast_all` | `ray` or `ray-all` followed by `x y end_x end_y` | First or all hits along a finite segment |
+| `shape_cast`, `shape_cast_all` | `cast` or `cast-all` followed by `x y hx hy angle end_x end_y` | First or all hits as a box translates at a fixed angle |
+
+- `QueryBox::new(center, half_size, angle)` requires positive half sizes.
+  Angles are in Q16.16 radians. Inverted AABBs and negative radii return
+  `None`. Zero-radius disks and zero-length casts are valid.
+- Overlap queries include edge contact. Results list walls first, then
+  bodies, each in ascending ID order. Casts use the unrounded entry time,
+  with the same ordering for ties. Closest casts return `None` on a miss.
+- A [`CastHit`](engine/src/query.rt) includes the target, fraction, center,
+  contact point, outward normal and `started_inside`. Divide the fraction
+  by `evenstep::query::FRACTION_ONE` (2³⁰) to get the portion of the path
+  traveled. A cast starting in penetration returns fraction zero, its
+  initial center as the point and a zero normal. Starting exactly on a
+  face returns a hit with that face's normal.
+- The tree prunes branches along the cast. The narrow phase clips the
+  path against the separating axes of the actual boxes. A rotating body
+  is sampled at its current angle. Use the simulation's continuous
+  collision detection for motion that changes angle during a step.
+  Legacy `scene` worlds use a linear scan for these queries.
+
+## Replaceable broad phase
+
+Rigid worlds use [dynamic AABB trees](engine/src/tree.rt) to find
 potential collisions. One tree holds the bodies and another holds the
 walls. Each tree uses pooled nodes, perimeter-based insertion and local
 balancing rotations. Moving proxies get 1/16 world unit of padding per
@@ -33,7 +127,7 @@ docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --st
 
 ### Static and dynamic friction
 
-Rigid bodies and walls now have separate static and dynamic friction
+Rigid bodies and walls have separate static and dynamic friction
 coefficients. Both default to zero so existing replays keep their behavior.
 Use `--friction 49152 32768` for a static coefficient of 0.75 and a
 dynamic coefficient of 0.5 on every surface.
@@ -145,7 +239,8 @@ Keep body and wall IDs separate. `update` inserts or replaces a proxy,
 bound. Include every overlap, even exact edge contact. False positives are
 safe. `Bounds` uses inclusive left, bottom, right and top coordinates in
 raw Q16.16 units with 30 extra fractional bits. The engine handles ordering
-and exact shape tests.
+and exact shape tests. The optional `cast` method can prune candidates
+along a path. Its default implementation queries the swept bounds.
 
 `//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
 for the CLI. From this repository, build the library with
@@ -155,7 +250,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.3` produces the tag `v0.8.3`. Unchanged versions
+commit. For example, `0.8.4` produces the tag `v0.8.4`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -188,6 +283,7 @@ rigid [--stats] [--broad-phase tree|exhaustive]
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
   [at T action args...]...
+  [query T filters... operation args...]...
 ```
 
 Supply one group per body, then optional axis-aligned static rectangles.
@@ -229,6 +325,21 @@ in input order before integration.
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
 | `at T gravity ay` | Change gravity and wake all bodies |
 
+### Replay queries
+
+Append observations after all edits. Use any number of requests with
+the optional filters in the order shown below.
+
+```text
+query T [bodies|walls] [awake] [skip-body ID] [skip-wall ID] operation args...
+```
+
+Tick zero observes the initial scene. Later queries run after the specified
+step, including that tick's edits. The `-final` modes accept only queries
+for the final tick. `awake` excludes sleeping bodies and keeps walls.
+For example, `query 12 bodies awake skip-body 0 circle 0 0 131072` finds
+awake bodies other than body 0 within two units of the origin at tick 12.
+
 ### Replay records
 
 | Tag | Fields after the tag |
@@ -242,6 +353,9 @@ in input order before integration.
 | `R` | tick, ID, angle, omega, moment of inertia |
 | `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
 | `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
+| `U` | tick, zero-based query index in input order, result count including zero for a miss |
+| `O` | tick, query index, wall flag (0/1), ID of overlapping target |
+| `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
 
 The `Q` work counters cover both sweeps and contact refreshes. They reset
 at the start of each step. Visits count tree nodes or exhaustive slots.
@@ -363,7 +477,9 @@ distance, material mixing, wake behavior and tangential impact response.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and
-rotating sweeps. To include the optional 10,000-body workloads, run
+rotating sweeps. The [query checks](tests/check_queries.py) cover filters,
+boundaries, thin walls, hit ordering and exact rational reference cases.
+To include the optional 10,000-body workloads, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
 
 Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`

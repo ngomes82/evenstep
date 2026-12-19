@@ -1,0 +1,119 @@
+* { box-sizing: border-box }
+:root {
+  --bg: #0c1016; --panel: #131820; --raised: #1c232d; --line: #29313e;
+  --text: #eff3f8; --muted: #99a6b9; --accent: #68e0c2; --mono: "SFMono-Regular", Consolas, monospace;
+  font: 14px/1.4 Inter, "Segoe UI", system-ui, sans-serif;
+  background: var(--bg); color: var(--text);
+}
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column; overflow: hidden }
+[hidden] { display: none !important }
+button, select, input { cursor: pointer; font: inherit; color: inherit }
+button, select { border: 1px solid transparent; background: transparent; border-radius: 7px }
+button { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; color: #c4cede }
+button:hover, select:hover { background: #252e3b; color: white }
+button:disabled { opacity: .36; cursor: default; background: transparent }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+select { background: var(--raised); border-color: #313a47; padding: 6px 10px }
+.symbols { position: absolute; width: 0; height: 0 }
+svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+header, .brand, .buttons, .playback, .time, .camera, .speed, .selection, h2 { display: flex; align-items: center }
+header { padding: 0 21px; min-height: 61px; gap: 17px; border-bottom: 1px solid var(--line); background: var(--panel) }
+.brand { font-weight: 650; letter-spacing: -.6px; font-size: 19px; gap: 9px }
+.brand svg { fill: var(--accent); stroke: none; width: 25px; height: 25px }
+.divider { height: 19px; width: 1px; background: #374050 }
+.subtitle, #source { color: var(--muted); font-size: 13px }
+.spacer { flex: 1 }
+.status { display: flex; align-items: center; gap: 8px; color: #f8c37c; font-size: 13px; font-weight: 500 }
+.status::before { content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50% }
+.status.playing { color: var(--accent) }
+.status.done { color: #b8c4d5 }
+.status.error { color: #ff9889 }
+#panel { background: var(--raised); border-color: var(--line) }
+main { display: flex; flex: 1; min-height: 0; position: relative }
+.workspace { flex: 1; min-width: 0; display: flex; flex-direction: column }
+#stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: radial-gradient(ellipse at 48% 47%, #121c29, #0b1017 78%) }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab }
+canvas:active { cursor: grabbing }
+.caption, .hint, .scale, #warning, #notice { position: absolute; pointer-events: none; text-shadow: 0 1px 5px #080c12 }
+.caption { left: 26px; top: 23px; max-width: calc(100% - 230px) }
+h1 { font-weight: 590; letter-spacing: -.5px; font-size: 22px; margin: 0 0 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+#description, .hint, .scale { color: var(--muted); font-size: 12px }
+#description { font: 12px var(--mono) }
+.camera { position: absolute; top: 24px; right: 24px; background: #151c26f2; border: 1px solid #303947; border-radius: 9px; padding: 2px; box-shadow: 0 5px 12px #0002 }
+.camera button { height: 30px; width: 32px; font-size: 18px }
+#fit { border-left-color: #303947; border-radius: 0 6px 6px 0; margin-left: 3px; width: 37px }
+#zoom { font: 12px var(--mono); text-align: center; min-width: 50px }
+.scale { bottom: 22px; left: 25px; font: 11px var(--mono) }
+.scale i { display: block; border: 1px solid #8292a9; border-top: 0; height: 6px; margin-top: 2px }
+.hint { right: 24px; bottom: 19px; color: #8592a5 }
+.hint b { margin: 0 6px }
+#notice, #warning { left: 50%; transform: translateX(-50%); border-radius: 7px; color: #ffc880; border: 1px solid #79563e; background: #30251bf2; padding: 9px 15px; text-align: center; font-size: 13px }
+#notice { bottom: 12%; width: max-content; max-width: 85%; overflow-wrap: anywhere }
+#warning { top: 24px; color: #ff9b91; border-color: #823f3e; background: #321e24 }
+.transport { background: var(--panel); border-top: 1px solid var(--line); padding: 14px 25px 18px }
+.time { gap: 16px; font: 12px var(--mono); color: var(--muted) }
+#elapsed { color: var(--text) }
+#seek { flex: 1; min-width: 0; height: 18px; margin: 0; appearance: none; background: transparent; --played: 0%; --loaded: 0% }
+#seek { background: linear-gradient(to right, var(--accent) var(--played), #5a6d7b var(--played) var(--loaded), #303946 var(--loaded)) center/100% 4px no-repeat }
+#seek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px #6ce1c127 }
+#seek::-moz-range-thumb { width: 12px; height: 12px; border: none; border-radius: 50%; background: var(--accent) }
+.playback { margin-top: 11px; justify-content: space-between; gap: 12px }
+.buttons { gap: 5px }
+#play { background: var(--accent); color: #0a2826; height: 37px; width: 42px }
+#play:hover { background: #94f1d8 }
+.readout { color: var(--muted); font: 13px var(--mono) }
+.readout strong { color: var(--text) }
+.speed { gap: 10px; color: var(--muted); font-size: 13px }
+.speed select { color: var(--text); min-width: 67px; font-variant-numeric: tabular-nums }
+aside { width: 297px; background: var(--panel); overflow-y: auto; border-left: 1px solid var(--line); scrollbar-width: thin }
+aside section { padding: 21px 22px 23px; border-bottom: 1px solid var(--line) }
+aside section:last-child { border-bottom: 0 }
+h2 { margin: 0 0 16px; color: #b1bece; font-size: 11px; font-weight: 650; letter-spacing: 1.45px; text-transform: uppercase; gap: 8px }
+h2 svg { width: 15px; height: 15px }
+.counts { display: grid; grid-template-columns: repeat(3, 1fr); margin: 0 0 19px; font-size: 12px; color: var(--muted) }
+.counts div + div { border-left: 1px solid var(--line); padding-left: 14px }
+.counts strong { display: block; font: 500 21px/1.3 var(--mono); color: var(--text) }
+#awakeCount { color: var(--accent) }
+dl { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 11px 6px; font-size: 13px; margin: 0 }
+dt { color: var(--muted) }
+dd { margin: 0; text-align: right; color: #dce5f0; font: 12px var(--mono); overflow-wrap: anywhere }
+.selection { gap: 8px; margin: -3px 0 16px }
+#swatch { width: 11px; height: 11px; border-radius: 3px }
+#body { flex: 1; min-width: 78px; background-color: transparent; border-color: transparent; padding: 5px 0; font-weight: 550 }
+#body option { background: #1b2431 }
+#state { color: var(--accent); font-size: 12px }
+#follow { border-color: var(--line); height: 30px; width: 30px }
+#follow[aria-pressed=true] { color: var(--accent); background: #1a3636 }
+.layers { display: grid; gap: 13px }
+.layers label { display: flex; justify-content: space-between; align-items: center; color: #cfdae7; font-size: 13px; cursor: pointer }
+.layers input { appearance: none; margin: 0; background: #374456; width: 29px; height: 17px; border-radius: 12px; padding: 3px }
+.layers input::after { display: block; content: ""; width: 11px; height: 11px; background: #dce5ef; border-radius: 50% }
+.layers input:checked { background: var(--accent) }
+.layers input:checked::after { background: #10302e; transform: translateX(12px) }
+@media(max-height: 870px) {
+  aside section { padding: 16px 19px }
+  h2 { margin-bottom: 12px }
+  .layers, dl { row-gap: 8px }
+  .counts, .selection { margin-bottom: 14px }
+  .transport { padding: 11px 20px 14px }
+}
+@media(max-width: 850px) {
+  aside { position: absolute; right: 0; top: 0; bottom: 0; width: min(300px, 92vw); box-shadow: -8px 0 30px #0004 }
+  .hint, #source { display: none }
+}
+@media(max-width: 580px) {
+  header { gap: 10px; padding: 0 12px; min-height: 52px }
+  .subtitle, .divider, .speed label { display: none }
+  .transport { padding: 12px 10px }
+  .buttons { gap: 0 }
+  .buttons button { width: 28px }
+  #play { width: 32px; height: 32px }
+  .playback { gap: 4px }
+  .readout { font-size: 11px }
+  .caption { left: 13px; top: 13px; max-width: calc(100% - 155px) }
+  .camera { top: 14px; right: 11px }
+  h1 { font-size: 17px }
+  #description { font-size: 10px }
+  .camera button, #fit { width: 26px }
+  #zoom { min-width: 43px }
+}

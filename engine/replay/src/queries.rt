@@ -1,0 +1,86 @@
+//! Read-only observations of a completed replay frame.
+
+use evenstep::{Aabb, BroadPhase, CastHit, IndexedWorld, QueryBox, QueryFilter, QueryTarget};
+
+#[derive(Drop)]
+pub struct Request {
+    pub tick: u32,
+    pub kind: String,
+    pub filter: QueryFilter,
+    pub start: (i32, i32),
+    pub end: (i32, i32),
+    pub size: (i32, i32),
+    pub angle: i32,
+}
+
+#[unconfined]
+fn begin(tick: u32, index: usize, count: usize) {
+    println!("U,{},{},{}", tick, index, count);
+}
+
+#[unconfined]
+fn targets(tick: u32, index: usize, hits: Vec<QueryTarget>) {
+    begin(tick, index, hits.len());
+    for h in hits.iter() {
+        let wall = if h.wall { 1u32 } else { 0u32 };
+        println!("O,{},{},{},{}", tick, index, wall, h.id);
+    }
+}
+
+#[unconfined]
+fn hit(tick: u32, index: usize, h: &CastHit) {
+    let wall = if h.target.wall { 1u32 } else { 0u32 };
+    let inside = if h.started_inside { 1u32 } else { 0u32 };
+    println!("H,{},{},{},{},{},{},{},{},{},{},{},{}", tick, index, wall, h.target.id,
+             h.fraction, h.center.0, h.center.1, h.point.0, h.point.1,
+             h.normal.0, h.normal.1, inside);
+}
+
+#[unconfined]
+fn first(tick: u32, index: usize, result: Option<CastHit>) {
+    if let Some(h) = result {
+        begin(tick, index, 1);
+        hit(tick, index, &h);
+    } else {
+        begin(tick, index, 0);
+    }
+}
+
+#[unconfined]
+fn all(tick: u32, index: usize, hits: Vec<CastHit>) {
+    begin(tick, index, hits.len());
+    for h in hits.iter() { hit(tick, index, h); }
+}
+
+#[unconfined]
+pub fn observe<B: BroadPhase>(world: &mut IndexedWorld<B>, tick: u32, requests: &[Request]) -> Option<()> {
+    for (index, q) in requests.iter().enumerate() {
+        if q.tick != tick { continue; }
+        let kind = q.kind.as_str();
+        let filter = &q.filter;
+        if kind == "point" {
+            targets(tick, index, world.query_point(q.start, filter));
+        } else if kind == "aabb" {
+            let area = Aabb { x: (q.start.0, q.end.0), y: (q.start.1, q.end.1) };
+            targets(tick, index, world.query_aabb(&area, filter)?);
+        } else if kind == "circle" {
+            targets(tick, index, world.query_circle(q.start, q.size.0, filter)?);
+        } else if kind == "ray" {
+            first(tick, index, world.ray_cast(q.start, q.end, filter));
+        } else if kind == "ray-all" {
+            all(tick, index, world.ray_cast_all(q.start, q.end, filter));
+        } else {
+            let shape = QueryBox::new(q.start, q.size, q.angle)?;
+            if kind == "box" {
+                targets(tick, index, world.query_box(&shape, filter));
+            } else if kind == "cast" {
+                first(tick, index, world.shape_cast(&shape, q.end, filter));
+            } else if kind == "cast-all" {
+                all(tick, index, world.shape_cast_all(&shape, q.end, filter));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(())
+}

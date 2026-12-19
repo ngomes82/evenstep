@@ -9,6 +9,7 @@ use crate::dynamics::{self, Control};
 use crate::friction::Friction;
 use crate::integrator::{Integrator, Rk4, TICK};
 use crate::obb;
+use crate::query::{CastHit, Query, QueryBox, QueryFilter, QueryTarget};
 use crate::rigid;
 use crate::rigid_solver;
 use crate::rotation::{self, ONE, Spin};
@@ -184,6 +185,56 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn contacts(&self) -> &[Contact] {
         self.contacts.as_slice()
+    }
+
+    // The mutable borrow is for reusable index scratch. Queries never
+    // advance time, wake bodies, or change simulation counters.
+    fn search(&mut self, mut q: Query, filter: &QueryFilter) -> Query {
+        q.run(&mut self.index, self.bodies.as_slice(), self.spins.as_slice(),
+              self.solids.as_slice(), self.states.as_slice(), filter);
+        q
+    }
+
+    /// Closed point containment, walls first and then bodies in ID order.
+    pub fn query_point(&mut self, point: (i32, i32), filter: &QueryFilter) -> Vec<QueryTarget> {
+        self.search(Query::point(point), filter).targets()
+    }
+
+    /// Exact rectangle intersection. Inverted bounds return None.
+    pub fn query_aabb(&mut self, area: &Aabb, filter: &QueryFilter) -> Option<Vec<QueryTarget>> {
+        Some(self.search(Query::aabb(area)?, filter).targets())
+    }
+
+    pub fn query_box(&mut self, shape: &QueryBox, filter: &QueryFilter) -> Vec<QueryTarget> {
+        self.search(Query::rectangle(shape), filter).targets()
+    }
+
+    /// Includes targets touching the disk. Negative radii return None.
+    pub fn query_circle(&mut self, center: (i32, i32), radius: i32,
+                        filter: &QueryFilter) -> Option<Vec<QueryTarget>> {
+        Some(self.search(Query::circle(center, radius)?, filter).targets())
+    }
+
+    /// First hit on the closed segment from start to end, or None.
+    pub fn ray_cast(&mut self, start: (i32, i32), end: (i32, i32),
+                    filter: &QueryFilter) -> Option<CastHit> {
+        self.search(Query::point(start).cast(end, true), filter).first()
+    }
+
+    pub fn ray_cast_all(&mut self, start: (i32, i32), end: (i32, i32),
+                        filter: &QueryFilter) -> Vec<CastHit> {
+        self.search(Query::point(start).cast(end, false), filter).all()
+    }
+
+    /// Translate the box to the requested end center at its initial angle.
+    pub fn shape_cast(&mut self, shape: &QueryBox, end: (i32, i32),
+                      filter: &QueryFilter) -> Option<CastHit> {
+        self.search(Query::rectangle(shape).cast(end, true), filter).first()
+    }
+
+    pub fn shape_cast_all(&mut self, shape: &QueryBox, end: (i32, i32),
+                          filter: &QueryFilter) -> Vec<CastHit> {
+        self.search(Query::rectangle(shape).cast(end, false), filter).all()
     }
 
     fn mix_friction(&mut self, edited: bool) {

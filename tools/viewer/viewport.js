@@ -1,0 +1,328 @@
+// Coordinates in the replay are Q16.16 and Y-up. Only the viewport uses pixels.
+export const ONE = 65536;
+const el = id => document.getElementById(id);
+const on = id => el(id).checked;
+const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+const TAU = 2 * Math.PI;
+
+export function color(b) {
+  if (b.frozen) return '#fb8177';
+  if (b.sleep) return '#8999b3';
+  if (b.w > 2 * b.h) return '#63dec5';
+  if (b.h > 1.2 * b.w) return '#79abff';
+  return ['#ffab65', '#bc9cff', '#6ddcc8', '#70bfff', '#f4cf70'][b.id % 5];
+}
+
+function line(ctx, x1, y1, x2, y2) {
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+}
+
+function dot(ctx, x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+  ctx.fill();
+}
+
+function arrow(ctx, x, y, dx, dy, ink) {
+  const len = Math.hypot(dx, dy);
+  if (len < 4) return;
+  const size = Math.min(7, len * .35);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.atan2(dy, dx));
+  ctx.strokeStyle = ctx.fillStyle = ink;
+  ctx.lineWidth = 1.6;
+  line(ctx, 0, 0, len - size, 0);
+  ctx.beginPath();
+  ctx.moveTo(len, 0);
+  ctx.lineTo(len - size, -size * .5);
+  ctx.lineTo(len - size, size * .5);
+  ctx.fill();
+  ctx.restore();
+}
+
+export class Viewport {
+  constructor(canvas, meta) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.meta = meta;
+    this.zoom = 1;
+    this.cx = this.cy = 0;
+    this.removed = new Map();
+    for (const [tick, action, id] of meta.events) {
+      if (action === 'remove-solid') this.removed.set(id, tick);
+    }
+    this.resize();
+  }
+
+  resize() {
+    this.width = this.canvas.clientWidth;
+    this.height = this.canvas.clientHeight;
+    const ratio = Math.min(3, window.devicePixelRatio || 1);
+    this.canvas.width = this.width * ratio;
+    this.canvas.height = this.height * ratio;
+    this.ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  }
+
+  fit(frame) {
+    let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
+    const include = (x0, y0, x1, y1) => {
+      left = Math.min(left, x0);
+      right = Math.max(right, x1);
+      bottom = Math.min(bottom, y0);
+      top = Math.max(top, y1);
+    };
+    for (const b of frame.bodies) {
+      const c = Math.abs(Math.cos(b.a)), s = Math.abs(Math.sin(b.a));
+      const w = b.w * c + b.h * s, h = b.h * c + b.w * s;
+      include(b.x - w, b.y - h, b.x + w, b.y + h);
+    }
+    this.meta.walls.forEach((wall, id) => {
+      if (!(this.removed.get(id) <= frame.tick)) include(...wall.map(x => x / ONE));
+    });
+    if (!Number.isFinite(left)) include(-5, -3, 5, 3);
+    this.cx = (left + right) / 2;
+    this.cy = (top + bottom) / 2;
+    this.base = Math.max(.0001, Math.min(this.width * .86 / (right - left),
+      Math.max(10, this.height - 128) * .89 / (top - bottom)));
+    this.zoom = 1;
+  }
+
+  get scale() { return this.base * this.zoom; }
+  X(x) { return this.width / 2 + (x - this.cx) * this.scale; }
+  Y(y) { return this.height / 2 + 12 - (y - this.cy) * this.scale; }
+
+  zoomAt(factor, x = this.width / 2, y = this.height / 2 + 12) {
+    const old = this.scale;
+    this.zoom = clamp(this.zoom * factor, .025, 10000);
+    const diff = 1 / old - 1 / this.scale;
+    this.cx += (x - this.width / 2) * diff;
+    this.cy -= (y - this.height / 2 - 12) * diff;
+  }
+
+  pick(frame, x, y) {
+    for (let i = frame.bodies.length - 1; i >= 0; --i) {
+      const b = frame.bodies[i];
+      const dx = x - this.X(b.x), dy = this.Y(b.y) - y;
+      const c = Math.cos(b.a), s = Math.sin(b.a);
+      if (Math.abs(dx * c + dy * s) <= Math.max(3, b.w * this.scale)
+          && Math.abs(dy * c - dx * s) <= Math.max(3, b.h * this.scale)) return b.id;
+    }
+    return null;
+  }
+
+  grid() {
+    const ctx = this.ctx;
+    const raw = 65 / this.scale;
+    const power = 10 ** Math.floor(Math.log10(raw));
+    const step = [1, 2, 5, 10].find(n => n * power >= raw) * power;
+    const pixels = step * this.scale;
+    el('scaleText').textContent = Number(step.toPrecision(4)) + ' u';
+    el('scaleLine').style.width = pixels + 'px';
+    el('zoom').textContent = Math.round(this.zoom * 100) + '%';
+    if (!on('grid')) return;
+    const ox = this.X(0) % pixels, oy = this.Y(0) % pixels;
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = '#8199b512';
+    for (let x = ox; x < this.width; x += pixels) {
+      const p = Math.round(x) + .5;
+      line(ctx, p, 0, p, this.height);
+    }
+    for (let y = oy; y < this.height; y += pixels) {
+      const p = Math.round(y) + .5;
+      line(ctx, 0, p, this.width, p);
+    }
+    ctx.fillStyle = '#9bb4cf36';
+    for (let x = ox; x < this.width; x += pixels / 2)
+      for (let y = oy; y < this.height; y += pixels / 2)
+        ctx.fillRect(Math.round(x), Math.round(y), 1.5, 1.5);
+    ctx.strokeStyle = '#92abb733';
+    line(ctx, this.X(0), 0, this.X(0), this.height);
+    line(ctx, 0, this.Y(0), this.width, this.Y(0));
+  }
+
+  wall(rect) {
+    const ctx = this.ctx;
+    const [l, b, r, t] = rect.map(v => v / ONE);
+    const x = this.X(l), y = this.Y(t);
+    const w = Math.max(1, this.X(r) - x), h = Math.max(1, this.Y(b) - y);
+    const x0 = Math.max(x, 0), x1 = Math.min(this.width, x + w);
+    const y0 = Math.max(y, 0), y1 = Math.min(this.height, y + h);
+    if (x1 < x0 || y1 < y0) return;
+    ctx.save();
+    ctx.fillStyle = '#27323f';
+    ctx.strokeStyle = '#738193';
+    ctx.lineWidth = 1;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    ctx.strokeStyle = '#425062';
+    const offset = (x0 + y0) % 10;
+    for (let i = x0 - offset; i < x1 + y1 - y0; i += 10)
+      line(ctx, i, y0, i - (y1 - y0), y1);
+    ctx.restore();
+  }
+
+  body(b, selected, marked) {
+    const ctx = this.ctx;
+    const x = this.X(b.x), y = this.Y(b.y);
+    const w = Math.max(.6, b.w * this.scale), h = Math.max(.6, b.h * this.scale);
+    if (x < -w-h || x > this.width+w+h || y < -w-h || y > this.height+w+h) return;
+    const ink = color(b);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-b.a);
+    ctx.fillStyle = ink + (selected ? '83' : b.sleep ? '24' : '53');
+    ctx.strokeStyle = marked ? '#ffed97' : ink;
+    ctx.lineWidth = selected || marked ? 2 : 1.35;
+    ctx.fillRect(-w, -h, w * 2, h * 2);
+    ctx.strokeRect(-w, -h, w * 2, h * 2);
+    if (Math.min(w, h) > 5) {
+      ctx.lineWidth = 2.5;
+      line(ctx, -Math.min(6, w / 2), -h + 3, Math.min(6, w / 2), -h + 3);
+    }
+    if (selected) {
+      ctx.strokeStyle = '#eff5ff';
+      ctx.lineWidth = 1.7;
+      const d = Math.min(10, w + 3, h + 3);
+      for (const i of [-1, 1]) for (const j of [-1, 1]) {
+        const u = i * (w + 5), v = j * (h + 5);
+        ctx.beginPath();
+        ctx.moveTo(u - i * d, v);
+        ctx.lineTo(u, v);
+        ctx.lineTo(u, v - j * d);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    if (on('ids') && Math.min(w, h) >= 8) {
+      ctx.font = 'bold 12px Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f0f6ff';
+      ctx.fillText(b.id, x, y);
+    }
+    if (on('vectors')) {
+      const length = Math.hypot(b.vx, b.vy);
+      const factor = Math.min(this.scale * .24, 175 / Math.max(length, .00001));
+      if (length * factor > 5) {
+        const dx = b.vx / length, dy = -b.vy / length;
+        const pad = on('ids') ? 11 : 0;
+        arrow(ctx, x + dx * pad, y + dy * pad, b.vx * factor, -b.vy * factor, '#ffdc94');
+      }
+    }
+  }
+
+  trail(frame, history, selected) {
+    const ctx = this.ctx;
+    const start = frame.tick - 90;
+    const b = frame.byId.get(selected);
+    if (!b) return;
+    ctx.fillStyle = color(b);
+    for (let t = frame.tick - 1; t >= start; t -= 3) {
+      const p = history.get(t)?.byId.get(selected);
+      if (!p) break;
+      ctx.globalAlpha = .65 * (t - start) / 90;
+      dot(ctx, this.X(p.x), this.Y(p.y), 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  contacts(frame) {
+    const ctx = this.ctx;
+    const mark = (x, y, nx, ny) => {
+      const u = this.X(x), v = this.Y(y);
+      ctx.fillStyle = '#ff937f';
+      dot(ctx, u, v, 3);
+      arrow(ctx, u, v, nx * 17, -ny * 17, '#ff937f');
+    };
+    for (const [, , , x, y, nx, ny] of frame.P) mark(x / ONE, y / ONE, nx / ONE, ny / ONE);
+    // Legacy C rows contain only an axis and side. Draw the overlap midpoint.
+    for (const [a, b, wall, vertical, sign] of frame.C) {
+      const owner = frame.byId.get(a), other = frame.byId.get(b);
+      const r = wall ? this.meta.walls[b]?.map(v => v / ONE)
+        : other && [other.x - other.w, other.y - other.h, other.x + other.w, other.y + other.h];
+      if (!owner || !r) continue;
+      const x = (Math.max(r[0], owner.x - owner.w) + Math.min(r[2], owner.x + owner.w)) / 2;
+      const y = (Math.max(r[1], owner.y - owner.h) + Math.min(r[3], owner.y + owner.h)) / 2;
+      mark(x, y, vertical ? 0 : sign, vertical ? sign : 0);
+    }
+  }
+
+  queries(frame) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = ctx.fillStyle = '#f6df73';
+    for (const [index] of frame.U) {
+      const [, kind, ...raw] = this.meta.queries[index];
+      const [x, y, a, b, angle, ex, ey] = raw.map(v => v / ONE);
+      const u = this.X(x), v = this.Y(y);
+      ctx.setLineDash([5, 4]);
+      if (kind === 'circle') {
+        ctx.beginPath();
+        ctx.arc(u, v, a * this.scale, 0, TAU);
+        ctx.stroke();
+      } else if (kind === 'point') {
+        dot(ctx, u, v, 4);
+      } else if (kind === 'aabb') {
+        ctx.strokeRect(u, v, this.X(a) - u, this.Y(b) - v);
+      } else if (kind.startsWith('ray')) {
+        line(ctx, u, v, this.X(a), this.Y(b));
+      } else {
+        const outline = (px, py) => {
+          ctx.save();
+          ctx.translate(this.X(px), this.Y(py));
+          ctx.rotate(-angle);
+          ctx.strokeRect(-a * this.scale, -b * this.scale, 2 * a * this.scale, 2 * b * this.scale);
+          ctx.restore();
+        };
+        outline(x, y);
+        if (kind.startsWith('cast')) {
+          outline(ex, ey);
+          line(ctx, u, v, this.X(ex), this.Y(ey));
+          for (const [id, , , , cx, cy] of frame.H)
+            if (id === index) outline(cx / ONE, cy / ONE);
+        }
+      }
+    }
+    ctx.setLineDash([]);
+    for (const [, , , , , , x, y, nx, ny] of frame.H) {
+      const u = this.X(x / ONE), v = this.Y(y / ONE);
+      dot(ctx, u, v, 4);
+      arrow(ctx, u, v, nx / ONE * 25, -ny / ONE * 25, '#f6df73');
+    }
+    ctx.restore();
+  }
+
+  draw(frame, history, selected, follow) {
+    const b = frame.byId.get(selected);
+    if (follow && b) { this.cx = b.x; this.cy = b.y; }
+    this.ctx.clearRect(0, 0, this.width, this.height);
+    this.grid();
+    this.meta.walls.forEach((r, id) => {
+      if (!(this.removed.get(id) <= frame.tick)) this.wall(r);
+    });
+    if (on('trail')) this.trail(frame, history, selected);
+    const marked = new Set();
+    if (on('queries')) {
+      for (const [, wall, id] of [...frame.O, ...frame.H]) {
+        if (!wall) marked.add(id);
+        else {
+          const [l, b, r, t] = this.meta.walls[id].map(v => v / ONE);
+          this.ctx.strokeStyle = '#f6df73';
+          this.ctx.lineWidth = 2;
+          this.ctx.strokeRect(this.X(l), this.Y(t), (r-l)*this.scale, (t-b)*this.scale);
+        }
+      }
+    }
+    for (const body of frame.bodies) this.body(body, body.id === selected, marked.has(body.id));
+    if (on('normals')) this.contacts(frame);
+    if (on('queries')) this.queries(frame);
+  }
+}

@@ -3,9 +3,10 @@
 use crate::collision::{self, Aabb, Body};
 use crate::motion::{advance_axis, coordinate};
 pub use crate::dynamics::{step, step_with};
+pub use crate::scene::{Settings, World};
 
 #[total]
-fn span(center: i32, half: i32) -> (i64, i64) {
+pub(crate) fn span(center: i32, half: i32) -> (i64, i64) {
     (center as i64 - half as i64, center as i64 + half as i64)
 }
 
@@ -72,6 +73,9 @@ pub(crate) fn project(body: &Body, solids: &[Aabb], vertical: bool) -> Axis {
     let mut low = i32::MIN as i64;
     let mut high = i32::MAX as i64;
     for solid in solids.iter() {
+        if solid.x.0 >= solid.x.1 {
+            continue;
+        }
         let (along, across) = if vertical { (solid.y, solid.x) } else { (solid.x, solid.y) };
         if overlap(cross, (across.0 as i64, across.1 as i64)) {
             let lower_face = along.0 as i64 - half as i64;

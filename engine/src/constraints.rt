@@ -1,0 +1,133 @@
+//! Frictionless projected Gauss-Seidel in momentum units.
+
+use crate::collision::Body;
+use crate::contacts::Contact;
+use crate::dynamics::{Control, velocity};
+use crate::integrator::{Integrator, TICK};
+
+#[derive(Drop)]
+struct Row {
+    mass: i128,
+    free: i128,
+    momentum: i128,
+    load: i128,
+    speed: i32,
+}
+
+// For a stationary stack the supporting impulse is the weight of the
+// subtree over one tick. Seed one path to the floor on a cold start. PGS
+// can redistribute the load when there are multiple supporting faces.
+fn seed(rows: &mut [Row], contacts: &mut [Contact], order: &mut Vec<usize>,
+        states: &[Control], gravity: i32) {
+    while let Some(index) = order.pop() {
+        let c = contacts.get_mut(index).expect("support contact");
+        let (top, base) = if (c.normal > 0) == (gravity < 0) { (c.a, c.b) } else { (c.b, c.a) };
+        if states.get(top).expect("member").sleeping {
+            continue;
+        }
+        let row = rows.get(top).expect("supported body");
+        if row.speed != 0 {
+            continue;
+        }
+        let load = row.load;
+        if c.impulse == 0 {
+            c.impulse = load;
+        }
+        if !c.wall {
+            let lower = rows.get_mut(base).expect("base");
+            lower.load = lower.load.saturating_add(load);
+        }
+    }
+}
+
+fn apply(rows: &mut [Row], c: &Contact, delta: i128) {
+    let impulse = delta.saturating_mul(c.normal as i128);
+    let a = rows.get_mut(c.a).expect("contact owner");
+    a.momentum = a.momentum.saturating_add(impulse);
+    if !c.wall {
+        let b = rows.get_mut(c.b).expect("contact partner");
+        b.momentum = b.momentum.saturating_sub(impulse);
+    }
+}
+
+fn correction(rows: &[Row], c: &Contact) -> i128 {
+    let a = rows.get(c.a).expect("contact owner");
+    let change = if c.wall {
+        0i128.saturating_sub(a.momentum)
+    } else {
+        let b = rows.get(c.b).expect("contact partner");
+        // -relative speed divided by the sum of inverse masses.
+        let lhs = b.momentum.saturating_mul(a.mass);
+        let rhs = a.momentum.saturating_mul(b.mass);
+        lhs.saturating_sub(rhs).checked_div(a.mass.saturating_add(b.mass)).expect("mass")
+    };
+    change.saturating_mul(c.normal as i128)
+}
+
+fn resting(rows: &[Row], c: &Contact, threshold: i32) -> bool {
+    let u = rows.get(c.a).expect("contact owner").speed;
+    let v = if c.wall { 0 } else { rows.get(c.b).expect("contact partner").speed };
+    let closing = (v as i64 - u as i64).saturating_mul(c.normal as i64);
+    // Let the swept impact solver handle fast approaches and restitution.
+    closing <= 0 || closing < threshold as i64
+}
+
+pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
+                                  states: &mut [Control], order: &mut Vec<usize>,
+                                  vertical: bool, gravity: i32, integrator: &I,
+                                  iterations: u32, threshold: i32) {
+    let mut rows = Vec::new();
+    for (body, s) in bodies.iter().zip(states.iter()) {
+        let (position, speed) = if vertical {
+            (body.position.1, body.velocity.1)
+        } else {
+            (body.position.0, body.velocity.0)
+        };
+        let predicted = if s.live && !s.sleeping {
+            integrator.integrate(position, speed, gravity, TICK).1
+        } else {
+            speed
+        };
+        let mass = body.mass as i128;
+        let free = mass.saturating_mul(predicted as i128);
+        let load = if free < 0 { 0i128.saturating_sub(free) } else { free };
+        rows.push(Row { mass, free, momentum: free, load, speed });
+    }
+    if vertical {
+        seed(rows.as_mut_slice(), contacts, order, states, gravity);
+    }
+    let mut active = Vec::new();
+    for (index, c) in contacts.iter_mut().enumerate() {
+        if c.vertical != vertical || states.get(c.a).expect("owner").sleeping {
+            continue;
+        }
+        if !resting(rows.as_slice(), c, threshold) {
+            c.impulse = 0;
+            continue;
+        }
+        active.push(index);
+        apply(rows.as_mut_slice(), c, c.impulse);
+    }
+    for _ in 0..iterations {
+        for index in active.iter() {
+            let c = contacts.get_mut(*index).expect("active contact");
+            let old = c.impulse;
+            let total = old.saturating_add(correction(rows.as_slice(), c));
+            // Clamp the accumulated impulse. A later pass can release load.
+            c.impulse = if total > 0 { total } else { 0 };
+            apply(rows.as_mut_slice(), c, c.impulse.saturating_sub(old));
+        }
+    }
+    for (s, row) in states.iter_mut().zip(rows.iter()) {
+        let solved = if row.momentum == row.free {
+            None
+        } else {
+            Some(velocity(row.momentum, row.mass))
+        };
+        if vertical {
+            s.y = solved;
+        } else {
+            s.x = solved;
+        }
+    }
+}

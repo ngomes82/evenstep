@@ -7,6 +7,19 @@ use crate::world::{Axis, overlap, project};
 
 const ONE: i128 = 65536;
 
+/// Optional per-axis velocities from the persistent contact solver.
+#[derive(Drop)]
+pub(crate) struct Control {
+    pub live: bool,
+    pub sleeping: bool,
+    pub island: usize,
+    pub quiet: u32,
+    pub supported: bool,
+    pub disturbed: bool,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
 #[derive(Drop)]
 struct Flight {
     axis: Axis,
@@ -21,6 +34,11 @@ struct Flight {
     normal: i32,
     fixed: bool,
     hits_left: usize,
+    live: bool,
+    sleeping: bool,
+    island: usize,
+    constrained: bool,
+    bounce_threshold: i32,
 }
 
 fn center(position: i64) -> i32 {
@@ -31,6 +49,7 @@ fn center(position: i64) -> i32 {
 // Keep the segment's initial state so an early impact can be integrated
 // at its own time, before applying the impulse and restarting the flight.
 fn predict<I: Integrator>(p: &mut Flight, integrator: &I, gravity: i32, remaining: i64) {
+    p.constrained = false;
     p.origin = center(p.position);
     let (drift, speed) = integrator.integrate(p.origin, p.velocity, gravity, remaining);
     p.drift = drift;
@@ -39,7 +58,7 @@ fn predict<I: Integrator>(p: &mut Flight, integrator: &I, gravity: i32, remainin
 }
 
 fn incoming<I: Integrator>(p: &Flight, integrator: &I, gravity: i32, remaining: i64) -> i32 {
-    if remaining == 0 {
+    if remaining == 0 || p.constrained {
         return p.final_velocity;
     }
     let elapsed = p.duration.saturating_sub(remaining);
@@ -67,18 +86,31 @@ fn schedule(best: &mut Hit, remaining: i64, gap: i64, closing: i64, a: usize, b:
 
 fn next_hit(paths: &[Flight], remaining: i64) -> Option<Hit> {
     let mut best = Hit { delay: remaining.saturating_add(1), a: 0, b: 0 };
+    let mut moving = false;
     for (i, p) in paths.iter().enumerate() {
+        if !p.live || p.sleeping {
+            continue;
+        }
         if p.drift > 0 || (p.drift == 0 && p.final_velocity > 0) {
+            moving = true;
             let gap = p.axis.high.saturating_mul(TICK).saturating_sub(p.position);
             schedule(&mut best, remaining, gap, p.drift as i64, i, i);
         } else if p.drift < 0 || (p.drift == 0 && p.final_velocity < 0) {
+            moving = true;
             let gap = p.position.saturating_sub(p.axis.low.saturating_mul(TICK));
             schedule(&mut best, remaining, gap, 0i64 - p.drift as i64, i, i);
         }
     }
+    if !moving {
+        return None;
+    }
     for (i, p) in paths.iter().enumerate() {
-        for (j, q) in paths.iter().take(i).enumerate() {
-            if !overlap(p.axis.cross, q.axis.cross) {
+        if !p.live || p.sleeping {
+            continue;
+        }
+        // Awake pairs once, plus every awake-to-sleeping pair.
+        for (j, q) in paths.iter().enumerate() {
+            if !q.live || (!q.sleeping && j >= i) || !overlap(p.axis.cross, q.axis.cross) {
                 continue;
             }
             let (a, b, left, right) = if p.axis.start < q.axis.start {
@@ -98,7 +130,7 @@ fn next_hit(paths: &[Flight], remaining: i64) -> Option<Hit> {
     if best.delay <= remaining { Some(best) } else { None }
 }
 
-fn velocity(numerator: i128, denominator: i128) -> i32 {
+pub(crate) fn velocity(numerator: i128, denominator: i128) -> i32 {
     let v = numerator.checked_div(denominator).expect("positive total mass required");
     if v < i32::MIN as i128 {
         return i32::MIN;
@@ -132,7 +164,12 @@ fn collide<I: Integrator>(left: &mut Flight, right: &mut Flight, integrator: &I,
     let a = left.mass as i128;
     let b = right.mass as i128;
     let momentum = a.saturating_mul(u).saturating_add(b.saturating_mul(v)).saturating_mul(ONE);
-    let separating = if u > v { u.saturating_sub(v).saturating_mul(e as i128) } else { 0 };
+    let approach = u.saturating_sub(v);
+    let separating = if approach > 0 && approach >= left.bounce_threshold as i128 {
+        approach.saturating_mul(e as i128)
+    } else {
+        0
+    };
     let total = a.saturating_add(b).saturating_mul(ONE);
     left.velocity = velocity(momentum.saturating_sub(b.saturating_mul(separating)), total);
     right.velocity = velocity(momentum.saturating_add(a.saturating_mul(separating)), total);
@@ -156,7 +193,12 @@ fn rebound<I: Integrator>(p: &mut Flight, normal: i32, restitution: i32,
     }
     p.normal = normal;
     let speed = incoming(p, integrator, gravity, remaining) as i128;
-    p.velocity = velocity(0i128.saturating_sub(speed).saturating_mul(restitution as i128), ONE);
+    let approach = 0i128.saturating_sub(speed.saturating_mul(normal as i128));
+    p.velocity = if approach < p.bounce_threshold as i128 && p.bounce_threshold > 0 {
+        0
+    } else {
+        velocity(0i128.saturating_sub(speed).saturating_mul(restitution as i128), ONE)
+    };
     predict(p, integrator, gravity, remaining);
     // A resting contact supports the body against inward acceleration.
     if (normal < 0 && p.drift >= 0 && p.final_velocity >= 0)
@@ -206,6 +248,21 @@ fn resolve<I: Integrator>(paths: &mut [Flight], hit: &Hit, integrator: &I,
     }
 }
 
+fn wake_at_impact(paths: &mut [Flight], id: usize) {
+    let path = paths.get(id).expect("missing impact body");
+    if !path.sleeping {
+        return;
+    }
+    let island = path.island;
+    for p in paths.iter_mut() {
+        if p.live && p.island == island {
+            // The sleeping interval has already elapsed. Start with zero
+            // incoming speed and let the impulse travel through the stack.
+            p.sleeping = false;
+        }
+    }
+}
+
 fn sweep<I: Integrator>(paths: &mut [Flight], integrator: &I, gravity: i32) {
     let mut remaining = TICK;
     loop {
@@ -219,14 +276,17 @@ fn sweep<I: Integrator>(paths: &mut [Flight], integrator: &I, gravity: i32) {
         }
         let Some(event) = hit else { return; };
         remaining = remaining.saturating_sub(delay);
+        wake_at_impact(paths, event.a);
+        wake_at_impact(paths, event.b);
         resolve(paths, &event, integrator, gravity, remaining);
     }
 }
 
-fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I,
-                            vertical: bool, gravity: i32, normals: &mut [(i32, i32)]) {
+pub(crate) fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I,
+                            vertical: bool, gravity: i32, normals: &mut [(i32, i32)],
+                            controls: &mut [Control], threshold: i32) {
     let mut paths = Vec::new();
-    for body in bodies.iter() {
+    for (id, body) in bodies.iter().enumerate() {
         let axis = project(body, solids, vertical);
         let mut path = Flight {
             position: (axis.start as i64).saturating_mul(TICK),
@@ -241,12 +301,43 @@ fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I
             normal: 0,
             fixed: false,
             hits_left: 64,
+            live: true,
+            sleeping: false,
+            island: id,
+            constrained: false,
+            bounce_threshold: threshold,
         };
-        predict(&mut path, integrator, gravity, TICK);
+        if let Some(control) = controls.get(id) {
+            path.live = control.live;
+            path.sleeping = control.sleeping;
+            path.island = control.island;
+            let solved = if vertical { control.y } else { control.x };
+            if let Some(speed) = solved {
+                // This velocity already includes gravity and the normal impulse.
+                path.velocity = speed;
+                path.final_velocity = speed;
+                path.drift = speed / 60;
+                path.constrained = true;
+            }
+        }
+        if path.live && !path.sleeping && !path.constrained {
+            predict(&mut path, integrator, gravity, TICK);
+        } else if !path.live || path.sleeping {
+            path.constrained = true;
+            path.velocity = 0;
+            path.final_velocity = 0;
+            path.drift = 0;
+        }
         paths.push(path);
     }
     sweep(paths.as_mut_slice(), integrator, gravity);
+    for (control, p) in controls.iter_mut().zip(paths.iter()) {
+        control.sleeping = p.sleeping;
+    }
     for ((body, p), normal) in bodies.iter_mut().zip(paths.iter()).zip(normals.iter_mut()) {
+        if !p.live || p.sleeping {
+            continue;
+        }
         if vertical {
             body.position.1 = center(p.position);
             body.velocity.1 = p.final_velocity;
@@ -262,12 +353,13 @@ fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I
 /// Advance a validated scene, returning the last normal per body and axis.
 pub fn step_with<I: Integrator>(bodies: &mut [Body], gravity: i32, solids: &[Aabb],
                                integrator: &I) -> Vec<(i32, i32)> {
+    let mut controls = Vec::new();
     let mut normals = Vec::new();
     for _ in bodies.iter() {
         normals.push((0, 0));
     }
-    axis_step(bodies, solids, integrator, false, 0, normals.as_mut_slice());
-    axis_step(bodies, solids, integrator, true, gravity, normals.as_mut_slice());
+    axis_step(bodies, solids, integrator, false, 0, normals.as_mut_slice(), controls.as_mut_slice(), 0);
+    axis_step(bodies, solids, integrator, true, gravity, normals.as_mut_slice(), controls.as_mut_slice(), 0);
     normals
 }
 

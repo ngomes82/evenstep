@@ -1,0 +1,312 @@
+//! Persistent simulation. Body and solid IDs are never reused.
+
+use crate::collision::{self, Aabb, Body};
+use crate::constraints;
+use crate::contacts::{self, Contact};
+use crate::dynamics::{self, Control};
+use crate::integrator::{Integrator, Rk4};
+use crate::world::{overlap, span, valid_scene};
+
+#[derive(Drop)]
+pub struct Settings {
+    pub iterations: u32,
+    pub sleep_ticks: u32,
+    pub sleep_speed: i32,
+    pub bounce_threshold: i32,
+}
+
+impl Settings {
+    pub fn standard() -> Self {
+        Self { iterations: 8, sleep_ticks: 30, sleep_speed: 655, bounce_threshold: 32768 }
+    }
+}
+
+#[derive(Drop)]
+pub struct World {
+    bodies: Vec<Body>,
+    solids: Vec<Aabb>,
+    states: Vec<Control>,
+    contacts: Vec<Contact>,
+    gravity: i32,
+    settings: Settings,
+    awake: bool,
+    last_active: usize,
+}
+
+impl World {
+    pub fn new(bodies: Vec<Body>, solids: Vec<Aabb>, gravity: i32) -> Option<Self> {
+        Self::with_settings(bodies, solids, gravity, Settings::standard())
+    }
+
+    pub fn with_settings(bodies: Vec<Body>, solids: Vec<Aabb>, gravity: i32,
+                         settings: Settings) -> Option<Self> {
+        if settings.iterations == 0 || settings.sleep_ticks == 0 || settings.sleep_speed < 0
+            || settings.bounce_threshold < 0 || !valid_scene(bodies.as_slice(), solids.as_slice())
+        {
+            return None;
+        }
+        let mut states = Vec::new();
+        for id in 0..bodies.len() {
+            states.push(Control {
+                live: true, sleeping: false, island: id, quiet: 0,
+                supported: false, disturbed: false, x: None, y: None,
+            });
+        }
+        let mut world = Self {
+            bodies, solids, states, contacts: Vec::new(), gravity, settings,
+            awake: true, last_active: 0,
+        };
+        world.refresh();
+        for state in world.states.iter_mut() {
+            state.disturbed = false;
+        }
+        Some(world)
+    }
+
+    fn refresh(&mut self) {
+        let next = contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
+                                     self.states.as_mut_slice(), self.contacts.as_slice());
+        self.contacts = next;
+        contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice());
+        // A newly touching awake box and a sleeping tower must already
+        // share one activation state before the next constraint pass.
+        let mut changed = Vec::new();
+        for _ in self.states.iter() {
+            changed.push(false);
+        }
+        for s in self.states.iter() {
+            if s.live && s.disturbed {
+                *changed.get_mut(s.island).expect("island") = true;
+            }
+        }
+        for s in self.states.iter_mut() {
+            if s.live && *changed.get(s.island).expect("island") {
+                s.sleeping = false;
+                s.quiet = 0;
+                s.disturbed = true;
+                self.awake = true;
+            }
+        }
+    }
+
+    pub fn slots(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn body(&self, id: usize) -> Option<&Body> {
+        if !self.states.get(id)?.live {
+            return None;
+        }
+        self.bodies.get(id)
+    }
+
+    /// Canonical island ID, consecutive quiet ticks, sleeping flag.
+    pub fn status(&self, id: usize) -> Option<(usize, u32, bool)> {
+        let s = self.states.get(id)?;
+        if s.live { Some((s.island, s.quiet, s.sleeping)) } else { None }
+    }
+
+    pub fn contacts(&self) -> &[Contact] {
+        self.contacts.as_slice()
+    }
+
+    /// Bodies scheduled at the beginning of the last step.
+    pub fn last_active(&self) -> usize {
+        self.last_active
+    }
+
+    pub fn wake(&mut self, id: usize) -> Option<()> {
+        let (island, _, _) = self.status(id)?;
+        for s in self.states.iter_mut() {
+            if s.live && s.island == island {
+                s.quiet = 0;
+                s.sleeping = false;
+                s.disturbed = true;
+            }
+        }
+        self.awake = true;
+        Some(())
+    }
+
+    pub fn set_gravity(&mut self, gravity: i32) {
+        if gravity == self.gravity {
+            return;
+        }
+        self.gravity = gravity;
+        self.awake = true;
+        for s in self.states.iter_mut() {
+            s.quiet = 0;
+            s.sleeping = false;
+            s.disturbed = true;
+        }
+        for c in self.contacts.iter_mut() {
+            c.impulse = 0;
+        }
+    }
+
+    /// Apply signed Q16.16 momentum at the center of a body.
+    pub fn impulse(&mut self, id: usize, x: i32, y: i32) -> Option<()> {
+        self.wake(id)?;
+        let body = self.bodies.get_mut(id)?;
+        let mass = body.mass as i128;
+        let dx = (x as i128).saturating_mul(65536).checked_div(mass)?;
+        let dy = (y as i128).saturating_mul(65536).checked_div(mass)?;
+        body.velocity.0 = dynamics::velocity((body.velocity.0 as i128).saturating_add(dx), 1);
+        body.velocity.1 = dynamics::velocity((body.velocity.1 as i128).saturating_add(dy), 1);
+        Some(())
+    }
+
+    // Wake the old component before splitting it. Invalidate its stored
+    // loads, including the floor impulse that used to carry the removed mass.
+    fn invalidate(&mut self, id: usize) -> Option<()> {
+        self.wake(id)?;
+        let island = self.states.get(id)?.island;
+        for c in self.contacts.iter_mut() {
+            if self.states.get(c.a)?.island == island {
+                c.impulse = 0;
+            }
+        }
+        Some(())
+    }
+
+    pub fn remove_body(&mut self, id: usize) -> Option<()> {
+        self.invalidate(id)?;
+        self.states.get_mut(id)?.live = false;
+        self.refresh();
+        Some(())
+    }
+
+    pub fn remove_solid(&mut self, id: usize) -> Option<()> {
+        let solid = self.solids.get_mut(id)?;
+        if solid.x.0 >= solid.x.1 {
+            return None;
+        }
+        // Keep the slot so surviving wall contact IDs stay stable.
+        solid.x = (0, 0);
+        solid.y = (0, 0);
+        let mut owners = Vec::new();
+        for c in self.contacts.iter() {
+            if c.wall && c.b == id {
+                owners.push(c.a);
+            }
+        }
+        for owner in owners.iter() {
+            self.invalidate(*owner)?;
+        }
+        self.refresh();
+        Some(())
+    }
+
+    /// Commit a validated pose, velocity or material edit atomically.
+    pub fn replace(&mut self, id: usize, body: Body) -> Option<()> {
+        if !collision::valid_replacement(&body, self.solids.as_slice()) {
+            return None;
+        }
+        let x = span(body.position.0, body.half_size.0);
+        let y = span(body.position.1, body.half_size.1);
+        for (i, peer) in self.bodies.iter().enumerate() {
+            if i != id && self.states.get(i)?.live
+                && overlap(x, span(peer.position.0, peer.half_size.0))
+                && overlap(y, span(peer.position.1, peer.half_size.1))
+            {
+                return None;
+            }
+        }
+        self.invalidate(id)?;
+        *self.bodies.get_mut(id)? = body;
+        self.refresh();
+        self.invalidate(id)
+    }
+
+    pub fn step(&mut self) {
+        self.step_with(&Rk4 {});
+    }
+
+    pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
+        self.last_active = 0;
+        if !self.awake {
+            return;
+        }
+        let mut previous = Vec::new();
+        let mut normals = Vec::new();
+        for (body, s) in self.bodies.iter().zip(self.states.iter()) {
+            previous.push(body.position);
+            normals.push((0i32, 0i32));
+            if s.live && !s.sleeping {
+                self.last_active = self.last_active.saturating_add(1);
+            }
+        }
+        let iterations = self.settings.iterations;
+        let threshold = self.settings.bounce_threshold;
+        let mut order = Vec::new();
+        constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
+                           &mut order, false, 0, integrator, iterations, threshold);
+        dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
+                            false, 0, normals.as_mut_slice(), self.states.as_mut_slice(), threshold);
+        // A platform may have slid out from under a box on this very tick.
+        if self.moved(previous.as_slice(), false) {
+            self.refresh();
+        }
+        order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+        constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
+                           &mut order, true, self.gravity, integrator, iterations, threshold);
+        dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
+                            true, self.gravity, normals.as_mut_slice(), self.states.as_mut_slice(), threshold);
+        for (s, n) in self.states.iter_mut().zip(normals.iter()) {
+            if s.live && !s.sleeping && (s.quiet == self.settings.sleep_ticks || n.0 != 0 || n.1 != 0) {
+                s.disturbed = true;
+            }
+        }
+        if self.moved(previous.as_slice(), true) {
+            self.refresh();
+            let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+        }
+        self.update_sleep(previous.as_slice());
+    }
+
+    fn moved(&self, previous: &[(i32, i32)], vertical: bool) -> bool {
+        for (body, start) in self.bodies.iter().zip(previous.iter()) {
+            if (vertical && body.position.1 != start.1) || (!vertical && body.position.0 != start.0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_sleep(&mut self, previous: &[(i32, i32)]) {
+        let limit = self.settings.sleep_speed as i64;
+        let delay = self.settings.sleep_ticks;
+        let mut quiet = Vec::new();
+        for _ in self.states.iter() {
+            quiet.push(delay);
+        }
+        for ((body, s), start) in self.bodies.iter().zip(self.states.iter()).zip(previous.iter()) {
+            if !s.live {
+                continue;
+            }
+            let vx = body.velocity.0 as i64;
+            let vy = body.velocity.1 as i64;
+            let still = body.position.0 == start.0 && body.position.1 == start.1
+                && vx >= 0i64.saturating_sub(limit) && vx <= limit
+                && vy >= 0i64.saturating_sub(limit) && vy <= limit;
+            let count = if still && s.supported && !s.disturbed { s.quiet.saturating_add(1) } else { 0 };
+            let minimum = quiet.get_mut(s.island).expect("island timer");
+            if count < *minimum {
+                *minimum = count;
+            }
+        }
+        self.awake = false;
+        for (body, s) in self.bodies.iter_mut().zip(self.states.iter_mut()) {
+            if s.live {
+                s.quiet = *quiet.get(s.island).expect("island timer");
+                s.disturbed = false;
+                s.sleeping = s.quiet == delay;
+                if s.sleeping {
+                    body.velocity = (0, 0);
+                } else {
+                    self.awake = true;
+                }
+            }
+        }
+    }
+}

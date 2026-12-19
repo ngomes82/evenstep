@@ -1,0 +1,93 @@
+//! Deterministic commands applied before integration in input order.
+
+use crate::collision::Body;
+use crate::integrator::SemiImplicitEuler;
+use crate::world::World;
+
+#[derive(Drop)]
+pub struct Event {
+    pub tick: u32,
+    pub action: String,
+    pub id: usize,
+    pub x: i32,
+    pub y: i32,
+}
+
+fn apply(world: &mut World, event: &Event) -> Option<()> {
+    let action = event.action.as_str();
+    let id = event.id;
+    if action == "gravity" {
+        world.set_gravity(event.x);
+        return Some(());
+    }
+    if action == "impulse" {
+        return world.impulse(id, event.x, event.y);
+    }
+    if action == "wake" {
+        return world.wake(id);
+    }
+    if action == "remove" {
+        return world.remove_body(id);
+    }
+    if action == "remove-solid" {
+        return world.remove_solid(id);
+    }
+    let old = world.body(id)?;
+    let mut replacement = Body {
+        position: old.position,
+        velocity: old.velocity,
+        half_size: old.half_size,
+        mass: old.mass,
+        restitution: old.restitution,
+    };
+    if action == "move" {
+        replacement.position = (event.x, event.y);
+    } else if action == "material" {
+        replacement.mass = event.x;
+        replacement.restitution = event.y;
+    } else {
+        return None;
+    }
+    world.replace(id, replacement)
+}
+
+#[unconfined]
+fn frame(world: &World, tick: u32) {
+    println!("W,{},{}", tick, world.last_active());
+    for id in 0..world.slots() {
+        if let Some(b) = world.body(id) {
+            let (island, quiet, asleep) = world.status(id).expect("live body");
+            let flag = if asleep { 1u32 } else { 0u32 };
+            println!("B,{},{},{},{},{},{},{},{},{}", tick, id, b.position.0, b.position.1,
+                     b.velocity.0, b.velocity.1, island, quiet, flag);
+        }
+    }
+    for c in world.contacts().iter() {
+        let wall = if c.wall { 1u32 } else { 0u32 };
+        let axis = if c.vertical { 1u32 } else { 0u32 };
+        println!("C,{},{},{},{},{},{},{}", tick, c.a, c.b, wall, axis, c.normal, c.impulse);
+    }
+}
+
+#[unconfined]
+pub fn run(world: &mut World, ticks: u32, events: &[Event], euler: bool, final_only: bool) -> Option<()> {
+    if !final_only || ticks == 0 {
+        frame(world, 0);
+    }
+    for tick in 1..=ticks {
+        for event in events.iter() {
+            if event.tick == tick {
+                apply(world, event)?;
+            }
+        }
+        if euler {
+            world.step_with(&SemiImplicitEuler {});
+        } else {
+            world.step();
+        }
+        if !final_only || tick == ticks {
+            frame(world, tick);
+        }
+    }
+    Some(())
+}

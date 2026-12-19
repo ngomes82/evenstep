@@ -1,7 +1,11 @@
 pub mod collision;
+mod constraints;
+pub mod contacts;
 mod dynamics;
 pub mod integrator;
 pub mod motion;
+mod scene;
+mod scene_replay;
 pub mod world;
 
 use collision::{Aabb, Body};
@@ -93,7 +97,9 @@ fn run() -> Option<()> {
         first_replay();
         return Some(());
     };
-    let simulate = first.as_str() == "simulate";
+    let final_only = first.as_str() == "scene-final";
+    let persistent = final_only || first.as_str() == "scene";
+    let simulate = persistent || first.as_str() == "simulate";
     let multi = simulate || first.as_str() == "world";
     if !multi && first.as_str() != "gravity" {
         let x = first.parse::<i32>().ok()?;
@@ -145,12 +151,43 @@ fn run() -> Option<()> {
         (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<u32>().ok()?)
     };
     let mut solids = Vec::new();
+    let mut events = Vec::new();
+    let mut last_tick = 0u32;
     while let Some(left) = args.next() {
+        if persistent && left.as_str() == "at" {
+            let tick = args.next()?.parse::<u32>().ok()?;
+            if tick == 0 || tick > ticks || tick < last_tick {
+                return None;
+            }
+            last_tick = tick;
+            let action = args.next()?;
+            let (id, x, y) = if action.as_str() == "gravity" {
+                (0, args.next()?.parse::<i32>().ok()?, 0)
+            } else {
+                let id = args.next()?.parse::<usize>().ok()?;
+                if action.as_str() == "wake" || action.as_str() == "remove" || action.as_str() == "remove-solid" {
+                    (id, 0, 0)
+                } else if action.as_str() == "impulse" || action.as_str() == "move" || action.as_str() == "material" {
+                    (id, args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
+                } else {
+                    return None;
+                }
+            };
+            events.push(scene_replay::Event { tick, action, id, x, y });
+            continue;
+        }
+        if last_tick != 0 {
+            return None;
+        }
         let left = left.parse::<i32>().ok()?;
         let bottom = args.next()?.parse::<i32>().ok()?;
         let right = args.next()?.parse::<i32>().ok()?;
         let top = args.next()?.parse::<i32>().ok()?;
         solids.push(Aabb { x: (left, right), y: (bottom, top) });
+    }
+    if persistent {
+        let mut scene = world::World::new(bodies, solids, gravity)?;
+        return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
         return None;
@@ -170,6 +207,7 @@ fn main() -> u8 {
         eprintln!("       evenstep gravity x y vx vy half_width half_height ay ticks [left bottom right top]...");
         eprintln!("       evenstep world ay ticks count (x y vx vy half_width half_height)... [left bottom right top]...");
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
+        eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         return 2;
     }
     0

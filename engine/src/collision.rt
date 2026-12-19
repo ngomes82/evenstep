@@ -38,13 +38,23 @@ fn overlaps(center: i32, half: i32, span: (i32, i32)) -> bool {
 
 /// Check once when creating a scene. Touching faces are valid at tick zero.
 pub fn valid_scene(body: &Body, solids: &[Aabb]) -> bool {
+    for solid in solids.iter() {
+        if solid.x.0 >= solid.x.1 || solid.y.0 >= solid.y.1 {
+            return false;
+        }
+    }
+    valid_replacement(body, solids)
+}
+
+/// Persistent worlds retain empty slots for deleted solids.
+pub(crate) fn valid_replacement(body: &Body, solids: &[Aabb]) -> bool {
     let (w, h) = body.half_size;
     if w <= 0 || h <= 0 || body.mass <= 0 || body.restitution < 0 || body.restitution > 65536 {
         return false;
     }
     for solid in solids.iter() {
-        if solid.x.0 >= solid.x.1 || solid.y.0 >= solid.y.1 {
-            return false;
+        if solid.x.0 == solid.x.1 && solid.y.0 == solid.y.1 {
+            continue;
         }
         if overlaps(body.position.0, w, solid.x) && overlaps(body.position.1, h, solid.y) {
             return false;

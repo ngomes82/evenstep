@@ -8,6 +8,70 @@ an AI agent can make the simulation faster while preserving the exact state
 at every tick. The long-term test is to compare a scalar CPU implementation
 with SIMD, parallel CPU and GPU versions against the same specification.
 
+## v0.6 · Persistent contacts and sleeping
+
+Use [`world::World`](engine/src/scene.rt) to retain contacts, support
+impulses and sleep timers across ticks. This example lets two boxes go
+to sleep, then removes the lower box before tick 32. Body 1 keeps its ID
+and starts falling on that tick.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep:evenstep -- scene -7200 34 2 \
+  0 1 0 0 1 1 65536 0   0 3 0 0 1 1 65536 0   -50 -1 50 0   at 32 remove 0
+```
+
+`scene` accepts the same integrator, gravity, bodies and static rectangles
+as `simulate` below. Use `scene-final` to emit only the last frame. Append
+commands in tick order, starting at tick 1. Commands on the same tick
+run in input order before integration.
+
+| Command | Effect |
+| --- | --- |
+| `at T impulse ID jx jy` | Apply Q16.16 momentum at the body's center |
+| `at T wake ID` | Wake its entire contact island |
+| `at T move ID x y` | Set a non-overlapping center |
+| `at T material ID mass restitution` | Change physical properties |
+| `at T remove ID` | Wake the old island and remove a body |
+| `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
+| `at T gravity ay` | Change gravity and wake all bodies |
+
+Body IDs and solid IDs each start at zero in input order. The lowest
+body ID in an island names it. Bodies on a shared floor can sleep
+independently. The CSV includes internal state for deterministic replays.
+
+| Record | Fields after the tag |
+| --- | --- |
+| `W` | tick, bodies active at the beginning of the step |
+| `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
+| `C` | tick, body A, partner B, B is static (0/1), axis (X=0, Y=1), normal toward A, accumulated impulse in raw mass × raw velocity |
+
+### Solver and sleep rules
+
+The [contact graph](engine/src/contacts.rt) connects boxes through touching
+faces with positive overlap on the other axis. Contacts keep their impulses
+while the same faces touch. The [constraint solver](engine/src/constraints.rt)
+initializes a resting stack from the weight above each box, then uses
+accumulated normal impulses and eight projected Gauss-Seidel passes per
+axis. Faster impacts still use swept collision detection. Restitution
+is suppressed below 32,768 raw velocity units per second.
+
+An island sleeps after 30 consecutive ticks with unchanged coordinates,
+no disturbances and speeds at most 655 raw units per axis. Under gravity
+each body needs a vertical support path to a static face. A moving body
+can wake a whole island during a sweep. When all bodies sleep, the world
+skips the physics step until an edit or explicit wake. Use
+`World::with_settings` to change the defaults. `World::step` uses RK4 and
+`World::step_with` accepts a custom integrator. Explicitly wake affected
+bodies when changing forces outside the world.
+
+The [scene checks](tests/check_scene.py) compare two runs including a
+100-box tower and 100,000 sleeping ticks. To also time the optional
+10,000-body workload, run
+
+```sh
+docker compose run --rm rattle bash /tests/check-rattle.sh --stress
+```
+
 ## v0.5 · Mass, restitution and RK4
 
 The [v0.5 solver](engine/src/dynamics.rt) uses RK4 by default. In this
@@ -184,5 +248,6 @@ Use a private build cache and trusted code only. Rattle and AnTT are
 
 ## Next experiment
 
-Compare a batched implementation with the scalar step at every tick.
-Record proof effort alongside simulation throughput.
+v0.7 will add rotation, angular inertia and contact points for oriented
+boxes. Candidate discovery still scans body pairs. Profile that work
+separately from contact solving when choosing a spatial index.

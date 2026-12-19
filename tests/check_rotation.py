@@ -17,10 +17,14 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
                    final=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
-                   colliders=(), report=False):
+                   colliders=(), report=False, substeps=None, iterations=None):
     args = ["--stats"] if stats else []
     if report:
         args.append("--events")
+    if substeps is not None:
+        args.extend(("--substeps", substeps))
+    if iterations is not None:
+        args.extend(("--iterations", iterations))
     if broad_phase is not None:
         args.extend(("--broad-phase", broad_phase))
     if limits is not None:
@@ -54,17 +58,17 @@ def physical_rows(raw):
 
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
            invalid=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
-           colliders=(), report=False):
+           colliders=(), report=False, substeps=None, iterations=None):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                              method=method, final=final, stats=stats, limits=limits,
                              friction=friction, broad_phase=broad_phase, queries=queries,
-                             colliders=colliders, report=report)
+                             colliders=colliders, report=report, substeps=substeps, iterations=iterations)
     reference = None
     if broad_phase is None:
         reference = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                                    method=method, final=final, stats=stats, limits=limits,
                                    friction=friction, broad_phase="exhaustive", queries=queries,
-                                   colliders=colliders, report=report)
+                                   colliders=colliders, report=report, substeps=substeps, iterations=iterations)
     if invalid:
         for cmd in (command, reference):
             if cmd is not None:
@@ -102,6 +106,9 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick][tag][row[0]] = row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
+        elif tag == "J":
+            assert len(row) == 13 and row[0] not in frames[tick].get("J", {}), line
+            frames[tick].setdefault("J", {})[row[0]] = row[1:]
         elif tag == "Y":
             assert report and len(row) == 1 and row[0] > 0, line
             frames[tick]["sensor_limits"] = row[0]

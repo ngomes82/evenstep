@@ -8,10 +8,13 @@ EVENT_ARGS = {
     "gravity": 1, "wake": 1, "remove": 1, "remove-solid": 1, "torque": 2,
     "kick": 5, "spin": 3, "impulse": 3, "move": 3, "material": 3,
     "friction": 3, "solid-friction": 3, "filter": 5, "wall-filter": 5,
+    "motor": 3, "servo": 5, "drive": 2, "stop": 1, "limits": 3, "unlimit": 1,
+    "length": 2, "tune": 3, "remove-joint": 1, "lock": 2,
 }
+JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1, "spring": 3}
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4,
               "ray-all": 4, "cast": 7, "cast-all": 7}
-FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1,
+FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
 
@@ -38,7 +41,16 @@ def scene(args):
     report = head == "--events"
     if report:
         head = take()
+    substeps, iterations = None, 8
     if mode == "rigid":
+        if head == "--substeps":
+            substeps, head = int(take()), take()
+            if not 1 <= substeps <= 32:
+                raise ValueError("substeps must be in 1..32")
+        if head == "--iterations":
+            iterations, head = int(take()), take()
+            if iterations < 1:
+                raise ValueError("iterations must be positive")
         for flag, size in (("--broad-phase", 1), ("--limits", 2), ("--friction", 2)):
             if head == flag:
                 for _ in range(size):
@@ -57,8 +69,37 @@ def scene(args):
     walls, events, queries = [], [], []
     shapes = ["box"] * count
     filters, wall_filters = [DEFAULT_FILTER] * count, []
+    joints, locks = [], [0] * count
     for token in tokens:
-        if token in ("shape", "filter", "wall-filter"):
+        if token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide"):
+            if mode != "rigid" or events or queries:
+                raise ValueError("place joint definitions before edits and queries in rigid scenes")
+            if token == "joint":
+                kind = take()
+                if kind not in JOINT_ARGS:
+                    raise ValueError("unknown joint " + kind)
+                a, b, ax, ay, bx, by = numbers(6)
+                if not 0 <= a < count or not -1 <= b < count or a == b:
+                    raise ValueError("invalid joint endpoints")
+                args = numbers(JOINT_ARGS[kind])
+                joints.append(dict(kind=kind, a=a, b=b, pa=[ax, ay], pb=[bx, by],
+                                   params=args, limits=None, motor=None, collide=False))
+            elif token == "lock":
+                body, mask = numbers(2)
+                if not 0 <= body < count or not 0 <= mask <= 7:
+                    raise ValueError("invalid body lock")
+                locks[body] = mask
+            else:
+                index = int(take())
+                if not 0 <= index < len(joints):
+                    raise ValueError("unknown joint ID")
+                if token == "limits":
+                    joints[index]["limits"] = numbers(2)
+                elif token == "collide":
+                    joints[index]["collide"] = bool(int(take()))
+                else:
+                    joints[index]["motor"] = [token, *numbers(EVENT_ARGS[token] - 1)]
+        elif token in ("shape", "filter", "wall-filter"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place rigid collider definitions before edits and queries")
             target = wall_filters if token == "wall-filter" else filters
@@ -100,7 +141,8 @@ def scene(args):
             wall_filters.append(DEFAULT_FILTER)
     return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies,
                 walls=walls, events=events, queries=queries, shapes=shapes, report=report,
-                filters=filters, wallFilters=wall_filters)
+                filters=filters, wallFilters=wall_filters, joints=joints, locks=locks,
+                substeps=substeps, iterations=iterations)
 
 
 def frames(stream, meta):
@@ -110,9 +152,13 @@ def frames(stream, meta):
     body_ids, spin_ids = set(), set()
     live = set(range(len(meta["bodies"])))
     removals = defaultdict(list)
+    removed_joints = defaultdict(list)
+    linked = set(range(len(meta["joints"])))
     for tick, action, target, *_ in meta["events"]:
         if action == "remove":
             removals[tick].append(target)
+        if action == "remove-joint":
+            removed_joints[tick].append(target)
     queries = defaultdict(list)
     for index, query in enumerate(meta["queries"]):
         queries[query[0]].append(index)
@@ -122,6 +168,13 @@ def frames(stream, meta):
         live.difference_update(removals.get(tick, ()))
         if body_ids != live:
             raise ValueError(f"body IDs disagree with the scene at tick {tick}")
+        linked.difference_update(removed_joints.get(tick, ()))
+        if tick in removals:
+            for i, joint in enumerate(meta["joints"]):
+                if joint["a"] not in live or (joint["b"] >= 0 and joint["b"] not in live):
+                    linked.discard(i)
+        if [row[0] for row in frame["J"]] != sorted(linked):
+            raise ValueError(f"joint IDs disagree with the scene at tick {tick}")
         if meta["mode"] == "rigid" and body_ids != spin_ids:
             raise ValueError(f"missing or inconsistent rotation data at tick {tick}")
         if [q[0] for q in frame["U"]] != queries.get(tick, []):
@@ -143,7 +196,7 @@ def frames(stream, meta):
             if frame is not None:
                 validate()
                 yield frame
-            frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [],
+            frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [], "J": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
             expected += 1

@@ -247,6 +247,7 @@ fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
 fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders,
           a: usize, b: usize, wall: bool, first: &Rect, other: &Rect) {
     let owner = colliders.filter(false, a);
+    if !wall && colliders.excluded(a, b) { return; }
     let peer = colliders.filter(wall, b);
     if !owner.allows(peer) { return; }
     if owner.sensor || peer.sensor {

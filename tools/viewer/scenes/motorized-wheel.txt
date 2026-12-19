@@ -1,0 +1,13 @@
+# Friction transfers the motor's motion to the loose block.
+rigid --stats --events --substeps 4 --iterations 8 --friction 52429 39322 rk4 -642908 900 2
+0 0 0 0 98304 98304 131072 0 0 0
+0 122880 0 0 49152 24576 32768 0 0 0
+-458752 -173670 458752 -147456
+-491520 -147456 -458752 16384
+458752 -147456 491520 16384
+shape 0 circle
+joint revolute 0 -1 0 0 0 0
+motor 0 -327680 1310720
+at 240 motor 0 327680 1310720
+at 480 drive 0 -655360
+at 660 motor 0 0 1310720

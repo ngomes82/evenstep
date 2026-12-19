@@ -1,0 +1,262 @@
+//! Scalar bilateral and unilateral rows interleaved with the contact blocks.
+//! Linear axes and lever arms are Q16.16. A pure angular row uses arm ONE,
+//! so the same impulse kernel applies angular and linear momentum.
+
+use crate::broad_phase::{high, low};
+use crate::collision::Body;
+use crate::dynamics::Control;
+use crate::integrator::TICK;
+use crate::joint::{Joint, PRISMATIC, REVOLUTE, ROPE, SPRING, WELD};
+use crate::obb::{add, neg, scale, sub, tangent};
+use crate::rigid_solver::{SCALE, effective, push};
+use crate::rotation::{self, ONE, Spin, UNIT};
+use crate::rounded::length;
+
+type V = (i128, i128);
+const UNBOUNDED: i128 = 9223372036854775807;
+
+#[derive(Drop)]
+pub(crate) struct Row {
+    id: usize,
+    slot: usize,
+    a: usize,
+    b: Option<usize>,
+    axis: V,
+    ra: i128,
+    rb: i128,
+    k: i128,
+    target: i128,
+    mix: i128,
+    min: i128,
+    max: i128,
+    impulse: i128,
+}
+
+fn point(p: (i32, i32)) -> V { (p.0 as i128, p.1 as i128) }
+
+fn rotate(p: (i32, i32), angle: i32) -> V {
+    let u = rotation::axis(angle);
+    add(scale(u, p.0 as i128), scale(tangent(u), p.1 as i128))
+}
+
+fn dot(a: V, b: V) -> i128 {
+    a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1)) / ONE
+}
+
+fn axis(angle: i32) -> V { scale(rotation::axis(angle), ONE) }
+
+fn unit(d: V, distance: i128) -> V {
+    if distance == 0 { return (ONE, 0); }
+    (d.0.saturating_mul(ONE).checked_div(distance).expect("distance"),
+     d.1.saturating_mul(ONE).checked_div(distance).expect("distance"))
+}
+
+#[derive(Drop)]
+pub struct Geometry {
+    pub a: V,
+    pub b: V,
+    pub axis: V,
+    pub coordinate: i128,
+    pub frame_angle: i128,
+    arm_a: V,
+    arm_b: V,
+}
+
+pub(crate) fn geometry(j: &Joint, bodies: &[Body], spins: &[Spin]) -> Geometry {
+    let def = &j.def;
+    let sa = spins.get(def.a).expect("joint A");
+    let arm_a = rotate(def.anchor_a, sa.angle);
+    let a = add(point(bodies.get(def.a).expect("joint A").position), arm_a);
+    let (b, arm_b, heading, phase) = if let Some(id) = def.b {
+        let sb = spins.get(id).expect("joint B");
+        let r = rotate(def.anchor_b, sb.angle);
+        (add(point(bodies.get(id).expect("joint B").position), r), r, sb.angle, sb.phase)
+    } else { (point(def.anchor_b), (0, 0), 0, 0) };
+    let delta = sub(a, b);
+    let frame_angle = phase.saturating_add(j.reference);
+    let (n, coordinate) = if def.kind == PRISMATIC {
+        let n = axis(rotation::wrap((heading as i64).saturating_add(def.axis_angle as i64)));
+        (n, dot(delta, n))
+    } else if def.kind == REVOLUTE || def.kind == WELD {
+        ((0, 0), sa.phase.saturating_sub(frame_angle))
+    } else {
+        let dist = length(delta);
+        (unit(delta, dist), dist)
+    };
+    // A rotating slider axis contributes the offset between the anchors
+    // to B's moment arm. This is the derivative of dot(A - B, axis_B).
+    let rb = if def.kind == PRISMATIC { add(arm_b, delta) } else { arm_b };
+    Geometry { a, b, axis: n, coordinate, frame_angle, arm_a, arm_b: rb }
+}
+
+fn angular_error(j: &Joint, spins: &[Spin]) -> i128 {
+    let mut angle = spins.get(j.def.a).expect("joint A").phase.saturating_sub(j.reference);
+    if let Some(b) = j.def.b { angle = angle.saturating_sub(spins.get(b).expect("joint B").phase); }
+    angle
+}
+
+// Bias removes one quarter of an existing error per fixed substep.
+// A zero-duration impact pass enforces only instantaneous constraints.
+fn bias(error: i128, duration: i64) -> i128 {
+    if duration == 0 { return 0; }
+    neg(error).saturating_mul(15).saturating_mul(TICK as i128)
+        .checked_div(duration as i128).expect("positive substep")
+}
+
+// Implicit mass-normalized spring. w = 2*pi*f, t = h*w, a = t*(2*zeta+t).
+// The new accumulated impulse is a/(1+a) of the rigid target-speed solve.
+fn spring(error: i128, hz: i32, damping: i32, duration: i64) -> V {
+    let omega = (hz as i128).saturating_mul(rotation::TURN as i128) / ONE;
+    let t = high(1, omega.saturating_mul(duration as i128) / (TICK as i128) / 60);
+    let divisor = (damping as i128).saturating_mul(2).saturating_add(t);
+    let a = t.saturating_mul(divisor);
+    let mix = UNIT.saturating_mul(a).checked_div(a.saturating_add(ONE.saturating_mul(ONE)))
+        .expect("softness");
+    let target = neg(error).saturating_mul(omega).checked_div(divisor).expect("positive spring");
+    (target, mix)
+}
+
+fn budget(effort: i32, duration: i64) -> i128 {
+    (effort as i128).saturating_mul(ONE).saturating_mul(duration as i128) / (TICK as i128) / 60
+}
+
+fn append(rows: &mut Vec<Row>, id: usize, j: &Joint, slot: usize, g: &Geometry,
+          n: V, target: V, bounds: V, duration: i64, bodies: &[Body], spins: &[Spin]) {
+    let a = j.def.a;
+    let b = j.def.b;
+    let (ra, rb) = if n.0 == 0 && n.1 == 0 { (ONE, ONE) }
+        else { (dot(tangent(g.arm_a), n), dot(tangent(g.arm_b), n)) };
+    let mut k = effective(bodies.get(a).expect("joint A"), spins.get(a).expect("spin"), n, ra);
+    if let Some(peer) = b {
+        k = k.saturating_add(effective(bodies.get(peer).expect("joint B"),
+                                       spins.get(peer).expect("spin"), n, rb));
+    }
+    if k == 0 { return; }
+    let old = if duration == 0 { 0 } else { *j.cache.get(slot).expect("impulse") };
+    let impulse = low(bounds.1, high(bounds.0, old));
+    rows.push(Row { id, slot, a, b, axis: n, ra, rb, k, target: target.0, mix: target.1,
+                    min: bounds.0, max: bounds.1, impulse });
+}
+
+// A gap allows approach only as fast as the remaining clearance permits.
+// Once past a stop, correct toward the boundary without pulling on a slack rope.
+fn stop(rows: &mut Vec<Row>, id: usize, j: &Joint, slot: usize, g: &Geometry, upper: bool,
+        limit: i32, duration: i64, bodies: &[Body], spins: &[Spin]) {
+    let error = g.coordinate.saturating_sub(limit as i128);
+    let clear = if upper { error < 0 } else { error > 0 };
+    if clear && duration == 0 { return; }
+    let mut speed = bias(error, duration);
+    if clear { speed = speed.saturating_mul(4); }
+    let bounds = if upper { (neg(UNBOUNDED), 0) } else { (0, UNBOUNDED) };
+    append(rows, id, j, slot, g, g.axis, (speed, UNIT), bounds, duration, bodies, spins);
+}
+
+pub(crate) fn prepare(bodies: &[Body], spins: &[Spin], states: &[Control], joints: &[Joint],
+                       duration: i64, only: Option<&[bool]>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let free = (neg(UNBOUNDED), UNBOUNDED);
+    for (id, j) in joints.iter().enumerate() {
+        if !j.live { continue; }
+        let d = &j.def;
+        let s = states.get(d.a).expect("joint state");
+        if s.sleeping || s.frozen { continue; }
+        if let Some(mask) = only {
+            if !*mask.get(s.island).expect("island") { continue; }
+        }
+        let g = geometry(j, bodies, spins);
+        let delta = sub(g.a, g.b);
+        if d.kind == REVOLUTE || d.kind == WELD {
+            append(&mut rows, id, j, 0, &g, (ONE, 0), (bias(delta.0, duration), UNIT),
+                   free, duration, bodies, spins);
+            append(&mut rows, id, j, 1, &g, (0, ONE), (bias(delta.1, duration), UNIT),
+                   free, duration, bodies, spins);
+        } else if d.kind == PRISMATIC {
+            let side = tangent(g.axis);
+            append(&mut rows, id, j, 0, &g, side, (bias(dot(delta, side), duration), UNIT),
+                   free, duration, bodies, spins);
+        } else if d.kind == ROPE {
+            stop(&mut rows, id, j, 4, &g, true, d.length, duration, bodies, spins);
+        } else {
+            let error = g.coordinate.saturating_sub(d.length as i128);
+            if d.kind == SPRING && duration == 0 { continue; }
+            let target = if d.kind == SPRING { spring(error, d.hertz, d.damping, duration) }
+                else { (bias(error, duration), UNIT) };
+            append(&mut rows, id, j, 0, &g, g.axis, target, free, duration, bodies, spins);
+        }
+        if d.kind == WELD || d.kind == PRISMATIC {
+            let slot = if d.kind == WELD { 2usize } else { 1usize };
+            append(&mut rows, id, j, slot, &g, (0, 0), (bias(angular_error(j, spins), duration), UNIT),
+                   free, duration, bodies, spins);
+        }
+        let motor = &d.motor;
+        if duration > 0 && motor.mode != 0 {
+            let max = budget(motor.maximum, duration);
+            let mut bounds = (neg(max), max);
+            let mut target = (motor.target as i128, UNIT);
+            if motor.mode == 2 {
+                target = spring(g.coordinate.saturating_sub(motor.target as i128),
+                                motor.hertz, motor.damping, duration);
+            } else if motor.mode == 3 {
+                let effort = budget(motor.target, duration);
+                bounds = (effort, effort);
+            }
+            append(&mut rows, id, j, 2, &g, g.axis, target, bounds, duration, bodies, spins);
+        }
+        if let Some((lo, hi)) = d.limits {
+            stop(&mut rows, id, j, 3, &g, false, lo, duration, bodies, spins);
+            stop(&mut rows, id, j, 4, &g, true, hi, duration, bodies, spins);
+        }
+    }
+    rows
+}
+
+fn apply(bodies: &mut [Body], spins: &mut [Spin], r: &Row, impulse: i128) {
+    if impulse == 0 { return; }
+    push(bodies.get_mut(r.a).expect("joint A"), spins.get_mut(r.a).expect("spin"),
+         r.axis, (r.ra, 0), 0, (impulse, 0), 0);
+    if let Some(b) = r.b {
+        push(bodies.get_mut(b).expect("joint B"), spins.get_mut(b).expect("spin"),
+             r.axis, (r.rb, 0), 0, (neg(impulse), 0), 0);
+    }
+}
+
+fn speed(bodies: &[Body], spins: &[Spin], id: usize, n: V, arm: i128) -> i128 {
+    let v = bodies.get(id).expect("joint body").velocity;
+    let w = spins.get(id).expect("spin").omega as i128;
+    dot(point(v), n).saturating_add(w.saturating_mul(arm) / ONE)
+}
+
+pub(crate) fn warm_start(bodies: &mut [Body], spins: &mut [Spin], rows: &[Row]) {
+    for r in rows.iter() { apply(bodies, spins, r, r.impulse); }
+}
+
+pub(crate) fn iterate(bodies: &mut [Body], spins: &mut [Spin], rows: &mut [Row]) {
+    for r in rows.iter_mut() {
+        let mut v = speed(bodies, spins, r.a, r.axis, r.ra);
+        if let Some(b) = r.b {
+            v = v.saturating_sub(speed(bodies, spins, b, r.axis, r.rb));
+        }
+        let correction = r.target.saturating_sub(v).saturating_mul(SCALE)
+            .checked_div(r.k).expect("joint effective mass");
+        let total = r.impulse.saturating_add(correction).saturating_mul(r.mix) / UNIT;
+        let next = low(r.max, high(r.min, total));
+        apply(bodies, spins, r, next.saturating_sub(r.impulse));
+        r.impulse = next;
+    }
+}
+
+pub(crate) fn store(joints: &mut [Joint], rows: &[Row], duration: i64) {
+    for r in rows.iter() {
+        let j = joints.get_mut(r.id).expect("joint");
+        if duration > 0 { *j.cache.get_mut(r.slot).expect("impulse") = r.impulse; }
+        if r.axis.0 == 0 && r.axis.1 == 0 {
+            j.angular = j.angular.saturating_add(r.impulse);
+        } else {
+            j.linear = add(j.linear, (r.axis.0.saturating_mul(r.impulse) / ONE,
+                                      r.axis.1.saturating_mul(r.impulse) / ONE));
+        }
+        if r.slot == 2 && j.def.kind != WELD {
+            j.motor_impulse = j.motor_impulse.saturating_add(r.impulse);
+        }
+    }
+}

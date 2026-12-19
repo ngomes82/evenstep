@@ -3,6 +3,7 @@
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
 use crate::friction::Friction;
+use crate::joint::Joint;
 use crate::world::{overlap, span};
 
 /// Rigid contact in world coordinates. Both points use the
@@ -154,7 +155,7 @@ fn root(states: &[Control], mut i: usize) -> usize {
 
 // Rebuild after removals as well as additions. The minimum live ID names
 // each component, and a shared static floor never joins two components.
-pub(crate) fn islands(states: &mut [Control], contacts: &[Contact]) {
+pub(crate) fn islands(states: &mut [Control], contacts: &[Contact], joints: &[Joint]) {
     for (i, state) in states.iter_mut().enumerate() {
         state.island = i;
     }
@@ -167,6 +168,15 @@ pub(crate) fn islands(states: &mut [Control], contacts: &[Contact]) {
             } else if b < a {
                 states.get_mut(a).expect("root").island = b;
             }
+        }
+    }
+    for j in joints.iter() {
+        if !j.live { continue; }
+        if let Some(peer) = j.def.b {
+            let a = root(states, j.def.a);
+            let b = root(states, peer);
+            if a < b { states.get_mut(b).expect("root").island = a; }
+            else if b < a { states.get_mut(a).expect("root").island = b; }
         }
     }
     for i in 0..states.len() {

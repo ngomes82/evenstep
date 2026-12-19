@@ -1,0 +1,5 @@
+# The mass starts on a 3-4-5 triangle. Inspect J0 to watch length drift.
+rigid --stats --events --substeps 4 --iterations 6 rk4 -642908 900 1
+-196608 -262144 0 0 29491 29491 65536 0 0 0
+shape 0 circle
+joint distance 0 -1 0 0 0 0 327680

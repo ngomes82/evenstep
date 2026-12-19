@@ -83,6 +83,22 @@ export class Viewport {
     this.meta.walls.forEach((wall, id) => {
       if (!(this.removed.get(id) <= frame.tick)) include(...wall.map(x => x / ONE));
     });
+    for (const j of this.meta.joints) {
+      if (j.b >= 0) continue;
+      const [x, y] = j.pb.map(v => v / ONE);
+      const body = frame.byId.get(j.a);
+      if (!body) continue;
+      if (j.kind === 'prismatic' && j.limits) {
+        const angle = j.params[0] / ONE;
+        for (const q of j.limits) {
+          const u = x + q / ONE * Math.cos(angle), v = y + q / ONE * Math.sin(angle);
+          include(u - body.w, v - body.h, u + body.w, v + body.h);
+        }
+      } else {
+        const radius = Math.hypot(body.x - x, body.y - y) + Math.hypot(body.w, body.h);
+        include(x - radius, y - radius, x + radius, y + radius);
+      }
+    }
     if (!Number.isFinite(left)) include(-5, -3, 5, 3);
     this.cx = (left + right) / 2;
     this.cy = (top + bottom) / 2;
@@ -322,7 +338,114 @@ export class Viewport {
     ctx.restore();
   }
 
-  draw(frame, history, selected, follow) {
+  pickJoint(frame, x, y) {
+    if (!on('joints')) return null;
+    for (const j of frame.joints) {
+      if (Math.hypot(x - this.X(j.ax), y - this.Y(j.ay)) < 10 ||
+          Math.hypot(x - this.X(j.bx), y - this.Y(j.by)) < 10) return j.id;
+    }
+    return null;
+  }
+
+  joint(j, frame, selected) {
+    const ctx = this.ctx;
+    const x = this.X(j.ax), y = this.Y(j.ay), u = this.X(j.bx), v = this.Y(j.by);
+    const ink = selected ? '#ffdc94' : '#c4d7ed';
+    const mint = '#68e0c2';
+    ctx.save();
+    ctx.strokeStyle = ink + '70';
+    ctx.lineWidth = 1.5;
+    const a = frame.byId.get(j.a), b = frame.byId.get(j.b);
+    if (a) line(ctx, this.X(a.x), this.Y(a.y), x, y);
+    if (b) line(ctx, this.X(b.x), this.Y(b.y), u, v);
+    ctx.lineWidth = selected ? 2.5 : 1.7;
+    ctx.strokeStyle = ink;
+    if (j.kind === 'spring') {
+      const size = Math.hypot(x - u, y - v);
+      ctx.save();
+      ctx.translate(u, v);
+      ctx.rotate(Math.atan2(y - v, x - u));
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      for (let i = 1; i < 20; ++i) ctx.lineTo(size * i / 20, (i % 2 ? 1 : -1) * Math.min(5, size / 12));
+      ctx.lineTo(size, 0);
+      ctx.stroke();
+      ctx.restore();
+    } else {
+      if (j.kind === 'rope' && j.q < j.params[0] / ONE - .001) ctx.setLineDash([4, 5]);
+      line(ctx, u, v, x, y);
+      ctx.setLineDash([]);
+    }
+    if (!b) {
+      line(ctx, u - 9, v + 9, u + 9, v + 9);
+      line(ctx, u - 9, v + 9, u, v);
+      line(ctx, u + 9, v + 9, u, v);
+    }
+    if (on('drives')) this.drive(j, x, y, u, v, mint);
+    if (j.kind === 'weld') ctx.strokeRect(x - 7, y - 7, 14, 14);
+    for (const [px, py] of [[u, v], [x, y]]) {
+      ctx.fillStyle = '#121923';
+      dot(ctx, px, py, 6);
+      ctx.fillStyle = ink;
+      dot(ctx, px, py, 3.6);
+    }
+    if (selected) {
+      ctx.fillStyle = ink;
+      ctx.font = 'bold 11px Consolas, monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('J' + j.id, x + 9, y - 10);
+    }
+    ctx.restore();
+  }
+
+  drive(j, x, y, u, v, mint) {
+    const ctx = this.ctx;
+    const servo = j.motor?.[0] === 'servo';
+    const target = (j.motor?.[1] ?? 0) / ONE;
+    const sign = Math.sign(servo ? target - j.q : target);
+    ctx.save();
+    ctx.strokeStyle = '#ffbc75';
+    ctx.lineWidth = 2;
+    if (j.kind === 'prismatic') {
+      const stops = j.limits ? j.limits.map(q => q / ONE * this.scale) : [-50, 50];
+      ctx.translate(u, v);
+      ctx.rotate(Math.atan2(-j.ny, j.nx));
+      ctx.setLineDash([5, 5]);
+      line(ctx, stops[0], 0, stops[1], 0);
+      ctx.setLineDash([]);
+      if (j.limits) for (const d of stops) line(ctx, d, -9, d, 9);
+      if (servo) {
+        ctx.strokeStyle = mint;
+        line(ctx, target * this.scale, -13, target * this.scale, 13);
+      }
+      if (sign) arrow(ctx, j.q * this.scale, -15, sign * 32, 0, mint);
+    } else if (j.kind === 'revolute') {
+      ctx.translate(x, y);
+      ctx.rotate(-j.reference);
+      if (j.limits) {
+        ctx.beginPath();
+        ctx.arc(0, 0, 27, -j.limits[1] / ONE, -j.limits[0] / ONE);
+        ctx.stroke();
+        for (const q of j.limits) {
+          const c = Math.cos(q / ONE), s = -Math.sin(q / ONE);
+          line(ctx, 22 * c, 22 * s, 33 * c, 33 * s);
+        }
+      }
+      if (servo) { ctx.fillStyle = mint; dot(ctx, 27 * Math.cos(target), -27 * Math.sin(target), 4); }
+      ctx.rotate(-j.q);
+      line(ctx, 6, 0, 22, 0);
+      if (sign) {
+        ctx.strokeStyle = mint;
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, sign * 1.8, 0, sign > 0);
+        ctx.stroke();
+        arrow(ctx, 17, 0, 0, -sign * 8, mint);
+      }
+    }
+    ctx.restore();
+  }
+
+  draw(frame, history, selected, follow, selectedJoint) {
     const b = frame.byId.get(selected);
     if (follow && b) { this.cx = b.x; this.cy = b.y; }
     this.ctx.clearRect(0, 0, this.width, this.height);
@@ -352,6 +475,9 @@ export class Viewport {
       this.body(body, body.id === selected, marked.has(body.id), bodies.has(body.id));
     }
     if (on('normals')) this.contacts(frame);
+    if (on('joints')) {
+      for (const j of frame.joints) this.joint(j, frame, j.id === selectedJoint);
+    }
     if (on('queries')) this.queries(frame);
   }
 }

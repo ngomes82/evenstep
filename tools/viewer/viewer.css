@@ -82,6 +82,8 @@ dd { margin: 0; text-align: right; color: #dce5f0; font: 12px var(--mono); overf
 #swatch { width: 11px; height: 11px; border-radius: 3px }
 #body { flex: 1; min-width: 78px; background-color: transparent; border-color: transparent; padding: 5px 0; font-weight: 550 }
 #body option { background: #1b2431 }
+#joint { width: 100%; margin-bottom: 13px; color: #ffda8e; font-size: 13px }
+#drive { color: var(--accent) }
 #state { color: var(--accent); font-size: 12px }
 #follow { border-color: var(--line); height: 30px; width: 30px }
 #follow[aria-pressed=true] { color: var(--accent); background: #1a3636 }

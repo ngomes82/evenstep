@@ -18,6 +18,8 @@ from replay import frames, scene
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DEFAULT = HERE / "tower-strike.txt"
+DEMOS = {path.stem: path for path in (HERE / "scenes").glob("*.txt")}
+DEMOS.update({path.stem: path for path in (DEFAULT, HERE / "sensor-gate.txt")})
 ASSETS = {"/": ("index.html", "text/html"), "/viewer.js": ("viewer.js", "text/javascript"),
           "/viewport.js": ("viewport.js", "text/javascript"),
           "/viewer.css": ("viewer.css", "text/css")}
@@ -165,7 +167,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog="After --, pass rigid or scene arguments.")
-    parser.add_argument("--scene", type=Path, help="replay arguments from a text file")
+    scenes = parser.add_mutually_exclusive_group()
+    scenes.add_argument("--scene", type=Path, help="replay arguments from a text file")
+    scenes.add_argument("--demo", choices=sorted(DEMOS), help="run a bundled scene")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--input", help="read CSV from a file or - for stdin instead of launching Docker")
     group.add_argument("--executable", type=Path, help="run a local replay executable instead of Docker")
@@ -176,12 +180,12 @@ def main():
     args = options.args
     if args and args[0] == "--":
         args = args[1:]
-    if options.scene and args:
-        parser.error("supply either --scene or inline arguments")
+    if (options.scene or options.demo) and args:
+        parser.error("choose one of --scene, --demo or inline arguments")
     title = "Custom scene"
     try:
         if not args:
-            path = options.scene or DEFAULT
+            path = options.scene or DEMOS.get(options.demo, DEFAULT)
             title = path.stem.replace("-", " ").replace("_", " ").capitalize()
             args = shlex.split(path.read_text(encoding="utf-8-sig"), comments=True)
         meta = scene(args)

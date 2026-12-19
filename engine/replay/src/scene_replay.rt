@@ -1,9 +1,7 @@
 //! Deterministic commands applied before integration in input order.
 
-use crate::collision::Body;
-use crate::integrator::SemiImplicitEuler;
-use crate::rotation;
-use crate::world::World;
+use evenstep::integrator::SemiImplicitEuler;
+use evenstep::{Body, World, rotation};
 
 #[derive(Drop)]
 pub struct Event {
@@ -65,6 +63,9 @@ fn apply(world: &mut World, event: &Event) -> Option<()> {
 #[unconfined]
 fn frame(world: &World, tick: u32) {
     println!("W,{},{}", tick, world.last_active());
+    if world.ccd_limited() {
+        println!("L,{}", tick);
+    }
     for id in 0..world.slots() {
         if let Some(b) = world.body(id) {
             let (island, quiet, asleep) = world.status(id).expect("live body");

@@ -36,12 +36,17 @@ fn raw(x: i128) -> i128 {
 fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
 
 #[derive(Drop)]
-struct Rect {
-    center: V,
-    u: V,
-    v: V,
-    w: i128,
-    h: i128,
+pub(crate) struct Rect {
+    pub center: V,
+    pub u: V,
+    pub v: V,
+    pub w: i128,
+    pub h: i128,
+}
+
+pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
+    let u = rotation::axis_at(angle);
+    Rect { center, u, v: tangent(u), w, h }
 }
 
 fn moving(body: &Body, spin: &Spin) -> Rect {
@@ -52,7 +57,7 @@ fn moving(body: &Body, spin: &Spin) -> Rect {
     }
 }
 
-fn fixed(s: &Aabb) -> Rect {
+pub(crate) fn fixed(s: &Aabb) -> Rect {
     let w = wide(s.x.1).saturating_sub(wide(s.x.0)) / 2;
     let h = wide(s.y.1).saturating_sub(wide(s.y.0)) / 2;
     Rect {
@@ -75,23 +80,35 @@ struct Face {
     flipped: bool,
 }
 
+// Signed separation on the directed axis, in raw units with Q30 guard bits.
+pub(crate) fn gap(a: &Rect, b: &Rect, n: V) -> i128 {
+    dot(sub(a.center, b.center), n).saturating_sub(radius(a, n)).saturating_sub(radius(b, n))
+}
+
 // Equal penetration keeps the first axis in A.u, A.v, B.u, B.v order.
-fn sat(a: &Rect, b: &Rect) -> Option<Face> {
+fn closest(a: &Rect, b: &Rect) -> Face {
     let gap = sub(a.center, b.center);
     let mut best = Face { axis: 0, normal: a.u, depth: i128::MAX, flipped: false };
     for axis in 0i32..4 {
         let n = if axis == 0 { a.u } else if axis == 1 { a.v } else if axis == 2 { b.u } else { b.v };
         let distance = dot(gap, n);
         let depth = radius(a, n).saturating_add(radius(b, n)).saturating_sub(magnitude(distance));
-        if raw(depth) < 0 {
-            return None;
-        }
         if depth < best.depth {
             let normal = if distance < 0 { reverse(n) } else { n };
             best = Face { axis, normal, depth, flipped: distance < 0 };
         }
     }
-    Some(best)
+    best
+}
+
+pub(crate) fn separation(a: &Rect, b: &Rect) -> (i128, V) {
+    let face = closest(a, b);
+    (neg(face.depth), face.normal)
+}
+
+fn sat(a: &Rect, b: &Rect) -> Option<Face> {
+    let face = closest(a, b);
+    if raw(face.depth) < 0 { None } else { Some(face) }
 }
 
 fn overlaps(a: &Rect, b: &Rect) -> bool {
@@ -253,6 +270,11 @@ pub(crate) fn valid_edit(id: usize, body: &Body, spin: &Spin, bodies: &[Body], s
 pub(crate) fn refresh(bodies: &[Body], spins: &[Spin], solids: &[Aabb], states: &mut [Control],
                       old: &[Contact]) -> Vec<Contact> {
     let boxes = shapes(bodies, spins);
+    refresh_shapes(boxes.as_slice(), solids, states, old)
+}
+
+pub(crate) fn refresh_shapes(boxes: &[Rect], solids: &[Aabb], states: &mut [Control],
+                             old: &[Contact]) -> Vec<Contact> {
     let mut next = Vec::new();
     for (a, r) in boxes.iter().enumerate() {
         if !states.get(a).expect("owner").live {

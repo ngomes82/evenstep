@@ -1,0 +1,218 @@
+//! Time of impact on the free-flight chord. Search time intervals in order.
+//! Only skip an interval if a fixed world axis separates the entire sweep.
+
+use crate::collision::{Aabb, Body};
+use crate::dynamics::Control;
+use crate::obb::{self, Rect};
+use crate::rotation::{self, ONE, Spin, UNIT};
+
+pub(crate) const MAX_EVENTS: u32 = 64;
+const MAX_INTERVALS: u32 = 512;
+
+pub(crate) type Pose = (i128, i128, i128);
+
+#[derive(Drop)]
+pub(crate) struct Path {
+    start: Pose,
+    delta: Pose,
+    w: i128,
+    h: i128,
+    duration: i64,
+}
+
+fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
+
+fn travel(start: i128, speed: i32, duration: i64) -> i128 {
+    let end = start.saturating_add((speed as i128).saturating_mul(duration as i128));
+    let low = wide(i32::MIN);
+    let high = wide(i32::MAX);
+    let clamped = if end < low { low } else if end > high { high } else { end };
+    clamped.saturating_sub(start)
+}
+
+fn fraction(value: i128, time: i64, duration: i64) -> i128 {
+    value.saturating_mul(time as i128).checked_div(duration as i128).expect("positive interval")
+}
+
+impl Path {
+    pub(crate) fn new(b: &Body, s: &Spin, carry: Pose, slope: (i32, i32, i32), duration: i64) -> Self {
+        let x = wide(b.position.0).saturating_add(carry.0);
+        let y = wide(b.position.1).saturating_add(carry.1);
+        let angle = wide(s.angle).saturating_add(carry.2);
+        Self {
+            start: (x, y, angle),
+            delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
+                    (slope.2 as i128).saturating_mul(duration as i128)),
+            w: wide(b.half_size.0), h: wide(b.half_size.1), duration,
+        }
+    }
+
+    fn wall(s: &Aabb, duration: i64) -> Self {
+        let r = obb::fixed(s);
+        Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), w: r.w, h: r.h, duration }
+    }
+
+    fn pose(&self, t: i64) -> Pose {
+        (self.start.0.saturating_add(fraction(self.delta.0, t, self.duration)),
+         self.start.1.saturating_add(fraction(self.delta.1, t, self.duration)),
+         self.start.2.saturating_add(fraction(self.delta.2, t, self.duration)))
+    }
+
+    pub(crate) fn shape(&self, t: i64) -> Rect {
+        let p = self.pose(t);
+        obb::oriented((p.0, p.1), p.2, self.w, self.h)
+    }
+
+    pub(crate) fn advance(&self, b: &mut Body, s: &mut Spin, carry: &mut Pose, t: i64) {
+        let p = self.pose(t);
+        let x = nearest(p.0);
+        let y = nearest(p.1);
+        let angle = nearest(p.2);
+        b.position = (x, y);
+        s.angle = rotation::wrap(angle as i64);
+        *carry = (p.0.saturating_sub(wide(x)), p.1.saturating_sub(wide(y)),
+                  p.2.saturating_sub(wide(angle)));
+    }
+
+    // For a corner of radius r, deviation from the line between its
+    // endpoints is bounded by r * theta² / 8 (linear interpolation
+    // remainder), and by 2r for arbitrarily many turns. Use the L1 radius.
+    // Include the unequal raw quarter lengths and Q30 trig rounding.
+    fn bend(&self, span: i64) -> i128 {
+        if self.delta.2 == 0 {
+            return 0;
+        }
+        let da = fraction(self.delta.2, span, self.duration);
+        let amount = if da < 0 { 0i128.saturating_sub(da) } else { da };
+        let theta = (amount / ONE).saturating_add(1);
+        let radius = self.w.saturating_add(self.h);
+        if theta >= UNIT.saturating_mul(4) {
+            return radius.saturating_mul(2);
+        }
+        let error = theta.saturating_mul(theta) / UNIT / 8;
+        let bound = error.saturating_add(theta / 20000).saturating_add(24);
+        radius.saturating_mul(bound) / UNIT
+    }
+}
+
+fn nearest(x: i128) -> i32 {
+    let value = x.saturating_add(UNIT / 2).div_euclid(UNIT);
+    if value < i32::MIN as i128 { return i32::MIN; }
+    if value > i32::MAX as i128 { return i32::MAX; }
+    value as i32
+}
+
+#[derive(Drop)]
+pub(crate) struct Sweep {
+    pub time: i64,
+    pub limited: bool,
+}
+
+// The relative center moves on a line. The sum of half-extents bounds
+// the radius at every orientation, including turns greater than 2 pi.
+fn outside(start: i128, delta: i128, reach: i128) -> bool {
+    let end = start.saturating_add(delta);
+    let low = 0i128.saturating_sub(reach);
+    (start > reach && end > reach) || (start < low && end < low)
+}
+
+// All projected vertex differences on the chord are linear. If the two
+// endpoint gaps on the SAME directed axis exceed the sum of both arc
+// bounds, no pair of vertices can close that gap anywhere in between.
+fn search(a: &Path, b: &Path, best: &mut Sweep) {
+    if best.time == 0 || (a.delta.0 == b.delta.0 && a.delta.1 == b.delta.1
+        && a.delta.2 == 0 && b.delta.2 == 0) {
+        return;
+    }
+    let reach = a.w.saturating_add(a.h).saturating_add(b.w).saturating_add(b.h);
+    if outside(a.start.0.saturating_sub(b.start.0), a.delta.0.saturating_sub(b.delta.0), reach)
+        || outside(a.start.1.saturating_sub(b.start.1), a.delta.1.saturating_sub(b.delta.1), reach)
+    {
+        return;
+    }
+    let start_a = a.shape(0);
+    let start_b = b.shape(0);
+    let initial = obb::separation(&start_a, &start_b).0;
+    // The velocity solver already handled an initial touching face.
+    // Allow half a raw unit of compression before requesting another
+    // impact, so a sliding/resting contact cannot consume time repeatedly.
+    let limit = if initial <= UNIT / 2 {
+        let base = if initial < 0 { initial } else { 0 };
+        base.saturating_sub(UNIT / 2)
+    } else { 0 };
+    let mut pending = Vec::new();
+    pending.push((0i64, best.time));
+    let mut budget = MAX_INTERVALS;
+    while let Some((lo, hi)) = pending.pop() {
+        if budget == 0 {
+            // The entire prefix up to lo was certified clear.
+            best.time = lo;
+            best.limited = true;
+            return;
+        }
+        budget = budget.saturating_sub(1);
+        let span = hi.saturating_sub(lo);
+        let a0 = a.shape(lo);
+        let b0 = b.shape(lo);
+        let a1 = a.shape(hi);
+        let b1 = b.shape(hi);
+        let (left, n) = obb::separation(&a0, &b0);
+        let margin = limit.saturating_add(a.bend(span)).saturating_add(b.bend(span));
+        let end_gap = obb::gap(&a1, &b1, n);
+        if left > margin && end_gap > margin {
+            continue;
+        }
+        let (right, m) = obb::separation(&a1, &b1);
+        if right > margin && obb::gap(&a0, &b0, m) > margin {
+            continue;
+        }
+        if span <= 1 {
+            // A single time quantum may still move an exceptionally
+            // long rotating tip across a thin obstacle. Never skip it.
+            // Check the *original* plane as well. Looking only at the
+            // endpoint SAT minimum can mistake an exit for an entry.
+            let entering = initial > UNIT / 2 && right < left && right <= UNIT / 2;
+            if (right <= limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
+                if hi < best.time {
+                    best.time = hi;
+                    best.limited = false;
+                }
+            } else if right > limit && left > margin.saturating_sub(UNIT / 4)
+                && end_gap > margin.saturating_sub(UNIT / 4)
+            {
+                // Resolve a grazing interval to within a quarter raw
+                // unit, still on the same side of the supporting plane.
+                continue;
+            } else {
+                best.time = lo;
+                best.limited = true;
+            }
+            return;
+        }
+        let mid = lo.saturating_add(span / 2);
+        pending.push((mid, hi));
+        pending.push((lo, mid));
+    }
+}
+
+pub(crate) fn earliest(paths: &[Path], solids: &[Aabb], states: &[Control], duration: i64) -> Sweep {
+    let mut best = Sweep { time: duration, limited: false };
+    for (id, a) in paths.iter().enumerate() {
+        let state = states.get(id).expect("owner");
+        if !state.live { continue; }
+        if !state.sleeping {
+            for wall in solids.iter() {
+                if wall.x.0 < wall.x.1 {
+                    search(a, &Path::wall(wall, duration), &mut best);
+                }
+            }
+        }
+        for (peer, b) in paths.iter().take(id).enumerate() {
+            let other = states.get(peer).expect("peer");
+            if other.live && !(state.sleeping && other.sleeping) {
+                search(a, b, &mut best);
+            }
+        }
+    }
+    best
+}

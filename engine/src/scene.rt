@@ -1,5 +1,6 @@
 //! Persistent simulation. Body and solid IDs are never reused.
 
+use crate::ccd;
 use crate::collision::{self, Aabb, Body};
 use crate::constraints;
 use crate::contacts::{self, Contact};
@@ -37,6 +38,7 @@ pub struct World {
     settings: Settings,
     awake: bool,
     last_active: usize,
+    ccd_limited: bool,
 }
 
 impl World {
@@ -84,7 +86,7 @@ impl World {
         }
         let mut world = Self {
             bodies, spins, solids, states, contacts: Vec::new(), gravity, settings,
-            awake: true, last_active: 0,
+            awake: true, last_active: 0, ccd_limited: false,
         };
         world.refresh();
         for state in world.states.iter_mut() {
@@ -101,6 +103,10 @@ impl World {
             obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
                          self.states.as_mut_slice(), self.contacts.as_slice())
         };
+        self.install(next);
+    }
+
+    fn install(&mut self, next: Vec<Contact>) {
         self.contacts = next;
         contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice());
         // A newly touching awake box and a sleeping tower must already
@@ -155,6 +161,11 @@ impl World {
     /// Bodies scheduled at the beginning of the last step.
     pub fn last_active(&self) -> usize {
         self.last_active
+    }
+
+    /// True when the last tick stopped at a safe pose with time left over.
+    pub fn ccd_limited(&self) -> bool {
+        self.ccd_limited
     }
 
     pub fn wake(&mut self, id: usize) -> Option<()> {
@@ -311,6 +322,7 @@ impl World {
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.last_active = 0;
+        self.ccd_limited = false;
         if !self.awake {
             return;
         }
@@ -357,33 +369,42 @@ impl World {
     }
 
     fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
-        let steps = rigid::subdivisions(self.bodies.as_slice(), self.spins.as_slice(),
-                                        self.states.as_slice(), self.gravity);
-        let duration = TICK.checked_div(steps).expect("positive substeps");
         let mut carry = Vec::new();
         for _ in self.spins.iter() {
-            carry.push((0i64, 0i64, 0i64));
+            carry.push((0i128, 0i128, 0i128));
         }
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
-        for _ in 0..steps {
-            let moved = rigid::advance(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
-                                       self.states.as_mut_slice(), self.contacts.as_mut_slice(),
-                                       carry.as_mut_slice(), self.gravity, duration, integrator,
-                                       iterations, threshold);
-            if moved {
-                self.refresh();
-                rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
-                                    self.states.as_slice(), self.contacts.as_mut_slice(),
-                                    iterations, threshold, false);
+        let mut remaining = TICK;
+        for event in 0..ccd::MAX_EVENTS {
+            let (hit, shapes) = rigid::advance(
+                self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
+                self.solids.as_slice(), self.contacts.as_mut_slice(), carry.as_mut_slice(),
+                self.gravity, remaining, integrator, iterations, threshold, event == 0,
+            );
+            remaining = remaining.saturating_sub(hit.time);
+            // Build all simultaneous contacts at the swept pose, before
+            // rounding the centers and angles for the public frame.
+            let next = obb::refresh_shapes(shapes.as_slice(), self.solids.as_slice(),
+                                           self.states.as_mut_slice(), self.contacts.as_slice());
+            self.install(next);
+            rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
+                                self.states.as_slice(), self.contacts.as_mut_slice(),
+                                iterations, threshold, false);
+            if remaining == 0 || hit.limited || hit.time == 0 {
+                break;
             }
-            for _ in 0..iterations {
-                if !rigid_solver::separate(self.bodies.as_mut_slice(), self.states.as_slice(),
-                                           self.contacts.as_slice()) {
-                    break;
-                }
-                self.refresh();
+        }
+        // Never drift through an unchecked remainder after exhausting a
+        // budget. Reconcile the final quantized pose with the contact cache.
+        self.ccd_limited = remaining > 0;
+        self.refresh();
+        for _ in 0..iterations {
+            if !rigid_solver::separate(self.bodies.as_mut_slice(), self.states.as_slice(),
+                                       self.contacts.as_slice()) {
+                break;
             }
+            self.refresh();
         }
         for spin in self.spins.iter_mut() {
             spin.torque = 0;

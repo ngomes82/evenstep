@@ -1,18 +1,6 @@
-pub mod collision;
-mod constraints;
-pub mod contacts;
-mod dynamics;
-pub mod integrator;
-pub mod motion;
-mod obb;
-mod rigid;
-mod rigid_solver;
-pub mod rotation;
-mod scene;
 mod scene_replay;
-pub mod world;
 
-use collision::{Aabb, Body};
+use evenstep::{Aabb, Body, collision, integrator, motion, rotation, world};
 
 // One tick of constant motion on a nonnegative integer axis.
 // Contracts operate on mathematical naturals, so the bound cannot wrap.

@@ -6,8 +6,8 @@ python3 -B "$tests/test_replay.py"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Ask Bazel for the launch command once, then replay in two fresh processes.
-bazel --batch run --script_path="$work/run" //evenstep:evenstep
+# Compile the CLI as a downstream user of the public Evenstep crate.
+bazel --batch run --script_path="$work/run" //evenstep/replay:replay
 bash "$work/run" > "$work/first.csv"
 bash "$work/run" > "$work/second.csv"
 diff -u "$tests/replay.csv" "$work/first.csv"
@@ -17,3 +17,4 @@ echo "Both Evenstep runs match the reference."
 python3 -B "$tests/check_motion.py" "$work/run"
 python3 -B "$tests/check_scene.py" "$work/run" "$@"
 python3 -B "$tests/check_rotation.py" "$work/run"
+python3 -B "$tests/check_ccd.py" "$work/run"

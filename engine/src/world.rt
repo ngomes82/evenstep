@@ -200,7 +200,7 @@ fn solve(paths: &mut [Path]) {
 }
 
 /// Replay v0.4 with semi-implicit Euler, equal masses and stopping walls.
-pub(crate) fn step_legacy(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32)> {
+pub fn step_legacy(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32)> {
     let mut paths = Vec::new();
     let mut normals = Vec::new();
     for body in bodies.iter_mut() {

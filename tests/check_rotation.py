@@ -35,7 +35,9 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
         tick = int(tick)
         row = tuple(map(int, values))
         if tag == "W":
-            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": []}
+            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": [], "limited": False}
+        elif tag == "L":
+            frames[tick]["limited"] = True
         elif tag in ("B", "R"):
             frames[tick][tag][row[0]] = row[1:]
         elif tag == "P":
@@ -112,7 +114,9 @@ def check(launcher):
     rotor = box(y=ONE // 2 + 1024, w=2 * ONE, h=ONE // 2, omega=61440)
     turn = replay(launcher, 1, [rotor], wall=FLOOR)[1]
     assert turn["B"][0][3] > 0 and 0 < turn["R"][0][1] < 61440, turn
-    assert turn["P"][0][5:7] == (0, ONE), turn
+    # The CCD impulse can separate the corner before the frame ends.
+    assert not turn["limited"] and turn["B"][0][1] > rotor[1], turn
+    assert all(point[5:7] == (0, ONE) for point in turn["P"]), turn
 
     # A resting face balances gravity with two equal impulses. Torque
     # wakes the sleeping box, and removal preserves the other body's ID.

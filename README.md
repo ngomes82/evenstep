@@ -7,7 +7,31 @@ Evenstep is a deterministic 2D physics engine written in
 and emits CSV replays. The goal is to compare CPU, SIMD and GPU implementations
 against the same state at every tick.
 
-## v0.8.2 · Static and dynamic friction
+## v0.8.3 · Replaceable broad phase
+
+Rigid worlds now use [dynamic AABB trees](engine/src/tree.rt) to find
+potential collisions. One tree holds the bodies and another holds the
+walls. Each tree uses pooled nodes, perimeter-based insertion and local
+balancing rotations. Moving proxies get 1/16 world unit of padding per
+side so that small movements can reuse the same leaf.
+
+Scene validation, edits, contact refresh and continuous collision
+detection share the index. Each sweep publishes bounds for all remaining
+trajectories before querying any of them. Bounds include the excursion
+between endpoints from acceleration and spin. Sleeping and temporarily
+stopped bodies stay in the tree. The solver receives candidates in stable
+body order, walls first, with duplicate IDs removed.
+
+Use `--broad-phase tree` (the default) or `--broad-phase exhaustive` on a
+rigid replay. The exhaustive backend scans live IDs independently of the
+bounding boxes. This example prints work counts for two separated boxes.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats --broad-phase tree 0 1 2 \
+  0 0 60 0 65536 65536 65536 0 0 0   262144 0 60 0 65536 65536 65536 0 0 0
+```
+
+### Static and dynamic friction
 
 Rigid bodies and walls now have separate static and dynamic friction
 coefficients. Both default to zero so existing replays keep their behavior.
@@ -101,6 +125,28 @@ Use `World::set_friction(id, material)` for a body and
 loads and wakes affected islands. The setters return `None` for invalid
 IDs and for legacy axis-aligned worlds.
 
+`World` is an alias for `IndexedWorld<DynamicTree>`. To use the exhaustive
+reference or supply a custom index, pass an empty backend at construction.
+
+```rust
+use evenstep::{Aabb, Body, Exhaustive, IndexedWorld, Settings, Spin};
+
+fn reference(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>)
+             -> Option<IndexedWorld<Exhaustive>> {
+    IndexedWorld::rigid_with_broad_phase(
+        bodies, spins, walls, -642908, Settings::standard(), Exhaustive::new(),
+    )
+}
+```
+
+Implement [`BroadPhase`](engine/src/broad_phase.rt) to replace the index.
+Keep body and wall IDs separate. `update` inserts or replaces a proxy,
+`remove` retires it, and `query` appends live IDs below an exclusive upper
+bound. Include every overlap, even exact edge contact. False positives are
+safe. `Bounds` uses inclusive left, bottom, right and top coordinates in
+raw Q16.16 units with 30 extra fractional bits. The engine handles ordering
+and exact shape tests.
+
 `//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
 for the CLI. From this repository, build the library with
 `docker compose run --rm rattle bazel --batch build //evenstep`.
@@ -109,7 +155,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.2` produces the tag `v0.8.2`. Unchanged versions
+commit. For example, `0.8.3` produces the tag `v0.8.3`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -136,7 +182,8 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--limits events intervals] [--friction static_mu dynamic_mu]
+rigid [--stats] [--broad-phase tree|exhaustive]
+  [--limits events intervals] [--friction static_mu dynamic_mu]
   [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
@@ -189,11 +236,19 @@ in input order before integration.
 | `W` | tick, number of bodies active at the start of the step |
 | `L` | tick where at least one island stopped early, omitted on complete ticks |
 | `D` | with `--stats`, tick, pair checks, interval visits, swept impacts, island event limits, pair search limits, time precision stops, limited body count |
+| `Q` | with `--stats`, tick, queries, visits, candidates, reinserts, rotations, body height, wall height, body perimeter ratio, wall perimeter ratio |
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
 | `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
 | `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
+
+The `Q` work counters cover both sweeps and contact refreshes. They reset
+at the start of each step. Visits count tree nodes or exhaustive slots.
+Candidates count unique hits per query. Height counts edges. Perimeter
+ratios are the sum of all node perimeters divided by the root perimeter,
+scaled by 1000. `World::broad_phase_stats()` returns work counters.
+`World::broad_phase_quality(wall)` computes height and ratio on demand.
 
 Swept impacts count pairs at the selected times, excluding resting
 constraints. A pair can be checked more than once in a tick.
@@ -219,8 +274,8 @@ and solves both ends of a face together.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
 between impacts. For sustained sliding it uses the average of initial and
 solved speeds on constrained axes. If an impact shortens a sweep, the
-engine recomputes frictional loads for the elapsed time. Candidate discovery
-still scans body pairs.
+engine recomputes frictional loads for the elapsed time and updates
+the swept bounds for the next interval.
 
 `World::step` defaults to RK4. `World::step_with` accepts a custom
 [`Integrator`](engine/src/integrator.rt) for linear and angular free motion.
@@ -305,11 +360,16 @@ and [continuous collision](tests/check_ccd.py) replays. The
 island limits, momentum, kinetic energy and seeded stress cases.
 The [friction checks](tests/check_friction.py) cover breakaway, stopping
 distance, material mixing, wake behavior and tangential impact response.
-To include the optional 10,000-body workload, run
+The rigid checks compare physical replay rows against the exhaustive
+backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
+exercise sorted insertion, overlapping walls, edits, sleeping bodies and
+rotating sweeps. To include the optional 10,000-body workloads, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
 
 Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`
-for optional JSON benchmark results. The [engineering targets](docs/engine-direction.md)
+for optional JSON benchmark results. Small scenes run on both backends.
+The 1,024 and 10,000 body grids use the tree and report final-tick counters
+to keep trace size bounded. The [engineering targets](docs/engine-direction.md)
 describe how to evaluate each subsystem against Box2D and Rapier. No
 cross-engine performance comparison has been established.
 

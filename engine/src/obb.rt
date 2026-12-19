@@ -2,6 +2,7 @@
 //! Axes are Q30. Keep 30 guard bits on raw coordinates through clipping
 //! so even a one-unit-wide static rectangle has an exact midpoint.
 
+use crate::broad_phase::{Bounds, BroadPhase, Index, wall_bounds};
 use crate::collision::{self, Aabb, Body};
 use crate::contacts::{self, Contact, Manifold};
 use crate::dynamics::Control;
@@ -71,6 +72,17 @@ fn radius(r: &Rect, n: V) -> i128 {
     let x = r.w.saturating_mul(magnitude(dot(r.u, n)));
     let y = r.h.saturating_mul(magnitude(dot(r.v, n)));
     x.saturating_add(y) / UNIT
+}
+
+// Project onto the world axes without rounding to public coordinates.
+// Leave a raw unit for SAT's half-unit contact band and a size-dependent
+// guard for the Q30 rotation approximation, including very long bars.
+pub(crate) fn bounds(r: &Rect) -> Bounds {
+    let guard = UNIT.saturating_add(r.w.saturating_add(r.h).saturating_mul(32) / UNIT);
+    let x = radius(r, (UNIT, 0)).saturating_add(guard);
+    let y = radius(r, (0, UNIT)).saturating_add(guard);
+    (r.center.0.saturating_sub(x), r.center.1.saturating_sub(y),
+     r.center.0.saturating_add(x), r.center.1.saturating_add(y))
 }
 
 #[derive(Drop)]
@@ -220,77 +232,69 @@ fn shapes(bodies: &[Body], spins: &[Spin]) -> Vec<Rect> {
     boxes
 }
 
-pub(crate) fn valid_scene(bodies: &[Body], spins: &[Spin], solids: &[Aabb]) -> bool {
-    if bodies.is_empty() || bodies.len() != spins.len() {
-        return false;
+pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[Aabb],
+                                         index: &mut Index<B>) -> bool {
+    if bodies.is_empty() || bodies.len() != spins.len() { return false; }
+    for (id, wall) in solids.iter().enumerate() {
+        if wall.x.0 >= wall.x.1 || wall.y.0 >= wall.y.1 { return false; }
+        index.update(true, id, wall_bounds(wall));
     }
-    for wall in solids.iter() {
-        if wall.x.0 >= wall.x.1 || wall.y.0 >= wall.y.1 {
-            return false;
-        }
-    }
+    // Validate incrementally against walls and previously accepted bodies.
     let boxes = shapes(bodies, spins);
     for (id, r) in boxes.iter().enumerate() {
-        if !collision::valid_body(bodies.get(id).expect("body")) {
-            return false;
+        if !collision::valid_body(bodies.get(id).expect("body")) { return false; }
+        let area = bounds(r);
+        for b in index.query(true, area, solids.len()).iter() {
+            if overlaps(r, &fixed(solids.get(*b).expect("wall"))) { return false; }
         }
-        for wall in solids.iter() {
-            if overlaps(r, &fixed(wall)) {
-                return false;
-            }
+        for b in index.query(false, area, id).iter() {
+            if overlaps(r, boxes.get(*b).expect("peer")) { return false; }
         }
-        for peer in boxes.iter().take(id) {
-            if overlaps(r, peer) {
-                return false;
-            }
-        }
+        index.update(false, id, area);
     }
     true
 }
 
-pub(crate) fn valid_edit(id: usize, body: &Body, spin: &Spin, bodies: &[Body], spins: &[Spin],
-                         solids: &[Aabb], states: &[Control]) -> bool {
-    if !collision::valid_body(body) {
-        return false;
-    }
+pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, bodies: &[Body],
+                                        spins: &[Spin], solids: &[Aabb], index: &mut Index<B>) -> bool {
+    if !collision::valid_body(body) { return false; }
     let r = moving(body, spin);
-    for wall in solids.iter() {
-        if wall.x.0 < wall.x.1 && overlaps(&r, &fixed(wall)) {
-            return false;
-        }
+    let area = bounds(&r);
+    for b in index.query(true, area, solids.len()).iter() {
+        if overlaps(&r, &fixed(solids.get(*b).expect("wall"))) { return false; }
     }
-    for (i, peer) in bodies.iter().enumerate() {
-        if i != id && states.get(i).expect("peer").live
-            && overlaps(&r, &moving(peer, spins.get(i).expect("spin")))
-        {
+    for b in index.query(false, area, bodies.len()).iter() {
+        if *b != id && overlaps(&r, &moving(bodies.get(*b).expect("peer"),
+                                           spins.get(*b).expect("spin"))) {
             return false;
         }
     }
     true
 }
 
-pub(crate) fn refresh(bodies: &[Body], spins: &[Spin], solids: &[Aabb], states: &mut [Control],
-                      old: &[Contact]) -> Vec<Contact> {
+pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[Aabb],
+                                     states: &mut [Control], old: &[Contact],
+                                     index: &mut Index<B>) -> Vec<Contact> {
     let boxes = shapes(bodies, spins);
-    refresh_shapes(boxes.as_slice(), solids, states, old)
+    refresh_shapes(boxes.as_slice(), solids, states, old, index)
 }
 
-pub(crate) fn refresh_shapes(boxes: &[Rect], solids: &[Aabb], states: &mut [Control],
-                             old: &[Contact]) -> Vec<Contact> {
+pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], states: &mut [Control],
+                                            old: &[Contact], index: &mut Index<B>) -> Vec<Contact> {
+    // Refresh even sleeping and frozen proxies. Their contacts still
+    // carry cached loads, connect islands and participate in wake-up.
+    for (a, r) in boxes.iter().enumerate() {
+        if states.get(a).expect("owner").live { index.update(false, a, bounds(r)); }
+    }
     let mut next = Vec::new();
     for (a, r) in boxes.iter().enumerate() {
-        if !states.get(a).expect("owner").live {
-            continue;
+        if !states.get(a).expect("owner").live { continue; }
+        let area = index.body_bounds(a);
+        for b in index.query(true, area, solids.len()).iter() {
+            detect(&mut next, a, *b, true, r, &fixed(solids.get(*b).expect("wall")));
         }
-        for (b, wall) in solids.iter().enumerate() {
-            if wall.x.0 < wall.x.1 {
-                detect(&mut next, a, b, true, r, &fixed(wall));
-            }
-        }
-        for (b, peer) in boxes.iter().take(a).enumerate() {
-            if states.get(b).expect("partner").live {
-                detect(&mut next, a, b, false, r, peer);
-            }
+        for b in index.query(false, area, a).iter() {
+            detect(&mut next, a, *b, false, r, boxes.get(*b).expect("peer"));
         }
     }
     contacts::cache(states, old, next)

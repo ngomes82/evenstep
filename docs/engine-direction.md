@@ -10,7 +10,7 @@ against other engines are still unmeasured.
 | Domain | Current implementation | Next design decision and evidence required |
 | --- | --- | --- |
 | Time and arithmetic | 60 Hz, signed fixed point, wide intermediate products, RK4 and semi-implicit Euler | Keep integrators replaceable. Measure position, speed and energy error against closed-form motion over long runs. Cover saturation, very small inertia and near-zero angular speed. |
-| Broad phase and queries | All body pairs with a swept bounds rejection in CCD | Benchmark a dynamic AABB tree against a spatial hash on sparse, mixed-size, clustered and fast scenes. Include update cost, candidates, allocations and memory. Require every true pair from the exhaustive scan, then sort and deduplicate by stable IDs. Reuse the index for ray, region and shape queries. |
+| Broad phase and queries | Replaceable rigid-world index, separate dynamic AABB trees for walls and bodies, conservative swept bounds, stable candidate ordering and an exhaustive replay reference | Compare tree and spatial hash update cost, candidate counts, allocations and memory on sparse, mixed-size, clustered and fast scenes. Reuse the index for ray, region and shape queries. |
 | Geometry and contact caching | Axis-aligned walls, rotating rectangles, four separating axes, clipped one- or two-point contacts, cached impulses | Keep specialized box and circle paths. Evaluate support mapping and distance queries for general convex shapes. Track cache survival, normal continuity and penetration as a box slides past a corner. |
 | Continuous collision | Swept pair intervals including translation, spin, gravity and torque. Limited islands stop at a safe prefix. | Count missed hits, false hits, impact time error, interval visits and lost simulation time separately. Include very thin targets, grazing motion, full turns, direction reversals and interacting fast pairs. Use analytic time-of-impact fixtures and an independent high-precision oracle for new shape types. |
 | Contact solver | Coupled normal loads and a shared tangent impulse per rigid contact face, warm starting and separate position correction | Compare sustained stacks at equal CPU cost using more solver iterations versus shorter substeps and compliant constraints. Measure overlap, jitter, island sleep time and energy injection. Keep the simple analytic impact cases as hard checks. |
@@ -49,8 +49,11 @@ against other engines are still unmeasured.
 
 1. Run `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`.
    The [benchmark scenes](../tests/bench_rigid.py) specify all initial
-   values in raw units. Each JSON row includes the five measured durations,
-   their median, the first tick when every body sleeps and total CCD counts.
+   values in raw units. Each JSON row includes the backend, five measured
+   durations, their median, tree quality and broad-phase and CCD counts.
+   Small scenes also report the first tick when every body sleeps.
+   Large grids record the last tick's counters only, as indicated by
+   `counter_scope`.
    The timing includes launcher startup and final CSV output. Use it to
    detect changes to Evenstep on the same host.
 2. For cross-engine measurements, port those scenes to version-pinned

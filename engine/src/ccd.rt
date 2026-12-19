@@ -1,6 +1,7 @@
 //! Time of impact along quadratic center and angular trajectories.
 //! Bound the separation over an interval on fixed or interpolated axes.
 
+use crate::broad_phase::{Bounds, BroadPhase, Index, expand, union};
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
@@ -111,6 +112,22 @@ impl Path {
     pub(crate) fn shape(&self, t: i64) -> Rect {
         let p = self.pose(t);
         obb::oriented((p.0, p.1), p.2, self.w, self.h)
+    }
+
+    // Bound each corner's departure from its endpoint chord with the
+    // same translation and rotation error bounds as the interval search.
+    // pose() includes elapsed time on flights reused across impact splits.
+    fn swept(&self, span: i64) -> Bounds {
+        let start = obb::bounds(&self.shape(0));
+        if self.delta.0 == 0 && self.delta.1 == 0 && self.delta.2 == 0
+            && self.curve.0 == 0 && self.curve.1 == 0 && self.curve.2 == 0 {
+            return start;
+        }
+        let end = obb::bounds(&self.shape(span));
+        let bend = self.angular_bound(span).saturating_add(12);
+        let x = bend.saturating_add(abs(self.deviation(self.curve.0, span)));
+        let y = bend.saturating_add(abs(self.deviation(self.curve.1, span)));
+        expand(union(start, end), x, y)
     }
 
     pub(crate) fn advance(&self, b: &mut Body, s: &mut Spin, carry: &mut Pose, t: i64) {
@@ -345,23 +362,32 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     }
 }
 
-pub(crate) fn earliest(paths: &[Path], solids: &[Aabb], states: &[Control], duration: i64,
-                       limits: &CcdLimits, stats: &mut CcdStats) -> Sweep {
+pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
+                                      duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
+                                      index: &mut Index<B>) -> Sweep {
+    // Publish every remaining trajectory before querying any pair.
+    // Two moving bodies may meet outside both of their starting bounds.
+    for (id, path) in paths.iter().enumerate() {
+        if states.get(id).expect("body").live {
+            index.update(false, id, path.swept(duration));
+        }
+    }
     let mut best = Sweep { time: duration, events: Vec::new() };
     for (id, a) in paths.iter().enumerate() {
         let state = states.get(id).expect("owner");
         if !state.live { continue; }
+        let area = index.body_bounds(id);
         if !state.sleeping && !state.frozen {
-            for wall in solids.iter() {
-                if wall.x.0 < wall.x.1 {
-                    search(a, &Path::wall(wall, duration), (id, id), &mut best, limits, stats);
-                }
+            for b in index.query(true, area, solids.len()).iter() {
+                let wall = solids.get(*b).expect("wall");
+                search(a, &Path::wall(wall, duration), (id, id), &mut best, limits, stats);
             }
         }
-        for (peer, b) in paths.iter().take(id).enumerate() {
-            let other = states.get(peer).expect("peer");
-            if other.live && !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
-                search(a, b, (id, peer), &mut best, limits, stats);
+        for peer in index.query(false, area, id).iter() {
+            let other = states.get(*peer).expect("peer");
+            if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
+                let b = paths.get(*peer).expect("peer path");
+                search(a, b, (id, *peer), &mut best, limits, stats);
             }
         }
     }

@@ -1,0 +1,292 @@
+//! Persistent binary AABB trees. Nodes use pool indices, while leaves keep
+//! stable world IDs. A rotation or recycled slot never changes a pair key.
+
+use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, expand, overlaps, union};
+use crate::rotation::UNIT;
+
+const NONE: usize = usize::MAX;
+
+fn contains(a: Bounds, b: Bounds) -> bool {
+    a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
+}
+
+// Half perimeter has the same ordering as perimeter in two dimensions.
+fn cost(b: Bounds) -> i128 {
+    b.2.saturating_sub(b.0).saturating_add(b.3.saturating_sub(b.1))
+}
+
+#[derive(Drop)]
+struct Node {
+    bounds: Bounds,
+    parent: usize,
+    left: usize,
+    right: usize,
+    height: usize,
+    id: usize,
+}
+
+impl Node {
+    fn leaf(bounds: Bounds, id: usize) -> Self {
+        Self { bounds, parent: NONE, left: NONE, right: NONE, height: 0, id }
+    }
+}
+
+#[derive(Drop)]
+struct Tree {
+    root: usize,
+    nodes: Vec<Node>,
+    free: Vec<usize>,
+    leaves: Vec<usize>,
+    stack: Vec<usize>,
+}
+
+impl Tree {
+    fn new() -> Self {
+        Self { root: NONE, nodes: Vec::new(), free: Vec::new(),
+               leaves: Vec::new(), stack: Vec::new() }
+    }
+
+    fn node(&self, index: usize) -> &Node {
+        self.nodes.get(index).expect("active tree node")
+    }
+
+    fn edit(&mut self, index: usize) -> &mut Node {
+        self.nodes.get_mut(index).expect("active tree node")
+    }
+
+    fn allocate(&mut self, node: Node) -> usize {
+        if let Some(index) = self.free.pop() {
+            *self.edit(index) = node;
+            index
+        } else {
+            let index = self.nodes.len();
+            self.nodes.push(node);
+            index
+        }
+    }
+
+    fn release(&mut self, index: usize) {
+        self.edit(index).height = NONE;
+        self.free.push(index);
+    }
+
+    // Replace a subtree, including the root case. The caller repairs
+    // the detached node and refits the ancestors.
+    fn replace(&mut self, parent: usize, old: usize, new: usize) {
+        if parent == NONE {
+            self.root = new;
+        } else if self.node(parent).left == old {
+            self.edit(parent).left = new;
+        } else {
+            self.edit(parent).right = new;
+        }
+        self.edit(new).parent = parent;
+    }
+
+    fn join(&mut self, root: usize, left: usize, right: usize) {
+        let a = self.node(left);
+        let b = self.node(right);
+        let height = if a.height > b.height { a.height } else { b.height };
+        let bounds = union(a.bounds, b.bounds);
+        let parent = self.edit(root);
+        parent.left = left;
+        parent.right = right;
+        parent.height = height.saturating_add(1);
+        parent.bounds = bounds;
+        self.edit(left).parent = root;
+        self.edit(right).parent = root;
+    }
+
+    // A BVH has no left-to-right key order. Promote the tall branch and
+    // keep its taller grandchild high. For equal heights minimize the new
+    // lower perimeter, breaking ties by pool index.
+    fn balance(&mut self, root: usize, stats: &mut BroadPhaseStats) -> usize {
+        let node = self.node(root);
+        let parent = node.parent;
+        let left = node.left;
+        let right = node.right;
+        let lh = self.node(left).height;
+        let rh = self.node(right).height;
+        let (tall, short) = if lh > rh.saturating_add(1) {
+            (left, right)
+        } else if rh > lh.saturating_add(1) {
+            (right, left)
+        } else {
+            self.join(root, left, right);
+            return root;
+        };
+        let a = self.node(tall).left;
+        let b = self.node(tall).right;
+        let ha = self.node(a).height;
+        let hb = self.node(b).height;
+        let down_a = if ha != hb {
+            ha < hb
+        } else {
+            let base = self.node(short).bounds;
+            let ca = cost(union(base, self.node(a).bounds));
+            let cb = cost(union(base, self.node(b).bounds));
+            ca < cb || (ca == cb && a < b)
+        };
+        let (down, stay) = if down_a { (a, b) } else { (b, a) };
+        self.replace(parent, root, tall);
+        self.join(root, short, down);
+        self.join(tall, root, stay);
+        stats.rotations = stats.rotations.saturating_add(1);
+        tall
+    }
+
+    fn repair(&mut self, mut root: usize, stats: &mut BroadPhaseStats) {
+        while root != NONE {
+            let top = self.balance(root, stats);
+            root = self.node(top).parent;
+        }
+    }
+
+    // Greedy surface-area heuristic. Descend to a leaf so each edit
+    // changes subtree height by at most one before local balancing.
+    fn sibling(&self, bounds: Bounds) -> usize {
+        let mut index = self.root;
+        loop {
+            let node = self.node(index);
+            if node.left == NONE { return index; }
+            let a = self.node(node.left);
+            let b = self.node(node.right);
+            let ca = cost(union(bounds, a.bounds)).saturating_sub(cost(a.bounds));
+            let cb = cost(union(bounds, b.bounds)).saturating_sub(cost(b.bounds));
+            let left = if ca != cb { ca < cb } else if a.height != b.height {
+                a.height < b.height
+            } else { node.left < node.right };
+            index = if left { node.left } else { node.right };
+        }
+    }
+
+    fn attach(&mut self, leaf: usize, stats: &mut BroadPhaseStats) {
+        if self.root == NONE {
+            self.root = leaf;
+            self.edit(leaf).parent = NONE;
+            return;
+        }
+        let bounds = self.node(leaf).bounds;
+        let peer = self.sibling(bounds);
+        let parent = self.node(peer).parent;
+        let branch = self.allocate(Node::leaf(bounds, NONE));
+        self.replace(parent, peer, branch);
+        self.join(branch, peer, leaf);
+        self.repair(parent, stats);
+    }
+
+    fn detach(&mut self, leaf: usize, stats: &mut BroadPhaseStats) {
+        let parent = self.node(leaf).parent;
+        if parent == NONE {
+            self.root = NONE;
+            return;
+        }
+        let branch = self.node(parent);
+        let grand = branch.parent;
+        let peer = if branch.left == leaf { branch.right } else { branch.left };
+        self.replace(grand, parent, peer);
+        self.release(parent);
+        self.edit(leaf).parent = NONE;
+        self.repair(grand, stats);
+    }
+
+    fn update(&mut self, id: usize, bounds: Bounds, margin: i128, stats: &mut BroadPhaseStats) {
+        while self.leaves.len() <= id { self.leaves.push(NONE); }
+        let leaf = *self.leaves.get(id).expect("proxy slot");
+        let fat = expand(bounds, margin, margin);
+        if leaf == NONE {
+            let index = self.allocate(Node::leaf(fat, id));
+            *self.leaves.get_mut(id).expect("proxy slot") = index;
+            self.attach(index, stats);
+            return;
+        }
+        let old = self.node(leaf).bounds;
+        // Retain a useful fat proxy, but shrink a long obsolete sweep
+        // once the object slows down or teleports to a smaller region.
+        if contains(old, bounds) && cost(old) <= cost(fat).saturating_mul(2) { return; }
+        self.detach(leaf, stats);
+        self.edit(leaf).bounds = fat;
+        self.attach(leaf, stats);
+        stats.reinserts = stats.reinserts.saturating_add(1);
+    }
+
+    fn remove(&mut self, id: usize, stats: &mut BroadPhaseStats) {
+        if let Some(slot) = self.leaves.get_mut(id) {
+            let leaf = *slot;
+            if leaf != NONE {
+                *slot = NONE;
+                self.detach(leaf, stats);
+                self.release(leaf);
+            }
+        }
+    }
+
+    fn query(&mut self, bounds: Bounds, end: usize, out: &mut Vec<usize>,
+             stats: &mut BroadPhaseStats) {
+        if self.root == NONE { return; }
+        self.stack.push(self.root);
+        while let Some(index) = self.stack.pop() {
+            let node = self.nodes.get(index).expect("query node");
+            stats.visits = stats.visits.saturating_add(1);
+            if !overlaps(bounds, node.bounds) { continue; }
+            if node.left == NONE {
+                if node.id < end { out.push(node.id); }
+            } else {
+                self.stack.push(node.left);
+                self.stack.push(node.right);
+            }
+        }
+    }
+
+    fn quality(&self) -> (usize, i128) {
+        if self.root == NONE { return (0, 0); }
+        let root = self.node(self.root);
+        let mut total = 0i128;
+        for node in self.nodes.iter() {
+            if node.height != NONE { total = total.saturating_add(cost(node.bounds)); }
+        }
+        let ratio = if let Some(q) = total.saturating_mul(1000).checked_div(cost(root.bounds)) {
+            q
+        } else { 0 };
+        (root.height, ratio)
+    }
+}
+
+/// Default backend. Static geometry has exact proxies. Moving shapes get
+/// padding of 1/16 world unit on each side to absorb small movements.
+#[derive(Drop)]
+pub struct DynamicTree {
+    bodies: Tree,
+    walls: Tree,
+}
+
+impl DynamicTree {
+    pub fn new() -> Self { Self { bodies: Tree::new(), walls: Tree::new() } }
+}
+
+impl BroadPhase for DynamicTree {
+    fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats) {
+        if wall {
+            self.walls.update(id, bounds, 0, stats);
+        } else {
+            self.bodies.update(id, bounds, UNIT.saturating_mul(4096), stats);
+        }
+    }
+
+    fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats) {
+        if wall { self.walls.remove(id, stats); } else { self.bodies.remove(id, stats); }
+    }
+
+    fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
+             stats: &mut BroadPhaseStats) {
+        if wall {
+            self.walls.query(bounds, end, out, stats);
+        } else {
+            self.bodies.query(bounds, end, out, stats);
+        }
+    }
+
+    fn quality(&self, wall: bool) -> (usize, i128) {
+        if wall { self.walls.quality() } else { self.bodies.quality() }
+    }
+}

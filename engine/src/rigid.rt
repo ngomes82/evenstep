@@ -1,6 +1,7 @@
 //! Quadratic free flight between contact events. Bodies share a clock, but
 //! an unrelated impact must not restart a body's integration or rounding.
 
+use crate::broad_phase::{BroadPhase, Index};
 use crate::ccd::{self, CcdLimits, CcdStats, Path, Pose, Sweep};
 use crate::collision::{Aabb, Body};
 use crate::contacts::Contact;
@@ -110,10 +111,12 @@ fn predict<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &[Con
     }
 }
 
-pub(crate) fn advance<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &mut [Control],
-                                     solids: &[Aabb], contacts: &mut [Contact], flights: &mut Flights,
-                                     gravity: i32, duration: i64, integrator: &I, iterations: u32,
-                                     threshold: i32, limits: &CcdLimits, stats: &mut CcdStats) -> (Sweep, Vec<Rect>) {
+pub(crate) fn advance<I: Integrator, B: BroadPhase>(
+    bodies: &mut [Body], spins: &mut [Spin], states: &mut [Control],
+    solids: &[Aabb], contacts: &mut [Contact], flights: &mut Flights,
+    gravity: i32, duration: i64, integrator: &I, iterations: u32,
+    threshold: i32, limits: &CcdLimits, stats: &mut CcdStats, index: &mut Index<B>,
+) -> (Sweep, Vec<Rect>) {
     let warm = flights.paths.is_empty();
     let mut leaving = Vec::new();
     let mut friction = Vec::new();
@@ -188,7 +191,7 @@ pub(crate) fn advance<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], st
             *flights.paths.get_mut(id).expect("path") = path;
         }
     }
-    let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats);
+    let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats, index);
     let shortened = hit.time < duration && !saved.is_empty();
     if shortened {
         // Do not spend a full tick of friction each time another island

@@ -1,5 +1,6 @@
 //! Persistent simulation. Body and solid IDs are never reused.
 
+use crate::broad_phase::{BroadPhase, BroadPhaseStats, Index};
 use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
 use crate::constraints;
@@ -11,6 +12,7 @@ use crate::obb;
 use crate::rigid;
 use crate::rigid_solver;
 use crate::rotation::{self, ONE, Spin};
+use crate::tree::DynamicTree;
 use crate::world::{overlap, span, valid_scene};
 
 #[derive(Drop)]
@@ -27,8 +29,12 @@ impl Settings {
     }
 }
 
+/// Existing constructors use the persistent dynamic tree.
+pub type World = IndexedWorld<DynamicTree>;
+
 #[derive(Drop)]
-pub struct World {
+pub struct IndexedWorld<B: BroadPhase> {
+    index: Index<B>,
     bodies: Vec<Body>,
     // Empty for axis-aligned worlds, otherwise indexed by stable body ID.
     spins: Vec<Spin>,
@@ -45,7 +51,7 @@ pub struct World {
     ccd_stats: CcdStats,
 }
 
-impl World {
+impl IndexedWorld<DynamicTree> {
     pub fn new(bodies: Vec<Body>, solids: Vec<Aabb>, gravity: i32) -> Option<Self> {
         Self::with_settings(bodies, solids, gravity, Settings::standard())
     }
@@ -55,7 +61,7 @@ impl World {
         if !valid_scene(bodies.as_slice(), solids.as_slice()) {
             return None;
         }
-        Self::build(bodies, Vec::new(), solids, gravity, settings)
+        Self::build(bodies, Vec::new(), solids, gravity, settings, Index::new(DynamicTree::new()))
     }
 
     pub fn new_rigid(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
@@ -63,19 +69,28 @@ impl World {
         Self::rigid_with_settings(bodies, spins, solids, gravity, Settings::standard())
     }
 
-    pub fn rigid_with_settings(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+    pub fn rigid_with_settings(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
                                gravity: i32, settings: Settings) -> Option<Self> {
+        Self::rigid_with_broad_phase(bodies, spins, solids, gravity, settings, DynamicTree::new())
+    }
+}
+
+impl<B: BroadPhase> IndexedWorld<B> {
+    /// The backend must start empty and is owned by this world.
+    pub fn rigid_with_broad_phase(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+                                  gravity: i32, settings: Settings, backend: B) -> Option<Self> {
         for spin in spins.iter_mut() {
             spin.angle = rotation::wrap(spin.angle as i64);
         }
-        if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice()) {
+        let mut index = Index::new(backend);
+        if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice(), &mut index) {
             return None;
         }
-        Self::build(bodies, spins, solids, gravity, settings)
+        Self::build(bodies, spins, solids, gravity, settings, index)
     }
 
     fn build(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>, gravity: i32,
-             settings: Settings) -> Option<Self> {
+             settings: Settings, index: Index<B>) -> Option<Self> {
         if settings.iterations == 0 || settings.sleep_ticks == 0 || settings.sleep_speed < 0
             || settings.bounce_threshold < 0
         {
@@ -95,11 +110,12 @@ impl World {
             for _ in solids.iter() { solid_friction.push(Friction::zero()); }
         }
         let mut world = Self {
-            bodies, spins, solids, body_friction, solid_friction, states,
+            index, bodies, spins, solids, body_friction, solid_friction, states,
             contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
         world.refresh();
+        world.index.stats = BroadPhaseStats::empty();
         for state in world.states.iter_mut() {
             state.disturbed = false;
         }
@@ -112,7 +128,7 @@ impl World {
                               self.states.as_mut_slice(), self.contacts.as_slice())
         } else {
             obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
-                         self.states.as_mut_slice(), self.contacts.as_slice())
+                         self.states.as_mut_slice(), self.contacts.as_slice(), &mut self.index)
         };
         self.install(next);
     }
@@ -266,6 +282,16 @@ impl World {
         &self.ccd_stats
     }
 
+    /// Work since the start of the last step, excluding construction.
+    pub fn broad_phase_stats(&self) -> &BroadPhaseStats {
+        &self.index.stats
+    }
+
+    /// On-demand diagnostics. Computing the perimeter ratio scans the tree.
+    pub fn broad_phase_quality(&self, wall: bool) -> (usize, i128) {
+        self.index.backend.quality(wall)
+    }
+
     pub fn body_ccd_limited(&self, id: usize) -> Option<bool> {
         let s = self.states.get(id)?;
         if s.live { Some(s.frozen) } else { None }
@@ -343,8 +369,8 @@ impl World {
     pub fn set_rotation(&mut self, id: usize, angle: i32, omega: i32) -> Option<()> {
         let mut next = Spin::new(angle, omega);
         next.torque = self.spin(id)?.torque;
-        if !obb::valid_edit(id, self.body(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
-                            self.solids.as_slice(), self.states.as_slice()) {
+        if !obb::valid_edit(id, self.bodies.get(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
+                            self.solids.as_slice(), &mut self.index) {
             return None;
         }
         self.invalidate(id)?;
@@ -369,6 +395,7 @@ impl World {
     pub fn remove_body(&mut self, id: usize) -> Option<()> {
         self.invalidate(id)?;
         self.states.get_mut(id)?.live = false;
+        if !self.spins.is_empty() { self.index.remove(false, id); }
         self.refresh();
         Some(())
     }
@@ -381,6 +408,7 @@ impl World {
         // Keep the slot so surviving wall contact IDs stay stable.
         solid.x = (0, 0);
         solid.y = (0, 0);
+        if !self.spins.is_empty() { self.index.remove(true, id); }
         let mut owners = Vec::new();
         for c in self.contacts.iter() {
             if c.wall && c.b == id {
@@ -394,10 +422,11 @@ impl World {
         Some(())
     }
 
-    fn validate_edit(&self, id: usize, body: &Body) -> Option<()> {
-        if let Some(spin) = self.spin(id) {
+    fn validate_edit(&mut self, id: usize, body: &Body) -> Option<()> {
+        if !self.states.get(id)?.live { return None; }
+        if let Some(spin) = self.spins.get(id) {
             if !obb::valid_edit(id, body, spin, self.bodies.as_slice(), self.spins.as_slice(),
-                                self.solids.as_slice(), self.states.as_slice()) {
+                                self.solids.as_slice(), &mut self.index) {
                 return None;
             }
             return Some(());
@@ -434,6 +463,7 @@ impl World {
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.last_active = 0;
         self.ccd_stats = CcdStats::empty();
+        self.index.stats = BroadPhaseStats::empty();
         if !self.awake {
             return;
         }
@@ -495,13 +525,14 @@ impl World {
                 self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
                 self.solids.as_slice(), self.contacts.as_mut_slice(), &mut flights,
                 self.gravity, remaining, integrator, iterations, threshold,
-                &self.ccd_limits, &mut self.ccd_stats,
+                &self.ccd_limits, &mut self.ccd_stats, &mut self.index,
             );
             remaining = remaining.saturating_sub(hit.time);
             // Build all simultaneous contacts at the swept pose, before
             // rounding the centers and angles for the public frame.
             let next = obb::refresh_shapes(shapes.as_slice(), self.solids.as_slice(),
-                                           self.states.as_mut_slice(), self.contacts.as_slice());
+                                           self.states.as_mut_slice(), self.contacts.as_slice(),
+                                           &mut self.index);
             self.install(next);
             ccd::propagate(self.states.as_mut_slice());
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),

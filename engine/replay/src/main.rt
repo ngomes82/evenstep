@@ -110,12 +110,19 @@ fn run() -> Option<()> {
     // The original gravity command puts acceleration and ticks after its body.
     let mut euler = false;
     let mut stats = false;
+    let mut exhaustive = false;
     let mut limits = evenstep::CcdLimits::standard();
     let mut friction = evenstep::Friction::zero();
     let (count, header) = if multi {
         let mut setting = args.next()?;
         if rigid && setting.as_str() == "--stats" {
             stats = true;
+            setting = args.next()?;
+        }
+        if rigid && setting.as_str() == "--broad-phase" {
+            let backend = args.next()?;
+            exhaustive = backend.as_str() == "exhaustive";
+            if !exhaustive && backend.as_str() != "tree" { return None; }
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--limits" {
@@ -210,6 +217,14 @@ fn run() -> Option<()> {
         solids.push(Aabb { x: (left, right), y: (bottom, top) });
     }
     if persistent {
+        if exhaustive {
+            let mut scene = evenstep::IndexedWorld::rigid_with_broad_phase(
+                bodies, spins, solids, gravity, evenstep::Settings::standard(), evenstep::Exhaustive::new(),
+            )?;
+            scene.set_ccd_limits(limits)?;
+            scene.set_all_friction(friction)?;
+            return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only, stats);
+        }
         let mut scene = if rigid {
             world::World::new_rigid(bodies, spins, solids, gravity)?
         } else {
@@ -240,7 +255,7 @@ fn main() -> u8 {
         eprintln!("       evenstep world ay ticks count (x y vx vy half_width half_height)... [left bottom right top]...");
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
-        eprintln!("       evenstep rigid|rigid-final [--stats] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
+        eprintln!("       evenstep rigid|rigid-final [--stats] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
         return 2;
     }
     0

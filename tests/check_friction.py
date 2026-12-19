@@ -66,7 +66,15 @@ def materials(launcher):
     speed = 2 * ONE
     plain = floor_run(launcher, 2, speed, friction=None)
     assert plain == floor_run(launcher, 2, speed, friction=(0, 0))
-    assert plain == floor_run(launcher, 2, speed, (1, "solid-friction", 0, 0, 0))
+    # Frame zero precedes the edit. The moving box still has a sliding
+    # contact with the original material and no accumulated impulse.
+    for action in ("friction", "solid-friction"):
+        edited = floor_run(launcher, 2, speed, (1, action, 0, 0, 0))
+        initial = {**plain[0], "T": [(0, 0, 1, *SURFACE, 0, 1)]}
+        assert edited[0] == initial, (action, edited[0], initial)
+        for tick in (1, 2):
+            assert edited[tick] == plain[tick], (action, tick, edited[tick], plain[tick])
+
     for first, second in (("friction", "solid-friction"), ("solid-friction", "friction")):
         # sqrt(1 * 1) = 1, sqrt(1/4 * 1) = 1/2, in either order.
         run = floor_run(launcher, 2, speed, (1, first, 0, ONE, ONE // 4),

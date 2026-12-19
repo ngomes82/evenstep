@@ -1,7 +1,7 @@
 //! Deterministic commands applied before integration in input order.
 
 use evenstep::integrator::SemiImplicitEuler;
-use evenstep::{Body, Friction, World, rotation};
+use evenstep::{Body, BroadPhase, Friction, IndexedWorld, rotation};
 
 #[derive(Drop)]
 pub struct Event {
@@ -13,7 +13,7 @@ pub struct Event {
     pub offset: (i32, i32),
 }
 
-fn apply(world: &mut World, event: &Event) -> Option<()> {
+fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()> {
     let action = event.action.as_str();
     let id = event.id;
     if action == "gravity" {
@@ -67,12 +67,17 @@ fn apply(world: &mut World, event: &Event) -> Option<()> {
 }
 
 #[unconfined]
-fn frame(world: &World, tick: u32, stats: bool) {
+fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool) {
     println!("W,{},{}", tick, world.last_active());
     if stats {
         let c = world.ccd_stats();
         println!("D,{},{},{},{},{},{},{},{}", tick, c.pairs, c.intervals, c.impacts,
                  c.event_limits, c.search_limits, c.precision_limits, c.limited_bodies);
+        let q = world.broad_phase_stats();
+        let bodies = world.broad_phase_quality(false);
+        let walls = world.broad_phase_quality(true);
+        println!("Q,{},{},{},{},{},{},{},{},{},{}", tick, q.queries, q.visits, q.candidates,
+                 q.reinserts, q.rotations, bodies.0, walls.0, bodies.1, walls.1);
     }
     if world.ccd_limited() {
         println!("L,{}", tick);
@@ -116,8 +121,8 @@ fn frame(world: &World, tick: u32, stats: bool) {
 }
 
 #[unconfined]
-pub fn run(world: &mut World, ticks: u32, events: &[Event], euler: bool, final_only: bool,
-           stats: bool) -> Option<()> {
+pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Event],
+                          euler: bool, final_only: bool, stats: bool) -> Option<()> {
     if !final_only || ticks == 0 {
         frame(world, 0, stats);
     }

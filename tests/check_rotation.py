@@ -1,5 +1,6 @@
 """Analytic checks for the rigid replay, run against two fresh processes."""
 
+from itertools import zip_longest
 import subprocess
 import sys
 
@@ -15,8 +16,10 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
-                   final=False, stats=False, limits=None, friction=None):
+                   final=False, stats=False, limits=None, friction=None, broad_phase=None):
     args = ["--stats"] if stats else []
+    if broad_phase is not None:
+        args.extend(("--broad-phase", broad_phase))
     if limits is not None:
         args.extend(("--limits", *limits))
     if friction is not None:
@@ -31,16 +34,39 @@ def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method=
     return ["bash", launcher, mode, *map(str, args)]
 
 
+def physical_rows(raw):
+    """Keep ordering, contact loads and CCD outcomes. Only work counts vary."""
+    for line in raw.splitlines():
+        if line.startswith(b"Q,"):
+            continue
+        if line.startswith(b"D,"):
+            fields = line.split(b",")
+            line = b",".join(fields[:2] + fields[4:])
+        yield line
+
+
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
-           invalid=False, stats=False, limits=None, friction=None):
+           invalid=False, stats=False, limits=None, friction=None, broad_phase=None):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
-                             method=method, final=final, stats=stats, limits=limits, friction=friction)
+                             method=method, final=final, stats=stats, limits=limits,
+                             friction=friction, broad_phase=broad_phase)
+    reference = None
+    if broad_phase is None:
+        reference = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
+                                   method=method, final=final, stats=stats, limits=limits,
+                                   friction=friction, broad_phase="exhaustive")
     if invalid:
-        result = subprocess.run(command, capture_output=True)
-        assert result.returncode == 2, (command, result)
+        for cmd in (command, reference):
+            if cmd is not None:
+                result = subprocess.run(cmd, capture_output=True)
+                assert result.returncode == 2, (cmd, result)
         return
     raw = subprocess.check_output(command)
     assert raw == subprocess.check_output(command), ("rigid replay diverged", command)
+    if reference is not None:
+        expected = subprocess.check_output(reference)
+        for actual, baseline in zip_longest(physical_rows(raw), physical_rows(expected)):
+            assert actual == baseline, ("broad-phase mismatch", actual, baseline, command)
     frames = {}
     for line in raw.decode("ascii").splitlines():
         tag, tick, *values = line.split(",")
@@ -53,6 +79,10 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             fields = ("pairs", "intervals", "impacts", "events_exhausted",
                       "searches_exhausted", "precision_stops", "limited_bodies")
             frames[tick]["stats"] = dict(zip(fields, row, strict=True))
+        elif tag == "Q":
+            fields = ("queries", "visits", "candidates", "reinserts", "rotations",
+                      "body_height", "wall_height", "body_ratio", "wall_ratio")
+            frames[tick]["broad"] = dict(zip(fields, row, strict=True))
         elif tag == "F":
             frames[tick]["frozen"].append(row[0])
         elif tag == "L":
@@ -67,6 +97,7 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
     for frame in frames.values():
         assert frame["B"].keys() == frame["R"].keys()
         assert ("stats" in frame) == stats
+        assert ("broad" in frame) == stats
         if stats:
             assert frame["stats"]["limited_bodies"] == len(frame["frozen"]), frame
             assert frame["limited"] == bool(frame["frozen"]), frame

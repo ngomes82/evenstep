@@ -5,6 +5,7 @@ use crate::collision::{self, Aabb, Body};
 use crate::constraints;
 use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
+use crate::friction::Friction;
 use crate::integrator::{Integrator, Rk4, TICK};
 use crate::obb;
 use crate::rigid;
@@ -32,6 +33,8 @@ pub struct World {
     // Empty for axis-aligned worlds, otherwise indexed by stable body ID.
     spins: Vec<Spin>,
     solids: Vec<Aabb>,
+    body_friction: Vec<Friction>,
+    solid_friction: Vec<Friction>,
     states: Vec<Control>,
     contacts: Vec<Contact>,
     gravity: i32,
@@ -85,8 +88,15 @@ impl World {
                 supported: false, disturbed: false, x: None, y: None,
             });
         }
+        let mut body_friction = Vec::new();
+        let mut solid_friction = Vec::new();
+        if !spins.is_empty() {
+            for _ in bodies.iter() { body_friction.push(Friction::zero()); }
+            for _ in solids.iter() { solid_friction.push(Friction::zero()); }
+        }
         let mut world = Self {
-            bodies, spins, solids, states, contacts: Vec::new(), gravity, settings,
+            bodies, spins, solids, body_friction, solid_friction, states,
+            contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
         world.refresh();
@@ -109,6 +119,7 @@ impl World {
 
     fn install(&mut self, next: Vec<Contact>) {
         self.contacts = next;
+        self.mix_friction(false);
         contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice());
         // A newly touching awake box and a sleeping tower must already
         // share one activation state before the next constraint pass.
@@ -157,6 +168,88 @@ impl World {
 
     pub fn contacts(&self) -> &[Contact] {
         self.contacts.as_slice()
+    }
+
+    fn mix_friction(&mut self, edited: bool) {
+        if self.spins.is_empty() { return; }
+        for c in self.contacts.iter_mut() {
+            // A surviving face already carries its mixed material.
+            if !edited && c.friction.static_mu > 0 { continue; }
+            let a = self.body_friction.get(c.a).expect("owner material");
+            let b = if c.wall {
+                self.solid_friction.get(c.b).expect("wall material")
+            } else {
+                self.body_friction.get(c.b).expect("peer material")
+            };
+            let mixed = a.mixed(b);
+            if !c.friction.same(&mixed) {
+                c.friction = mixed;
+                c.sliding = c.friction.static_mu > 0 && rigid_solver::initial_slide(
+                    self.bodies.as_slice(), self.spins.as_slice(), c);
+            }
+        }
+    }
+
+    pub fn friction(&self, id: usize) -> Option<&Friction> {
+        if !self.states.get(id)?.live { return None; }
+        self.body_friction.get(id)
+    }
+
+    pub fn solid_friction(&self, id: usize) -> Option<&Friction> {
+        let s = self.solids.get(id)?;
+        if s.x.0 >= s.x.1 { return None; }
+        self.solid_friction.get(id)
+    }
+
+    /// Assign one material to all rigid bodies and static rectangles.
+    pub fn set_all_friction(&mut self, material: Friction) -> Option<()> {
+        if self.spins.is_empty() { return None; }
+        let mut changed = false;
+        for item in self.body_friction.iter_mut() {
+            if !item.same(&material) {
+                *item = material.duplicate();
+                changed = true;
+            }
+        }
+        for item in self.solid_friction.iter_mut() {
+            if !item.same(&material) {
+                *item = material.duplicate();
+                changed = true;
+            }
+        }
+        if changed {
+            for s in self.states.iter_mut() {
+                if s.live {
+                    s.quiet = 0;
+                    s.sleeping = false;
+                    s.disturbed = true;
+                }
+            }
+            self.awake = true;
+            for c in self.contacts.iter_mut() { c.clear(); }
+            self.mix_friction(true);
+        }
+        Some(())
+    }
+
+    pub fn set_friction(&mut self, id: usize, material: Friction) -> Option<()> {
+        if self.friction(id)?.same(&material) { return Some(()); }
+        self.invalidate(id)?;
+        *self.body_friction.get_mut(id)? = material;
+        self.mix_friction(true);
+        Some(())
+    }
+
+    pub fn set_solid_friction(&mut self, id: usize, material: Friction) -> Option<()> {
+        if self.solid_friction(id)?.same(&material) { return Some(()); }
+        let mut owners = Vec::new();
+        for c in self.contacts.iter() {
+            if c.wall && c.b == id { owners.push(c.a); }
+        }
+        for owner in owners.iter() { self.invalidate(*owner)?; }
+        *self.solid_friction.get_mut(id)? = material;
+        self.mix_friction(true);
+        Some(())
     }
 
     /// Bodies scheduled at the beginning of the last step.
@@ -413,7 +506,7 @@ impl World {
             ccd::propagate(self.states.as_mut_slice());
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),
-                                iterations, threshold, false, None);
+                                iterations, threshold, false, None, None);
             ccd::charge(&hit, self.states.as_mut_slice(), remaining,
                         &self.ccd_limits, &mut self.ccd_stats);
         }

@@ -1,0 +1,56 @@
+//! Dry friction coefficients in Q16.16. Values above one are valid.
+
+#[derive(Drop)]
+pub struct Friction {
+    pub(crate) static_mu: i32,
+    pub(crate) dynamic_mu: i32,
+}
+
+impl Friction {
+    pub fn new(static_mu: i32, dynamic_mu: i32) -> Option<Self> {
+        if dynamic_mu < 0 || static_mu < dynamic_mu { return None; }
+        Some(Self { static_mu, dynamic_mu })
+    }
+
+    pub fn zero() -> Self {
+        Self { static_mu: 0, dynamic_mu: 0 }
+    }
+
+    pub fn coefficients(&self) -> (i32, i32) {
+        (self.static_mu, self.dynamic_mu)
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self { static_mu: self.static_mu, dynamic_mu: self.dynamic_mu }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.static_mu == other.static_mu && self.dynamic_mu == other.dynamic_mu
+    }
+
+    /// Mix the two limits independently. Integer square root preserves
+    /// coefficient ordering and makes the result independent of pair order.
+    pub fn mixed(&self, other: &Self) -> Self {
+        Self {
+            static_mu: geometric_mean(self.static_mu, other.static_mu),
+            dynamic_mu: geometric_mean(self.dynamic_mu, other.dynamic_mu),
+        }
+    }
+}
+
+fn geometric_mean(a: i32, b: i32) -> i32 {
+    if a == b { return a; }
+    if a == 0 || b == 0 { return 0; }
+    let product = (a as i64).saturating_mul(b as i64);
+    let mut lo = if a < b { a } else { b };
+    let mut hi = if a < b { b } else { a };
+    while hi.saturating_sub(lo) > 1 {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        if (mid as i64).saturating_mul(mid as i64) <= product {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}

@@ -15,10 +15,12 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
-                   final=False, stats=False, limits=None):
+                   final=False, stats=False, limits=None, friction=None):
     args = ["--stats"] if stats else []
     if limits is not None:
         args.extend(("--limits", *limits))
+    if friction is not None:
+        args.extend(("--friction", *friction))
     args.extend((method, gravity, ticks, len(bodies)))
     for body in bodies:
         args.extend(body)
@@ -30,9 +32,9 @@ def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method=
 
 
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
-           invalid=False, stats=False, limits=None):
+           invalid=False, stats=False, limits=None, friction=None):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
-                             method=method, final=final, stats=stats, limits=limits)
+                             method=method, final=final, stats=stats, limits=limits, friction=friction)
     if invalid:
         result = subprocess.run(command, capture_output=True)
         assert result.returncode == 2, (command, result)
@@ -45,7 +47,8 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
         tick = int(tick)
         row = tuple(map(int, values))
         if tag == "W":
-            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": [], "limited": False, "frozen": []}
+            frames[tick] = {"active": row[0], "B": {}, "R": {}, "P": [], "T": [],
+                            "limited": False, "frozen": []}
         elif tag == "D":
             fields = ("pairs", "intervals", "impacts", "events_exhausted",
                       "searches_exhausted", "precision_stops", "limited_bodies")
@@ -56,8 +59,8 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick]["limited"] = True
         elif tag in ("B", "R"):
             frames[tick][tag][row[0]] = row[1:]
-        elif tag == "P":
-            frames[tick]["P"].append(row)
+        elif tag in ("P", "T"):
+            frames[tick][tag].append(row)
         else:
             raise AssertionError(line)
     assert list(frames) == ([ticks] if final else list(range(ticks + 1)))

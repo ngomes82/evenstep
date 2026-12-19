@@ -5,6 +5,7 @@ pub mod collision;
 mod constraints;
 pub mod contacts;
 mod dynamics;
+mod friction;
 pub mod integrator;
 pub mod motion;
 mod obb;
@@ -16,5 +17,6 @@ pub mod world;
 
 pub use collision::{Aabb, Body};
 pub use ccd::{CcdLimits, CcdStats};
+pub use friction::Friction;
 pub use rotation::Spin;
 pub use world::{Settings, World};

@@ -1,5 +1,5 @@
-//! Frictionless contact impulses. Solve both endpoints of a face as a
-//! single nonnegative two-variable problem in each Gauss-Seidel pass.
+//! Block Gauss-Seidel. Solve the two normal loads and the shared Coulomb
+//! friction impulse together so tangential force can redistribute pressure.
 
 use crate::collision::Body;
 use crate::contacts::{Contact, Manifold};
@@ -13,6 +13,18 @@ const SCALE: i128 = 1099511627776;
 type Pair = (i128, i128);
 
 #[derive(Drop)]
+struct Tangent {
+    axis: Pair,
+    a: i128,
+    b: i128,
+    cross: Pair,
+    k: i128,
+    linear: i128,
+    load: i128,
+    sliding: bool,
+}
+
+#[derive(Drop)]
 struct Row {
     index: usize,
     a: Pair,
@@ -22,6 +34,7 @@ struct Row {
     k22: i128,
     target: Pair,
     load: Pair,
+    tangent: Tangent,
 }
 
 fn arm(body: &Body, p: Pair, n: Pair) -> i128 {
@@ -36,12 +49,40 @@ fn arms(body: &Body, m: &Manifold) -> Pair {
     (first, second)
 }
 
+fn midpoint(m: &Manifold) -> Pair {
+    if let Some(p) = m.second {
+        (m.point.0.saturating_add(p.0) / 2, m.point.1.saturating_add(p.1) / 2)
+    } else { m.point }
+}
+
+fn tangent(m: &Manifold) -> Pair {
+    (m.direction.1, 0i128.saturating_sub(m.direction.0))
+}
+
+fn inverse_mass(body: &Body) -> i128 {
+    SCALE.checked_div(body.mass as i128).expect("positive mass")
+}
+
+fn angular(body: &Body, x: i128, y: i128) -> i128 {
+    SCALE.saturating_mul(3).saturating_mul(x).saturating_mul(y)
+        .checked_div(rotation::moment(body)).expect("positive inertia")
+}
+
 // Inverse effective mass contribution 1/m + (r_i x n)(r_j x n)/I.
 fn coupling(body: &Body, x: i128, y: i128) -> i128 {
-    let linear = SCALE.checked_div(body.mass as i128).expect("positive mass");
-    let angular = SCALE.saturating_mul(3).saturating_mul(x).saturating_mul(y)
-        .checked_div(rotation::moment(body)).expect("positive inertia");
-    linear.saturating_add(angular)
+    inverse_mass(body).saturating_add(angular(body, x, y))
+}
+
+// The tangent lever arm is constant along a flat face. Use the midpoint
+// of the clipped segment to share one friction limit across both points.
+fn add_surface(t: &mut Tangent, body: &Body, point: Pair, normal: Pair) -> i128 {
+    let r = arm(body, point, t.axis);
+    t.linear = t.linear.saturating_add(inverse_mass(body));
+    t.k = t.k.saturating_add(coupling(body, r, r));
+    // n and t are orthogonal, so only rotation couples these rows.
+    t.cross.0 = t.cross.0.saturating_add(angular(body, normal.0, r));
+    t.cross.1 = t.cross.1.saturating_add(angular(body, normal.1, r));
+    r
 }
 
 fn speeds(body: &Body, spin: &Spin, n: Pair, r: Pair) -> Pair {
@@ -64,12 +105,26 @@ fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, ra: Pair, rb: Pair) ->
 
 // A fully separating face can come back under acceleration. Let CCD find
 // that later time instead of reacting to the predicted end speed now.
-pub(crate) fn departing(bodies: &[Body], spins: &[Spin], c: &Contact) -> bool {
+pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, bool) {
     let m = c.manifold.as_ref().expect("oriented contact");
     let a = arms(bodies.get(c.a).expect("owner"), m);
     let b = if c.wall { (0, 0) } else { arms(bodies.get(c.b).expect("peer"), m) };
     let v = relative(bodies, spins, c, a, b);
-    v.0 > 0 && (m.second.is_none() || v.1 > 0)
+    let departing = v.0 > 0 && (m.second.is_none() || v.1 > 0);
+    let resting = v.0 == 0 && (m.second.is_none() || v.1 == 0);
+    (departing, resting)
+}
+
+// A body already sliding on a newly assigned surface uses kinetic
+// friction, even if its speed is small. A closing impact can stick.
+pub(crate) fn initial_slide(bodies: &[Body], spins: &[Spin], c: &Contact) -> bool {
+    if !motion(bodies, spins, c).1 { return false; }
+    let m = c.manifold.as_ref().expect("oriented contact");
+    let p = midpoint(m);
+    let axis = tangent(m);
+    let a = arm(bodies.get(c.a).expect("owner"), p, axis);
+    let b = if c.wall { 0 } else { arm(bodies.get(c.b).expect("peer"), p, axis) };
+    slip(bodies, spins, c, axis, a, b) != 0
 }
 
 fn bounce(speed: i128, e: i32, threshold: i32) -> i128 {
@@ -92,6 +147,11 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         k22: coupling(body, a.1, a.1),
         target: (0, 0),
         load: if warm { (c.impulse, c.impulse2) } else { (0, 0) },
+        tangent: Tangent {
+            axis: tangent(m),
+            a: 0, b: 0, cross: (0, 0), k: 0, linear: 0,
+            load: if warm { c.tangent_impulse } else { 0 }, sliding: false,
+        },
     };
     if !c.wall {
         let other = bodies.get(c.b).expect("peer");
@@ -104,32 +164,47 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
             e = other.restitution;
         }
     }
+    if c.friction.static_mu > 0 {
+        let point = midpoint(m);
+        let ra = add_surface(&mut row.tangent, body, point, a);
+        row.tangent.a = ra;
+        if !c.wall {
+            let other = bodies.get(c.b).expect("peer");
+            let rb = add_surface(&mut row.tangent, other, point, row.b);
+            row.tangent.b = rb;
+        }
+    }
     // Capture both incoming speeds before applying any cached impulses.
     let v = relative(bodies, spins, c, row.a, row.b);
     row.target = (bounce(v.0, e, threshold), bounce(v.1, e, threshold));
     row
 }
 
-fn push(body: &mut Body, spin: &mut Spin, n: Pair, arms: Pair, j: Pair) {
+fn push(body: &mut Body, spin: &mut Spin, n: Pair, arms: Pair, r: i128, j: Pair, jt: i128) {
     let total = j.0.saturating_add(j.1);
     let mass = (body.mass as i128).saturating_mul(ONE);
-    let dx = total.saturating_mul(n.0).checked_div(mass).expect("positive mass");
-    let dy = total.saturating_mul(n.1).checked_div(mass).expect("positive mass");
+    let dx = total.saturating_mul(n.0).saturating_add(jt.saturating_mul(n.1))
+        .checked_div(mass).expect("positive mass");
+    let dy = total.saturating_mul(n.1).saturating_sub(jt.saturating_mul(n.0))
+        .checked_div(mass).expect("positive mass");
     body.velocity.0 = velocity((body.velocity.0 as i128).saturating_add(dx), 1);
     body.velocity.1 = velocity((body.velocity.1 as i128).saturating_add(dy), 1);
-    let angular = j.0.saturating_mul(arms.0).saturating_add(j.1.saturating_mul(arms.1));
+    let angular = j.0.saturating_mul(arms.0).saturating_add(j.1.saturating_mul(arms.1))
+        .saturating_add(jt.saturating_mul(r));
     rotation::apply(body, spin, angular);
 }
 
-fn apply(bodies: &mut [Body], spins: &mut [Spin], c: &Contact, row: &Row, j: Pair) {
-    if j.0 == 0 && j.1 == 0 {
+fn apply(bodies: &mut [Body], spins: &mut [Spin], c: &Contact, row: &Row, j: Pair, jt: i128) {
+    if j.0 == 0 && j.1 == 0 && jt == 0 {
         return;
     }
     let n = c.manifold.as_ref().expect("oriented contact").direction;
-    push(bodies.get_mut(c.a).expect("owner"), spins.get_mut(c.a).expect("spin"), n, row.a, j);
+    push(bodies.get_mut(c.a).expect("owner"), spins.get_mut(c.a).expect("spin"),
+         n, row.a, row.tangent.a, j, jt);
     if !c.wall {
         let opposite = (0i128.saturating_sub(j.0), 0i128.saturating_sub(j.1));
-        push(bodies.get_mut(c.b).expect("peer"), spins.get_mut(c.b).expect("spin"), n, row.b, opposite);
+        push(bodies.get_mut(c.b).expect("peer"), spins.get_mut(c.b).expect("spin"),
+             n, row.b, row.tangent.b, opposite, 0i128.saturating_sub(jt));
     }
 }
 
@@ -137,18 +212,11 @@ fn positive(n: i128, d: i128) -> i128 {
     if n > 0 && d > 0 { n.checked_div(d).expect("effective mass") } else { 0 }
 }
 
-// Solve K*j >= b, j >= 0, with equality at each loaded point. Subtract
-// the effect of this row's old load so an iteration can release it again.
-fn project(row: &Row, v: Pair, two: bool) -> Pair {
-    let x = row.target.0.saturating_sub(v.0).saturating_mul(SCALE)
-        .saturating_add(row.k11.saturating_mul(row.load.0))
-        .saturating_add(row.k12.saturating_mul(row.load.1));
+// Solve K*j >= b, j >= 0, with equality at each loaded point.
+fn normal(row: &Row, x: i128, y: i128, two: bool) -> Pair {
     if !two {
         return (positive(x, row.k11), 0);
     }
-    let y = row.target.1.saturating_sub(v.1).saturating_mul(SCALE)
-        .saturating_add(row.k12.saturating_mul(row.load.0))
-        .saturating_add(row.k22.saturating_mul(row.load.1));
     if x <= 0 && y <= 0 {
         return (0, 0);
     }
@@ -173,12 +241,101 @@ fn project(row: &Row, v: Pair, two: bool) -> Pair {
     }
 }
 
+fn slip(bodies: &[Body], spins: &[Spin], c: &Contact, axis: Pair, ra: i128, rb: i128) -> i128 {
+    let a = speeds(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"),
+                   axis, (ra, 0));
+    if c.wall { return a.0; }
+    let b = speeds(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"),
+                   axis, (rb, 0));
+    a.0.saturating_sub(b.0)
+}
+
+fn dot(a: Pair, b: Pair) -> i128 {
+    a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1))
+}
+
+fn limit(mu: i32, load: Pair) -> i128 {
+    load.0.saturating_add(load.1).saturating_mul(mu as i128) / ONE
+}
+
+// Eliminate the normal loads at each trial tangent impulse. The remaining
+// slip decreases towards zero at least as fast as the linear inverse mass.
+// Try the flat, evenly supported case first. If a corner lifts or pressure
+// changes the limit, bisect to the last admissible raw impulse quantum.
+fn bounded(row: &Row, rhs: Pair, base: Pair, drive: i128, mu: i32, two: bool)
+           -> (Pair, i128, bool) {
+    let t = &row.tangent;
+    let sign = if drive < 0 { -1i128 } else { 1i128 };
+    let speed = drive.saturating_mul(sign);
+    let cap = limit(mu, base);
+    if t.cross.0 == 0 && (!two || t.cross.1 == 0) {
+        let stop = positive(speed, t.k);
+        let z = if stop > cap { cap } else { stop };
+        return (base, sign.saturating_mul(z), stop > cap);
+    }
+    let mut lo = 0i128;
+    let mut hi = positive(speed, t.linear);
+    let mut z = if cap < hi { cap } else { hi };
+    let mut best = base;
+    let mut clipped = false;
+    while hi > lo {
+        let jt = sign.saturating_mul(z);
+        let n = normal(row, rhs.0.saturating_sub(t.cross.0.saturating_mul(jt)),
+                       rhs.1.saturating_sub(t.cross.1.saturating_mul(jt)), two);
+        let change = (n.0.saturating_sub(base.0), n.1.saturating_sub(base.1));
+        let remaining = speed.saturating_sub(t.k.saturating_mul(z))
+            .saturating_sub(sign.saturating_mul(dot(t.cross, change)));
+        let bound = limit(mu, n);
+        if remaining < 0 || z > bound {
+            hi = z.saturating_sub(1);
+            clipped = remaining >= 0;
+        } else {
+            if z == bound || remaining < t.linear {
+                return (n, jt, remaining >= t.linear);
+            }
+            best = n;
+            lo = z;
+        }
+        z = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
+    }
+    (best, sign.saturating_mul(lo), clipped)
+}
+
+fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128, bool) {
+    // Remove the velocity change from this block's accumulated impulses.
+    // Other constraints' impulses stay in the right-hand side.
+    let t = &row.tangent;
+    let x = row.target.0.saturating_sub(v.0).saturating_mul(SCALE)
+        .saturating_add(dot((row.k11, row.k12), row.load))
+        .saturating_add(t.cross.0.saturating_mul(t.load));
+    let y = row.target.1.saturating_sub(v.1).saturating_mul(SCALE)
+        .saturating_add(dot((row.k12, row.k22), row.load))
+        .saturating_add(t.cross.1.saturating_mul(t.load));
+    let base = normal(row, x, y, two);
+    if t.k == 0 || (base.0 == 0 && base.1 == 0) { return (base, 0, false); }
+    let change = (row.load.0.saturating_sub(base.0), row.load.1.saturating_sub(base.1));
+    let drive = t.k.saturating_mul(t.load).saturating_add(dot(t.cross, change))
+        .saturating_sub(vt.saturating_mul(SCALE));
+    if drive == 0 { return (base, 0, false); }
+    // Stick if the full stopping impulse fits. After breakaway, require
+    // the smaller sliding budget to arrest slip before reattaching.
+    let material = &c.friction;
+    if !c.sliding && material.static_mu != material.dynamic_mu {
+        let stick = bounded(row, (x, y), base, drive, material.static_mu, two);
+        if !stick.2 { return stick; }
+    }
+    bounded(row, (x, y), base, drive, material.dynamic_mu, two)
+}
+
 pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                     contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool,
-                    leaving: Option<&[bool]>) {
+                    leaving: Option<&[bool]>, only_islands: Option<&[bool]>) {
     let mut rows = Vec::new();
     for (index, c) in contacts.iter_mut().enumerate() {
         let owner = states.get(c.a).expect("owner");
+        if let Some(only) = only_islands {
+            if !*only.get(owner.island).expect("island") { continue; }
+        }
         if !owner.sleeping && !owner.frozen {
             if let Some(flags) = leaving {
                 if *flags.get(index).expect("contact flag") {
@@ -190,16 +347,22 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         }
     }
     for row in rows.iter() {
-        apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load);
+        apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load,
+              row.tangent.load);
     }
     for _ in 0..iterations {
         for row in rows.iter_mut() {
             let c = contacts.get(row.index).expect("contact");
             let two = c.manifold.as_ref().expect("oriented contact").second.is_some();
-            let next = project(row, relative(bodies, spins, c, row.a, row.b), two);
+            let t = &row.tangent;
+            let vt = if t.k == 0 { 0 } else { slip(bodies, spins, c, t.axis, t.a, t.b) };
+            let v = relative(bodies, spins, c, row.a, row.b);
+            let (next, jt, sliding) = project(row, c, v, vt, two);
             let delta = (next.0.saturating_sub(row.load.0), next.1.saturating_sub(row.load.1));
-            apply(bodies, spins, c, row, delta);
+            apply(bodies, spins, c, row, delta, jt.saturating_sub(row.tangent.load));
             row.load = next;
+            row.tangent.load = jt;
+            row.tangent.sliding = sliding;
         }
     }
     for row in rows.iter() {
@@ -211,6 +374,10 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         }
         c.impulse = c.impulse.saturating_add(row.load.0);
         c.impulse2 = c.impulse2.saturating_add(row.load.1);
+        c.tangent_impulse = c.tangent_impulse.saturating_add(row.tangent.load);
+        if row.load.0 > 0 || row.load.1 > 0 {
+            c.sliding = row.tangent.sliding;
+        }
     }
 }
 

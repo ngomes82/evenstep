@@ -7,9 +7,35 @@ Evenstep is a deterministic 2D physics engine written in
 and emits CSV replays. The goal is to compare CPU, SIMD and GPU implementations
 against the same state at every tick.
 
-## v0.8.1 · Accelerated continuous collision detection
+## v0.8.2 · Static and dynamic friction
 
-The `rigid` and `rigid-final` commands now search for the first impact
+Rigid bodies and walls now have separate static and dynamic friction
+coefficients. Both default to zero so existing replays keep their behavior.
+Use `--friction 49152 32768` for a static coefficient of 0.75 and a
+dynamic coefficient of 0.5 on every surface.
+
+This box starts on the floor at two units per second. Gravity supplies
+one unit of downward speed per tick. Sliding friction removes half a
+unit of horizontal speed each tick, bringing the box to rest in four ticks.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats --friction 49152 32768 -3932160 4 1 \
+  0 65536 131072 0 65536 65536 65536 0 0 0   -327680 -65536 327680 0
+```
+
+The [contact solver](engine/src/rigid_solver.rt) computes slip at the
+contact, including both bodies' spin. A face shares one tangential
+impulse across its normal contact points. The solver adjusts the pressure
+at each end as friction applies torque. It cancels slip when the required
+impulse fits the static limit `μs × total normal impulse`. After breakaway
+it uses the dynamic limit `μd × total normal impulse` until that smaller
+impulse can stop the slip. A box already sliding along a surface starts
+with dynamic friction. Matching faces retain both the signed impulse and
+sliding state for the next tick.
+
+### Accelerated continuous collision detection
+
+The `rigid` and `rigid-final` commands search for the first impact
 between moving, rotating boxes and static walls. This box travels four
 world units per tick toward a wall only one raw unit thick. Its elastic
 rebound carries it back past the starting point before the tick ends.
@@ -59,16 +85,23 @@ The [replay target](engine/replay/BUILD.bazel) imports the public crate
 the same way.
 
 ```rust
-use evenstep::{Aabb, Body, Spin, World};
+use evenstep::{Aabb, Body, Friction, Spin, World};
 
 fn simulate(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>) -> Option<World> {
     let mut world = World::new_rigid(bodies, spins, walls, -642908)?;
+    world.set_all_friction(Friction::new(49152, 32768)?)?;
     world.step();
     Some(world)
 }
 ```
 
-`//evenstep:evenstep` is now the library. Use `//evenstep/replay:replay`
+Use `World::set_friction(id, material)` for a body and
+`World::set_solid_friction(id, material)` for a wall. Read the values with
+`friction(id)` and `solid_friction(id)`. A material change clears cached
+loads and wakes affected islands. The setters return `None` for invalid
+IDs and for legacy axis-aligned worlds.
+
+`//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
 for the CLI. From this repository, build the library with
 `docker compose run --rm rattle bazel --batch build //evenstep`.
 
@@ -76,7 +109,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.1` produces the tag `v0.8.1`. Unchanged versions
+commit. For example, `0.8.2` produces the tag `v0.8.2`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -103,7 +136,8 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--limits events intervals] [rk4|euler] ay ticks count
+rigid [--stats] [--limits events intervals] [--friction static_mu dynamic_mu]
+  [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
   [at T action args...]...
@@ -121,6 +155,11 @@ integers, so `65536` means one unit.
 - Restitution runs from `0` to `65536` (elastic). Pairs use the lower value.
   A wall uses the moving body's value. The default bounce threshold is
   `32768` raw units per second along the contact normal.
+- [Friction coefficients](engine/src/friction.rt) must satisfy
+  `0 ≤ dynamic_mu ≤ static_mu`. Values above `65536` are valid. The engine
+  takes the integer square root of the product of the two surfaces'
+  coefficients, separately for static and dynamic friction. A zero on
+  either surface makes the corresponding mixed coefficient zero.
 
 ### Commands
 
@@ -136,6 +175,8 @@ in input order before integration.
 | `at T impulse ID jx jy` | Apply momentum at the center |
 | `at T move ID x y` | Set a non-overlapping center |
 | `at T material ID mass restitution` | Change mass and restitution, updating inertia |
+| `at T friction ID static_mu dynamic_mu` | Set the body's friction coefficients |
+| `at T solid-friction ID static_mu dynamic_mu` | Set the wall's friction coefficients |
 | `at T wake ID` | Wake the whole contact island |
 | `at T remove ID` | Remove a body and wake its old island |
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
@@ -151,14 +192,17 @@ in input order before integration.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
-| `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated impulse |
+| `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
+| `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
 
 Swept impacts count pairs at the selected times, excluding resting
 constraints. A pair can be checked more than once in a tick.
 Each touching pair has one or two `P` rows. Points are in world coordinates,
 normals point toward A and impulses use raw mass × raw velocity. A frame
 shows contacts still present at its end. A bounce can separate the boxes
-before the frame is printed.
+before the frame is printed. Each `T` row covers the whole face. Its
+positive tangent on A points along `(normal_y, -normal_x)`, to the right
+for a box on a horizontal floor.
 
 ### How rotation works
 
@@ -171,9 +215,12 @@ impulses. Only the reported inertia is truncated to Q16.16.
 The [collision detector](engine/src/obb.rt) checks the four local face axes
 and clips the incident edge against the reference face. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
-and solves both ends of a face together. Contacts are frictionless.
+and solves both ends of a face together.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
-between impacts. Candidate discovery still scans body pairs.
+between impacts. For sustained sliding it uses the average of initial and
+solved speeds on constrained axes. If an impact shortens a sweep, the
+engine recomputes frictional loads for the elapsed time. Candidate discovery
+still scans body pairs.
 
 `World::step` defaults to RK4. `World::step_with` accepts a custom
 [`Integrator`](engine/src/integrator.rt) for linear and angular free motion.
@@ -183,8 +230,9 @@ displacement to the impact time and applies contact impulses.
 
 ## v0.6 · Axis-aligned scenes and sleeping
 
-`scene` and `scene-final` use the same input format without `angle omega`
-or the three rotation commands. They retain swept X-then-Y collision
+`scene` and `scene-final` are frictionless. They use the same body format
+without `angle omega` and omit the rotation and friction commands.
+They retain swept X-then-Y collision
 detection and the [stack solver](engine/src/constraints.rt). Their `C`
 rows contain tick, body A, partner B, static flag, axis (X=0, Y=1),
 normal sign and accumulated impulse. This example removes a supporting
@@ -255,6 +303,8 @@ enabled and compares independent runs of the [motion](tests/check_motion.py),
 and [continuous collision](tests/check_ccd.py) replays. The
 [stability checks](tests/check_stability.py) cover acceleration reversals,
 island limits, momentum, kinetic energy and seeded stress cases.
+The [friction checks](tests/check_friction.py) cover breakaway, stopping
+distance, material mixing, wake behavior and tangential impact response.
 To include the optional 10,000-body workload, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
 

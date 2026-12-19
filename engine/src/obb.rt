@@ -5,6 +5,7 @@
 use crate::collision::{self, Aabb, Body};
 use crate::contacts::{self, Contact, Manifold};
 use crate::dynamics::Control;
+use crate::friction::Friction;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
 type V = (i128, i128);
@@ -206,6 +207,7 @@ fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, first: &Rect, 
         let normal = if component > 0 { 1 } else { -1 };
         out.push(Contact {
             a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: Some(m),
+            tangent_impulse: 0, sliding: false, friction: Friction::zero(),
         });
     }
 }

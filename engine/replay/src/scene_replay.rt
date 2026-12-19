@@ -1,7 +1,7 @@
 //! Deterministic commands applied before integration in input order.
 
 use evenstep::integrator::SemiImplicitEuler;
-use evenstep::{Body, World, rotation};
+use evenstep::{Body, Friction, World, rotation};
 
 #[derive(Drop)]
 pub struct Event {
@@ -31,6 +31,12 @@ fn apply(world: &mut World, event: &Event) -> Option<()> {
     }
     if action == "spin" {
         return world.set_rotation(id, event.x, event.y);
+    }
+    if action == "friction" {
+        return world.set_friction(id, Friction::new(event.x, event.y)?);
+    }
+    if action == "solid-friction" {
+        return world.set_solid_friction(id, Friction::new(event.x, event.y)?);
     }
     if action == "wake" {
         return world.wake(id);
@@ -93,6 +99,14 @@ fn frame(world: &World, tick: u32, stats: bool) {
             if let Some(p) = m.second {
                 println!("P,{},{},{},{},{},{},{},{},{}", tick, c.a, c.b, wall, p.0, p.1,
                          m.direction.0, m.direction.1, c.impulse2);
+            }
+            if stats {
+                let (static_mu, dynamic_mu) = c.friction.coefficients();
+                if static_mu > 0 {
+                    let sliding = if c.sliding { 1u32 } else { 0u32 };
+                    println!("T,{},{},{},{},{},{},{},{}", tick, c.a, c.b, wall, static_mu,
+                             dynamic_mu, c.tangent_impulse, sliding);
+                }
             }
         } else {
             let axis = if c.vertical { 1u32 } else { 0u32 };

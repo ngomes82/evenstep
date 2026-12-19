@@ -111,6 +111,7 @@ fn run() -> Option<()> {
     let mut euler = false;
     let mut stats = false;
     let mut limits = evenstep::CcdLimits::standard();
+    let mut friction = evenstep::Friction::zero();
     let (count, header) = if multi {
         let mut setting = args.next()?;
         if rigid && setting.as_str() == "--stats" {
@@ -120,6 +121,12 @@ fn run() -> Option<()> {
         if rigid && setting.as_str() == "--limits" {
             limits.events = args.next()?.parse::<u32>().ok()?;
             limits.intervals = args.next()?.parse::<u32>().ok()?;
+            setting = args.next()?;
+        }
+        if rigid && setting.as_str() == "--friction" {
+            let static_mu = args.next()?.parse::<i32>().ok()?;
+            let dynamic_mu = args.next()?.parse::<i32>().ok()?;
+            friction = evenstep::Friction::new(static_mu, dynamic_mu)?;
             setting = args.next()?;
         }
         let gravity = if simulate && (setting.as_str() == "rk4" || setting.as_str() == "euler") {
@@ -180,7 +187,8 @@ fn run() -> Option<()> {
                 } else if rigid && action.as_str() == "torque" {
                     (id, args.next()?.parse::<i32>().ok()?, 0)
                 } else if action.as_str() == "impulse" || action.as_str() == "move" || action.as_str() == "material"
-                    || (rigid && (action.as_str() == "kick" || action.as_str() == "spin")) {
+                    || (rigid && (action.as_str() == "kick" || action.as_str() == "spin"
+                        || action.as_str() == "friction" || action.as_str() == "solid-friction")) {
                     (id, args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
                 } else {
                     return None;
@@ -209,6 +217,7 @@ fn run() -> Option<()> {
         };
         if rigid {
             scene.set_ccd_limits(limits)?;
+            scene.set_all_friction(friction)?;
         }
         return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only, stats);
     }
@@ -231,7 +240,7 @@ fn main() -> u8 {
         eprintln!("       evenstep world ay ticks count (x y vx vy half_width half_height)... [left bottom right top]...");
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
-        eprintln!("       evenstep rigid|rigid-final [--stats] [--limits events intervals] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
+        eprintln!("       evenstep rigid|rigid-final [--stats] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
         return 2;
     }
     0

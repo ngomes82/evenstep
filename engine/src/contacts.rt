@@ -2,6 +2,7 @@
 
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
+use crate::friction::Friction;
 use crate::world::{overlap, span};
 
 /// Clipped oriented-box face in world coordinates. Both points use the
@@ -25,6 +26,10 @@ pub struct Contact {
     // Momentum in raw mass * raw velocity. Keep the extra fractional bits.
     pub impulse: i128,
     pub impulse2: i128,
+    /// Signed impulse on A along (normal.y, -normal.x), for the entire face.
+    pub tangent_impulse: i128,
+    pub sliding: bool,
+    pub friction: Friction,
     pub manifold: Option<Manifold>,
 }
 
@@ -32,6 +37,8 @@ impl Contact {
     pub(crate) fn clear(&mut self) {
         self.impulse = 0;
         self.impulse2 = 0;
+        self.tangent_impulse = 0;
+        self.sliding = false;
     }
 }
 
@@ -46,7 +53,10 @@ fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, body: &Body,
     let vertical = overlap(ax, x);
     let normal = if vertical { face(ay, y) } else if overlap(ay, y) { face(ax, x) } else { 0 };
     if normal != 0 {
-        out.push(Contact { a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None });
+        out.push(Contact {
+            a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None,
+            tangent_impulse: 0, sliding: false, friction: Friction::zero(),
+        });
     }
 }
 
@@ -111,6 +121,9 @@ pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Conta
             if !earlier(c, p) && same_face(p, c) {
                 c.impulse = p.impulse;
                 c.impulse2 = p.impulse2;
+                c.tangent_impulse = p.tangent_impulse;
+                c.sliding = p.sliding;
+                c.friction = p.friction.duplicate();
                 pending = previous.next();
                 continue;
             }

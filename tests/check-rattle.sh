@@ -19,6 +19,7 @@ python3 -B "$tests/check_scene.py" "$work/run" "$@"
 python3 -B "$tests/check_rotation.py" "$work/run"
 python3 -B "$tests/check_ccd.py" "$work/run"
 python3 -B "$tests/check_stability.py" "$work/run"
+python3 -B "$tests/check_friction.py" "$work/run"
 if [[ " $* " == *" --bench "* ]]; then
     python3 -B "$tests/bench_rigid.py" "$work/run"
 fi

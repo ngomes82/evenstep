@@ -6,7 +6,7 @@ all motion and collisions. The browser converts Q16.16 to display units.
 
 ![Tower strike paused at tick 216. The inspector shows body 0 awake with zero velocity.](example.png)
 
-## Run the tower demo
+## Run the viewer
 
 From the repository root, use the same terminal you use for Docker Compose.
 On Windows this can be your WSL terminal.
@@ -21,8 +21,11 @@ The initial layout stays visible while Bazel starts. Check the terminal for
 build output. Use `--port 8766` to change the port or `--open` to open a browser
 on the same host. **Ctrl+C** stops the server.
 
-The [tower scene](tower-strike.txt) has 14 dynamic bodies and three static
+The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three static
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
+
+To switch scenes, stop the server, start it with a different `--demo` name
+and reload the page. Use `--help` to list the available names.
 
 ### Why body 0 launches at tick 240
 
@@ -42,10 +45,56 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Joint demos
+
+Run the robotic arm from the repository root and open
+[127.0.0.1:8765](http://127.0.0.1:8765/).
+
+```sh
+python3 tools/viewer/serve.py --demo robotic-arm
+```
+
+Select **Joint 1 · revolute** in the **Joint inspector**. Pause at tick
+179 and press **→** once. The elbow's **Drive** target changes from about
+−46° to +80°. Compare it with **Angle** as the arm moves, then select
+joint 2 to see the load on the weld holding the payload.
+
+Each of these scenes runs for 900 ticks, or 15 seconds at normal speed.
+Replace `robotic-arm` with any name below. The links open the editable
+scene files.
+
+| Demo | What to inspect |
+| --- | --- |
+| [`pendulum`](scenes/pendulum.txt) | Compare joint 0's measured length with its five-unit target during a swing. |
+| [`double-pendulum`](scenes/double-pendulum.txt) | Compare joint 0's fixed world anchor with joint 1's moving anchor on the first disk. |
+| [`hanging-chain`](scenes/hanging-chain.txt) | Follow body 6 as opposite impulses at ticks 45 and 300 travel through seven hinged links. |
+| [`suspension-bridge`](scenes/suspension-bridge.txt) | Inspect the two ropes on joints 9 and 10 as a disk lands on the hinged deck. Slack ropes are dashed. |
+| [`motorized-wheel`](scenes/motorized-wheel.txt) | The motor reverses at tick 240, switches to constant torque at 480 and brakes at 660. Compare motor effort with the wheel's angular speed. |
+| [`piston`](scenes/piston.txt) | The slider switches from a servo to speed control at tick 300. Select body 1 to see why the spring follower can move only along X. |
+| [`robotic-arm`](scenes/robotic-arm.txt) | Watch two servos change targets every 180 ticks while the third joint holds the payload. |
+
+### Read the joint overlay
+
+Click an anchor or choose a joint by ID. The selected joint turns gold.
+A triangle marks a world anchor, a square marks a weld and coils mark a
+spring. Orange arcs and stops show allowed travel. Green arrows show the
+commanded direction and green dots or bars mark servo targets.
+
+The inspector shows the current **Angle**, **Travel** or **Length**.
+**Force on A** gives the world X and Y components of the load on the first
+body. **Torque** shows direct joint torque. **Motor effort** shows the
+signed torque or force supplied by the drive. These loads are averages
+over one 60 Hz tick, including all substeps. Stepping the timeline advances
+one whole tick.
+
+The viewer displays angular targets in degrees. Scene files use Q16.16
+radians. See the [joint syntax and example](../../README.md#define-a-joint)
+to build your own mechanism.
+
 ## Try circles, capsules and sensors
 
 ```sh
-python3 tools/viewer/serve.py --scene tools/viewer/sensor-gate.txt
+python3 tools/viewer/serve.py --demo sensor-gate
 ```
 
 In [Sensor gate](sensor-gate.txt), a disk crosses the dashed purple
@@ -68,12 +117,14 @@ for the scene syntax.
 | ← / → | Step one tick backward or forward |
 | Timeline, Home / End | Seek within the buffered history, or jump to its ends |
 | Speed | Play at ⅛× through 4× |
-| Click a box or select its ID | Inspect position, velocity, angle, spin, mass and island |
+| Click a body or select its ID | Inspect motion, shape, mass, island and locked axes |
+| Click an anchor or select a joint ID | Inspect endpoints, position, limits, drive and loads |
+| Joints and anchors / Limits and motors | Toggle joint geometry and drive overlays in Display layers |
 | Target icon | Follow the selected body |
 | Drag, scroll, F | Pan, zoom or fit the current scene |
 | Panel icon | Show or hide the inspector and display layers |
 
-Hatched rectangles are static walls. Sleeping boxes turn grey. Red boxes
+Hatched rectangles are static walls. Sleeping bodies turn grey. Red bodies
 indicate a per-body CCD limit. Coral markers show contact points and normals.
 For axis-aligned `scene` contacts the viewer estimates the point from the
 overlap midpoint. Yellow outlines and markers show queries and their hits
@@ -92,8 +143,10 @@ python3 tools/viewer/serve.py -- rigid --stats -642908 240 1 \
   query 30 ray 0 524288 0 -65536
 ```
 
-You can also copy [tower-strike.txt](tower-strike.txt), edit it and pass
-`--scene my-scene.txt`. A scene file contains replay arguments separated by
+You can also copy [piston.txt](scenes/piston.txt), edit it and pass
+`--scene my-scene.txt`. For example, change `--substeps 4` to `--substeps 8`
+to compare the same motion at a shorter internal time step. Playback stays
+at 60 ticks per second. A scene file contains replay arguments separated by
 whitespace. Lines can include `#` comments. Use a full replay starting at tick
 zero. The `rigid-final` and `scene-final` commands omit intermediate frames.
 
@@ -101,7 +154,9 @@ zero. The `rigid-final` and `scene-final` commands omit intermediate frames.
 
 Use a local replay executable, a captured CSV file, or a live pipe. Supply
 the **same scene arguments** that produced the stream. CSV rows omit box
-sizes, wall geometry, scheduled edits and query shapes.
+sizes, wall geometry, joint definitions, lock masks, scheduled edits and
+query shapes. A jointed replay needs one `J` row per live joint in each
+frame, including tick zero. Evenstep emits these rows automatically.
 
 ```sh
 python3 tools/viewer/serve.py --executable ./replay --scene my-scene.txt

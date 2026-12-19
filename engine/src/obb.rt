@@ -1,0 +1,273 @@
+//! Separating axes and incident-edge clipping for oriented rectangles.
+//! Axes are Q30. Keep 30 guard bits on raw coordinates through clipping
+//! so even a one-unit-wide static rectangle has an exact midpoint.
+
+use crate::collision::{self, Aabb, Body};
+use crate::contacts::{self, Contact, Manifold};
+use crate::dynamics::Control;
+use crate::rotation::{self, ONE, Spin, UNIT};
+
+type V = (i128, i128);
+
+fn neg(x: i128) -> i128 { 0i128.saturating_sub(x) }
+
+fn magnitude(x: i128) -> i128 { if x < 0 { neg(x) } else { x } }
+
+fn add(a: V, b: V) -> V { (a.0.saturating_add(b.0), a.1.saturating_add(b.1)) }
+
+fn sub(a: V, b: V) -> V { (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1)) }
+
+fn reverse(a: V) -> V { (neg(a.0), neg(a.1)) }
+
+fn tangent(a: V) -> V { (neg(a.1), a.0) }
+
+fn scale(axis: V, distance: i128) -> V {
+    (axis.0.saturating_mul(distance) / UNIT, axis.1.saturating_mul(distance) / UNIT)
+}
+
+fn dot(a: V, b: V) -> i128 {
+    a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1)) / UNIT
+}
+
+fn raw(x: i128) -> i128 {
+    x.saturating_add(UNIT / 2).div_euclid(UNIT)
+}
+
+fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
+
+#[derive(Drop)]
+struct Rect {
+    center: V,
+    u: V,
+    v: V,
+    w: i128,
+    h: i128,
+}
+
+fn moving(body: &Body, spin: &Spin) -> Rect {
+    let u = rotation::axis(spin.angle);
+    Rect {
+        center: (wide(body.position.0), wide(body.position.1)),
+        u, v: tangent(u), w: wide(body.half_size.0), h: wide(body.half_size.1),
+    }
+}
+
+fn fixed(s: &Aabb) -> Rect {
+    let w = wide(s.x.1).saturating_sub(wide(s.x.0)) / 2;
+    let h = wide(s.y.1).saturating_sub(wide(s.y.0)) / 2;
+    Rect {
+        center: (wide(s.x.0).saturating_add(w), wide(s.y.0).saturating_add(h)),
+        u: (UNIT, 0), v: (0, UNIT), w, h,
+    }
+}
+
+fn radius(r: &Rect, n: V) -> i128 {
+    let x = r.w.saturating_mul(magnitude(dot(r.u, n)));
+    let y = r.h.saturating_mul(magnitude(dot(r.v, n)));
+    x.saturating_add(y) / UNIT
+}
+
+#[derive(Drop)]
+struct Face {
+    axis: i32,
+    normal: V,
+    depth: i128,
+    flipped: bool,
+}
+
+// Equal penetration keeps the first axis in A.u, A.v, B.u, B.v order.
+fn sat(a: &Rect, b: &Rect) -> Option<Face> {
+    let gap = sub(a.center, b.center);
+    let mut best = Face { axis: 0, normal: a.u, depth: i128::MAX, flipped: false };
+    for axis in 0i32..4 {
+        let n = if axis == 0 { a.u } else if axis == 1 { a.v } else if axis == 2 { b.u } else { b.v };
+        let distance = dot(gap, n);
+        let depth = radius(a, n).saturating_add(radius(b, n)).saturating_sub(magnitude(distance));
+        if raw(depth) < 0 {
+            return None;
+        }
+        if depth < best.depth {
+            let normal = if distance < 0 { reverse(n) } else { n };
+            best = Face { axis, normal, depth, flipped: distance < 0 };
+        }
+    }
+    Some(best)
+}
+
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    if let Some(face) = sat(a, b) {
+        return raw(face.depth) > 0;
+    }
+    false
+}
+
+// Clip a segment against the two side planes of the reference edge.
+// lo and hi are tangent coordinates in ascending order.
+fn interpolate(a: V, b: V, part: i128, length: i128) -> V {
+    let d = sub(b, a);
+    let x = d.0.saturating_mul(part).checked_div(length).expect("edge length");
+    let y = d.1.saturating_mul(part).checked_div(length).expect("edge length");
+    add(a, (x, y))
+}
+
+fn clip(a: V, b: V, origin: V, side: V, limit: i128) -> Option<(V, V)> {
+    let x = dot(sub(a, origin), side);
+    let y = dot(sub(b, origin), side);
+    let (left, right, lo, hi) = if x < y { (a, b, x, y) } else { (b, a, y, x) };
+    if lo > limit || hi < neg(limit) {
+        return None;
+    }
+    let length = hi.saturating_sub(lo);
+    let p = if lo < neg(limit) {
+        interpolate(left, right, neg(limit).saturating_sub(lo), length)
+    } else { left };
+    let q = if hi > limit {
+        interpolate(left, right, limit.saturating_sub(lo), length)
+    } else { right };
+    Some((p, q))
+}
+
+// Use a common world point halfway between the incident point and its
+// projection. Both bodies therefore receive torque about the same point.
+fn project(p: V, origin: V, out: V) -> Option<V> {
+    let depth = dot(sub(origin, p), out);
+    if raw(depth) < 0 {
+        return None;
+    }
+    let center = add(p, scale(out, depth / 2));
+    Some((raw(center.0), raw(center.1)))
+}
+
+fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
+    let face = sat(a, b)?;
+    let (reference, incident, out) = if face.axis < 2 {
+        (a, b, reverse(face.normal))
+    } else {
+        (b, a, face.normal)
+    };
+    let (extent, limit) = if face.axis == 0 || face.axis == 2 {
+        (reference.w, reference.h)
+    } else {
+        (reference.h, reference.w)
+    };
+    let origin = add(reference.center, scale(out, extent));
+    let u = dot(out, incident.u);
+    let v = dot(out, incident.v);
+    let (axis, distance, width, sign, code) = if magnitude(u) >= magnitude(v) {
+        (incident.u, incident.w, incident.h, u, 0i32)
+    } else {
+        (incident.v, incident.h, incident.w, v, 2i32)
+    };
+    let inward = if sign > 0 { reverse(axis) } else { axis };
+    let mid = add(incident.center, scale(inward, distance));
+    let edge = scale(tangent(inward), width);
+    let (p, q) = clip(sub(mid, edge), add(mid, edge), origin, tangent(out), limit)?;
+    let left = project(p, origin, out);
+    let right = project(q, origin, out);
+    let (point, second, slot) = if let Some(first) = left {
+        if let Some(last) = right {
+            if first.0 != last.0 || first.1 != last.1 {
+                (first, Some(last), 3i32)
+            } else { (first, None, 1i32) }
+        } else { (first, None, 1i32) }
+    } else {
+        (right?, None, 2i32)
+    };
+    let feature = face.axis.saturating_mul(32)
+        .saturating_add(if face.flipped { 16 } else { 0 })
+        .saturating_add(code.saturating_mul(4))
+        .saturating_add(if sign > 0 { 4 } else { 0 }).saturating_add(slot);
+    let direction = (raw(face.normal.0.saturating_mul(ONE)), raw(face.normal.1.saturating_mul(ONE)));
+    Some(Manifold { direction, point, second, depth: raw(face.depth), feature })
+}
+
+fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, first: &Rect, other: &Rect) {
+    if let Some(m) = manifold(first, other) {
+        // The support graph needs only the sign of the upward component.
+        let vertical = m.direction.1 != 0;
+        let component = if vertical { m.direction.1 } else { m.direction.0 };
+        let normal = if component > 0 { 1 } else { -1 };
+        out.push(Contact {
+            a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: Some(m),
+        });
+    }
+}
+
+fn shapes(bodies: &[Body], spins: &[Spin]) -> Vec<Rect> {
+    let mut boxes = Vec::new();
+    for (body, spin) in bodies.iter().zip(spins.iter()) {
+        boxes.push(moving(body, spin));
+    }
+    boxes
+}
+
+pub(crate) fn valid_scene(bodies: &[Body], spins: &[Spin], solids: &[Aabb]) -> bool {
+    if bodies.is_empty() || bodies.len() != spins.len() {
+        return false;
+    }
+    for wall in solids.iter() {
+        if wall.x.0 >= wall.x.1 || wall.y.0 >= wall.y.1 {
+            return false;
+        }
+    }
+    let boxes = shapes(bodies, spins);
+    for (id, r) in boxes.iter().enumerate() {
+        if !collision::valid_body(bodies.get(id).expect("body")) {
+            return false;
+        }
+        for wall in solids.iter() {
+            if overlaps(r, &fixed(wall)) {
+                return false;
+            }
+        }
+        for peer in boxes.iter().take(id) {
+            if overlaps(r, peer) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn valid_edit(id: usize, body: &Body, spin: &Spin, bodies: &[Body], spins: &[Spin],
+                         solids: &[Aabb], states: &[Control]) -> bool {
+    if !collision::valid_body(body) {
+        return false;
+    }
+    let r = moving(body, spin);
+    for wall in solids.iter() {
+        if wall.x.0 < wall.x.1 && overlaps(&r, &fixed(wall)) {
+            return false;
+        }
+    }
+    for (i, peer) in bodies.iter().enumerate() {
+        if i != id && states.get(i).expect("peer").live
+            && overlaps(&r, &moving(peer, spins.get(i).expect("spin")))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn refresh(bodies: &[Body], spins: &[Spin], solids: &[Aabb], states: &mut [Control],
+                      old: &[Contact]) -> Vec<Contact> {
+    let boxes = shapes(bodies, spins);
+    let mut next = Vec::new();
+    for (a, r) in boxes.iter().enumerate() {
+        if !states.get(a).expect("owner").live {
+            continue;
+        }
+        for (b, wall) in solids.iter().enumerate() {
+            if wall.x.0 < wall.x.1 {
+                detect(&mut next, a, b, true, r, &fixed(wall));
+            }
+        }
+        for (b, peer) in boxes.iter().take(a).enumerate() {
+            if states.get(b).expect("partner").live {
+                detect(&mut next, a, b, false, r, peer);
+            }
+        }
+    }
+    contacts::cache(states, old, next)
+}

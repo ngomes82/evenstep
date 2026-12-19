@@ -1,0 +1,95 @@
+//! Counterclockwise angles in Q16.16 radians. No host trigonometry.
+
+use crate::collision::Body;
+use crate::dynamics::velocity;
+use crate::motion::coordinate;
+
+pub const TURN: i64 = 411775;
+pub(crate) const ONE: i128 = 65536;
+pub(crate) const UNIT: i128 = 1073741824;
+
+#[derive(Drop)]
+pub struct Spin {
+    pub angle: i32,
+    pub omega: i32,
+    pub(crate) torque: i128,
+}
+
+impl Spin {
+    pub fn new(angle: i32, omega: i32) -> Self {
+        Self { angle: wrap(angle as i64), omega, torque: 0 }
+    }
+}
+
+pub(crate) fn wrap(angle: i64) -> i32 {
+    let remainder = angle % TURN;
+    coordinate(if remainder < 0 { remainder.saturating_add(TURN) } else { remainder })
+}
+
+// A solid rectangle about its center has I = m (hx² + hy²) / 3.
+// Keep 3 * I * ONE³ until the final division, even for sub-unit boxes.
+pub(crate) fn moment(body: &Body) -> i128 {
+    let x = body.half_size.0 as i128;
+    let y = body.half_size.1 as i128;
+    (body.mass as i128).saturating_mul(x.saturating_mul(x).saturating_add(y.saturating_mul(y)))
+}
+
+/// Moment of inertia in Q16.16 for reporting. Dynamics use the full moment.
+pub fn inertia(body: &Body) -> i128 {
+    moment(body) / 12884901888
+}
+
+pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
+    velocity(spin.torque.saturating_mul(3).saturating_mul(ONE)
+        .saturating_mul(ONE).saturating_mul(ONE), moment(body))
+}
+
+// Both collision impulses and external impulses use this path. The input
+// angular impulse is a raw lever arm times raw mass times raw velocity.
+pub(crate) fn apply(body: &Body, spin: &mut Spin, angular_impulse: i128) {
+    let change = angular_impulse.saturating_mul(3).saturating_mul(ONE)
+        .checked_div(moment(body)).expect("positive inertia");
+    spin.omega = velocity((spin.omega as i128).saturating_add(change), 1);
+}
+
+fn mul(a: i128, b: i128) -> i128 {
+    a.saturating_mul(b) / UNIT
+}
+
+// Reduce to +/- pi/4, then evaluate sine and cosine in Q30 with
+// rounded reciprocal factorials. Quarter-turn inputs give exact axes.
+pub(crate) fn axis(angle: i32) -> (i128, i128) {
+    let a = angle as i128;
+    let (quadrant, offset) = if a < 51472 {
+        (0, 0)
+    } else if a < 154416 {
+        (1, 102944)
+    } else if a < 257360 {
+        (2, 205888)
+    } else if a < 360303 {
+        (3, 308831)
+    } else {
+        (0, 411775)
+    };
+    let x = a.saturating_sub(offset).saturating_mul(16384);
+    let z = mul(x, x);
+    let s = 2959i128.saturating_sub(mul(z, 27));
+    let s = 213044i128.saturating_sub(mul(z, s));
+    let s = 8947849i128.saturating_sub(mul(z, s));
+    let s = 178956971i128.saturating_sub(mul(z, s));
+    let sin = mul(x, UNIT.saturating_sub(mul(z, s)));
+    let c = 26631i128.saturating_sub(mul(z, 296));
+    let c = 1491308i128.saturating_sub(mul(z, c));
+    let c = 44739243i128.saturating_sub(mul(z, c));
+    let c = 536870912i128.saturating_sub(mul(z, c));
+    let cos = UNIT.saturating_sub(mul(z, c));
+    if quadrant == 1 {
+        (0i128.saturating_sub(sin), cos)
+    } else if quadrant == 2 {
+        (0i128.saturating_sub(cos), 0i128.saturating_sub(sin))
+    } else if quadrant == 3 {
+        (sin, 0i128.saturating_sub(cos))
+    } else {
+        (cos, sin)
+    }
+}

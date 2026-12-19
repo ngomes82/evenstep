@@ -4,7 +4,11 @@ use crate::collision::{self, Aabb, Body};
 use crate::constraints;
 use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
-use crate::integrator::{Integrator, Rk4};
+use crate::integrator::{Integrator, Rk4, TICK};
+use crate::obb;
+use crate::rigid;
+use crate::rigid_solver;
+use crate::rotation::{self, ONE, Spin};
 use crate::world::{overlap, span, valid_scene};
 
 #[derive(Drop)]
@@ -24,6 +28,8 @@ impl Settings {
 #[derive(Drop)]
 pub struct World {
     bodies: Vec<Body>,
+    // Empty for axis-aligned worlds, otherwise indexed by stable body ID.
+    spins: Vec<Spin>,
     solids: Vec<Aabb>,
     states: Vec<Control>,
     contacts: Vec<Contact>,
@@ -40,8 +46,32 @@ impl World {
 
     pub fn with_settings(bodies: Vec<Body>, solids: Vec<Aabb>, gravity: i32,
                          settings: Settings) -> Option<Self> {
+        if !valid_scene(bodies.as_slice(), solids.as_slice()) {
+            return None;
+        }
+        Self::build(bodies, Vec::new(), solids, gravity, settings)
+    }
+
+    pub fn new_rigid(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
+                     gravity: i32) -> Option<Self> {
+        Self::rigid_with_settings(bodies, spins, solids, gravity, Settings::standard())
+    }
+
+    pub fn rigid_with_settings(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+                               gravity: i32, settings: Settings) -> Option<Self> {
+        for spin in spins.iter_mut() {
+            spin.angle = rotation::wrap(spin.angle as i64);
+        }
+        if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice()) {
+            return None;
+        }
+        Self::build(bodies, spins, solids, gravity, settings)
+    }
+
+    fn build(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>, gravity: i32,
+             settings: Settings) -> Option<Self> {
         if settings.iterations == 0 || settings.sleep_ticks == 0 || settings.sleep_speed < 0
-            || settings.bounce_threshold < 0 || !valid_scene(bodies.as_slice(), solids.as_slice())
+            || settings.bounce_threshold < 0
         {
             return None;
         }
@@ -53,7 +83,7 @@ impl World {
             });
         }
         let mut world = Self {
-            bodies, solids, states, contacts: Vec::new(), gravity, settings,
+            bodies, spins, solids, states, contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0,
         };
         world.refresh();
@@ -64,8 +94,13 @@ impl World {
     }
 
     fn refresh(&mut self) {
-        let next = contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
-                                     self.states.as_mut_slice(), self.contacts.as_slice());
+        let next = if self.spins.is_empty() {
+            contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
+                              self.states.as_mut_slice(), self.contacts.as_slice())
+        } else {
+            obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
+                         self.states.as_mut_slice(), self.contacts.as_slice())
+        };
         self.contacts = next;
         contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice());
         // A newly touching awake box and a sleeping tower must already
@@ -98,6 +133,13 @@ impl World {
             return None;
         }
         self.bodies.get(id)
+    }
+
+    pub fn spin(&self, id: usize) -> Option<&Spin> {
+        if !self.states.get(id)?.live {
+            return None;
+        }
+        self.spins.get(id)
     }
 
     /// Canonical island ID, consecutive quiet ticks, sleeping flag.
@@ -140,7 +182,7 @@ impl World {
             s.disturbed = true;
         }
         for c in self.contacts.iter_mut() {
-            c.impulse = 0;
+            c.clear();
         }
     }
 
@@ -156,6 +198,39 @@ impl World {
         Some(())
     }
 
+    /// Accumulate Q16.16 torque for the next tick, including all substeps.
+    pub fn apply_torque(&mut self, id: usize, torque: i32) -> Option<()> {
+        self.spin(id)?;
+        self.wake(id)?;
+        let s = self.spins.get_mut(id)?;
+        s.torque = s.torque.saturating_add(torque as i128);
+        Some(())
+    }
+
+    /// Apply momentum at a world-axis offset from the center of mass.
+    pub fn impulse_at(&mut self, id: usize, x: i32, y: i32, rx: i32, ry: i32) -> Option<()> {
+        self.spin(id)?;
+        self.impulse(id, x, y)?;
+        let angular = (rx as i128).saturating_mul(y as i128)
+            .saturating_sub((ry as i128).saturating_mul(x as i128));
+        rotation::apply(self.bodies.get(id)?, self.spins.get_mut(id)?, angular.saturating_mul(ONE));
+        Some(())
+    }
+
+    /// Validate the rotated pose before changing the world or waking anyone.
+    pub fn set_rotation(&mut self, id: usize, angle: i32, omega: i32) -> Option<()> {
+        let mut next = Spin::new(angle, omega);
+        next.torque = self.spin(id)?.torque;
+        if !obb::valid_edit(id, self.body(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
+                            self.solids.as_slice(), self.states.as_slice()) {
+            return None;
+        }
+        self.invalidate(id)?;
+        *self.spins.get_mut(id)? = next;
+        self.refresh();
+        self.invalidate(id)
+    }
+
     // Wake the old component before splitting it. Invalidate its stored
     // loads, including the floor impulse that used to carry the removed mass.
     fn invalidate(&mut self, id: usize) -> Option<()> {
@@ -163,7 +238,7 @@ impl World {
         let island = self.states.get(id)?.island;
         for c in self.contacts.iter_mut() {
             if self.states.get(c.a)?.island == island {
-                c.impulse = 0;
+                c.clear();
             }
         }
         Some(())
@@ -197,9 +272,15 @@ impl World {
         Some(())
     }
 
-    /// Commit a validated pose, velocity or material edit atomically.
-    pub fn replace(&mut self, id: usize, body: Body) -> Option<()> {
-        if !collision::valid_replacement(&body, self.solids.as_slice()) {
+    fn validate_edit(&self, id: usize, body: &Body) -> Option<()> {
+        if let Some(spin) = self.spin(id) {
+            if !obb::valid_edit(id, body, spin, self.bodies.as_slice(), self.spins.as_slice(),
+                                self.solids.as_slice(), self.states.as_slice()) {
+                return None;
+            }
+            return Some(());
+        }
+        if !collision::valid_replacement(body, self.solids.as_slice()) {
             return None;
         }
         let x = span(body.position.0, body.half_size.0);
@@ -212,6 +293,12 @@ impl World {
                 return None;
             }
         }
+        Some(())
+    }
+
+    /// Commit a validated pose, velocity or material edit atomically.
+    pub fn replace(&mut self, id: usize, body: Body) -> Option<()> {
+        self.validate_edit(id, &body)?;
         self.invalidate(id)?;
         *self.bodies.get_mut(id)? = body;
         self.refresh();
@@ -235,6 +322,11 @@ impl World {
             if s.live && !s.sleeping {
                 self.last_active = self.last_active.saturating_add(1);
             }
+        }
+        if !self.spins.is_empty() {
+            self.step_rigid(integrator);
+            self.update_sleep(previous.as_slice());
+            return;
         }
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
@@ -264,6 +356,41 @@ impl World {
         self.update_sleep(previous.as_slice());
     }
 
+    fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
+        let steps = rigid::subdivisions(self.bodies.as_slice(), self.spins.as_slice(),
+                                        self.states.as_slice(), self.gravity);
+        let duration = TICK.checked_div(steps).expect("positive substeps");
+        let mut carry = Vec::new();
+        for _ in self.spins.iter() {
+            carry.push((0i64, 0i64, 0i64));
+        }
+        let iterations = self.settings.iterations;
+        let threshold = self.settings.bounce_threshold;
+        for _ in 0..steps {
+            let moved = rigid::advance(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
+                                       self.states.as_mut_slice(), self.contacts.as_mut_slice(),
+                                       carry.as_mut_slice(), self.gravity, duration, integrator,
+                                       iterations, threshold);
+            if moved {
+                self.refresh();
+                rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
+                                    self.states.as_slice(), self.contacts.as_mut_slice(),
+                                    iterations, threshold, false);
+            }
+            for _ in 0..iterations {
+                if !rigid_solver::separate(self.bodies.as_mut_slice(), self.states.as_slice(),
+                                           self.contacts.as_slice()) {
+                    break;
+                }
+                self.refresh();
+            }
+        }
+        for spin in self.spins.iter_mut() {
+            spin.torque = 0;
+        }
+        let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+    }
+
     fn moved(&self, previous: &[(i32, i32)], vertical: bool) -> bool {
         for (body, start) in self.bodies.iter().zip(previous.iter()) {
             if (vertical && body.position.1 != start.1) || (!vertical && body.position.0 != start.0) {
@@ -280,13 +407,15 @@ impl World {
         for _ in self.states.iter() {
             quiet.push(delay);
         }
-        for ((body, s), start) in self.bodies.iter().zip(self.states.iter()).zip(previous.iter()) {
+        for (id, ((body, s), start)) in self.bodies.iter().zip(self.states.iter()).zip(previous.iter()).enumerate() {
             if !s.live {
                 continue;
             }
             let vx = body.velocity.0 as i64;
             let vy = body.velocity.1 as i64;
+            let omega = if let Some(spin) = self.spins.get(id) { spin.omega as i64 } else { 0 };
             let still = body.position.0 == start.0 && body.position.1 == start.1
+                && omega >= 0i64.saturating_sub(limit) && omega <= limit
                 && vx >= 0i64.saturating_sub(limit) && vx <= limit
                 && vy >= 0i64.saturating_sub(limit) && vy <= limit;
             let count = if still && s.supported && !s.disturbed { s.quiet.saturating_add(1) } else { 0 };
@@ -296,13 +425,16 @@ impl World {
             }
         }
         self.awake = false;
-        for (body, s) in self.bodies.iter_mut().zip(self.states.iter_mut()) {
+        for (id, (body, s)) in self.bodies.iter_mut().zip(self.states.iter_mut()).enumerate() {
             if s.live {
                 s.quiet = *quiet.get(s.island).expect("island timer");
                 s.disturbed = false;
                 s.sleeping = s.quiet == delay;
                 if s.sleeping {
                     body.velocity = (0, 0);
+                    if let Some(spin) = self.spins.get_mut(id) {
+                        spin.omega = 0;
+                    }
                 } else {
                     self.awake = true;
                 }

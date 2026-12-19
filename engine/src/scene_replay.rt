@@ -2,6 +2,7 @@
 
 use crate::collision::Body;
 use crate::integrator::SemiImplicitEuler;
+use crate::rotation;
 use crate::world::World;
 
 #[derive(Drop)]
@@ -11,6 +12,7 @@ pub struct Event {
     pub id: usize,
     pub x: i32,
     pub y: i32,
+    pub offset: (i32, i32),
 }
 
 fn apply(world: &mut World, event: &Event) -> Option<()> {
@@ -22,6 +24,15 @@ fn apply(world: &mut World, event: &Event) -> Option<()> {
     }
     if action == "impulse" {
         return world.impulse(id, event.x, event.y);
+    }
+    if action == "torque" {
+        return world.apply_torque(id, event.x);
+    }
+    if action == "kick" {
+        return world.impulse_at(id, event.x, event.y, event.offset.0, event.offset.1);
+    }
+    if action == "spin" {
+        return world.set_rotation(id, event.x, event.y);
     }
     if action == "wake" {
         return world.wake(id);
@@ -60,12 +71,24 @@ fn frame(world: &World, tick: u32) {
             let flag = if asleep { 1u32 } else { 0u32 };
             println!("B,{},{},{},{},{},{},{},{},{}", tick, id, b.position.0, b.position.1,
                      b.velocity.0, b.velocity.1, island, quiet, flag);
+            if let Some(spin) = world.spin(id) {
+                println!("R,{},{},{},{},{}", tick, id, spin.angle, spin.omega, rotation::inertia(b));
+            }
         }
     }
     for c in world.contacts().iter() {
         let wall = if c.wall { 1u32 } else { 0u32 };
-        let axis = if c.vertical { 1u32 } else { 0u32 };
-        println!("C,{},{},{},{},{},{},{}", tick, c.a, c.b, wall, axis, c.normal, c.impulse);
+        if let Some(m) = c.manifold.as_ref() {
+            println!("P,{},{},{},{},{},{},{},{},{}", tick, c.a, c.b, wall, m.point.0, m.point.1,
+                     m.direction.0, m.direction.1, c.impulse);
+            if let Some(p) = m.second {
+                println!("P,{},{},{},{},{},{},{},{},{}", tick, c.a, c.b, wall, p.0, p.1,
+                         m.direction.0, m.direction.1, c.impulse2);
+            }
+        } else {
+            let axis = if c.vertical { 1u32 } else { 0u32 };
+            println!("C,{},{},{},{},{},{},{}", tick, c.a, c.b, wall, axis, c.normal, c.impulse);
+        }
     }
 }
 

@@ -8,6 +8,27 @@ an AI agent can make the simulation faster while preserving the exact state
 at every tick. The long-term test is to compare a scalar CPU implementation
 with SIMD, parallel CPU and GPU versions against the same specification.
 
+## v0.3 · Gravity and collisions
+
+The [collision module](engine/src/collision.rt) moves one axis-aligned box
+among static rectangles. This example drops a one-unit box onto a floor
+with downward acceleration of approximately 9.81 units per second squared.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep:evenstep -- gravity 0 196608 65536 0 32768 32768 -642908 120 -655360 -65536 655360 0
+```
+
+Pass `gravity x y vx vy half_width half_height ay ticks` followed by zero
+or more `left bottom right top` rectangles. Use raw Q16.16 values except
+for the tick count. The position is the center, positive Y points up and
+`ay` is acceleration per second squared. Sizes must be positive. Starting
+in contact is allowed. Starting inside a solid is rejected.
+
+Each 60 Hz tick updates vertical velocity first, then sweeps X and Y in
+that order. A hit stops motion into the nearest face and preserves motion
+along it. The CSV columns are `tick,x,y,vx,vy,nx,ny`. Each normal component
+is −1 or +1 for a blocked axis and 0 otherwise. Tick zero has no hits.
+
 ## v0.2 · Signed motion
 
 The [motion module](engine/src/motion.rt) advances a point at 60 ticks per
@@ -53,10 +74,9 @@ With Python 3.10 or newer, the same check runs directly.
 python3 -B tests/test_replay.py
 ```
 
-The [reference](tests/test_replay.py) computes each coordinate independently
-as `start + speed * tick` using arbitrary-precision integers. It compares the
-result with [replay.csv](tests/replay.csv) and checks boundary cases. Run the
-separate compiler check below to test the Rattle code itself.
+The [reference](tests/test_replay.py) uses closed-form arithmetic for constant
+motion and measures the distance to each obstacle for gravity replays.
+Run the separate compiler check below to test the Rattle code itself.
 
 ## Build and check Rattle
 
@@ -73,7 +93,7 @@ Compose mounts [engine/](engine) read-only as the
 
 The [runner](tests/check-rattle.sh) checks the reference, builds with proofs
 enabled and runs every replay twice. It compares the original CSV and
-[signed motion cases](tests/check_motion.py) byte for byte against the reference.
+[motion and collision cases](tests/check_motion.py) byte for byte against the reference.
 
 To use another compiler, set `RATTLE_IMAGE` to its image name. For example,
 to bootstrap from the [Dockerfile](docker/Dockerfile) locally, run

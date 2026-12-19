@@ -1,0 +1,97 @@
+//! Signed Q16.16, positive Y up. Static solids have no friction or bounce.
+
+use crate::motion::advance_axis;
+
+/// Closed bounds (minimum, maximum) on each axis.
+#[derive(Drop)]
+pub struct Aabb {
+    pub x: (i32, i32),
+    pub y: (i32, i32),
+}
+
+#[derive(Drop)]
+pub struct Body {
+    pub position: (i32, i32),
+    pub velocity: (i32, i32),
+    pub half_size: (i32, i32),
+}
+
+/// Semi-implicit Euler. Update velocity before using it for displacement.
+#[total]
+pub fn fall(y: i32, vy: i32, gravity: i32) -> (i32, i32)
+    ensures velocity { result.1 ≡ specs.advance_axis vy gravity }
+    ensures height { result.0 ≡ specs.advance_axis y (specs.advance_axis vy gravity) }
+{
+    let speed = advance_axis(vy, gravity);
+    (advance_axis(y, speed), speed)
+}
+
+// Require positive overlap across the direction of travel. Sliding along
+// a face must not snag on the next solid sharing that face.
+#[total]
+fn overlaps(center: i32, half: i32, span: (i32, i32)) -> bool {
+    (center as i64 + half as i64) > span.0 as i64
+        && (center as i64 - half as i64) < span.1 as i64
+}
+
+/// Check once when creating a scene. Touching faces are valid at tick zero.
+pub fn valid_scene(body: &Body, solids: &[Aabb]) -> bool {
+    let (w, h) = body.half_size;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    for solid in solids.iter() {
+        if solid.x.0 >= solid.x.1 || solid.y.0 >= solid.y.1 {
+            return false;
+        }
+        if overlaps(body.position.0, w, solid.x) && overlaps(body.position.1, h, solid.y) {
+            return false;
+        }
+    }
+    true
+}
+
+// Sweep the center against a solid expanded by the body's half-size.
+// Each hit shortens the remaining segment, so the nearest face wins in
+// either input order. Only narrow a face lying between two i32 positions.
+#[total]
+fn clip(start: i32, speed: i32, half: i32, span: (i32, i32), end: (i32, i32)) -> (i32, i32) {
+    let low = span.0 as i64 - half as i64;
+    let high = span.1 as i64 + half as i64;
+    if speed > 0 && (start as i64) <= low && (end.0 as i64) >= low {
+        return (low as i32, -1);
+    }
+    if speed < 0 && (start as i64) >= high && (end.0 as i64) <= high {
+        return (high as i32, 1);
+    }
+    end
+}
+
+/// Advance a valid scene by 1/60 second. Return the contact normal on each
+/// axis (-1, 0, or +1). Resolve X first and use the resolved X for Y.
+pub fn step(body: &mut Body, gravity: i32, solids: &[Aabb]) -> (i32, i32) {
+    let (x, y) = body.position;
+    let (w, h) = body.half_size;
+    let vx = body.velocity.0;
+    let (next_y, vy) = fall(y, body.velocity.1, gravity);
+    let mut horizontal = (advance_axis(x, vx), 0);
+    let mut vertical = (next_y, 0);
+
+    for solid in solids.iter() {
+        if overlaps(y, h, solid.y) {
+            horizontal = clip(x, vx, w, solid.x, horizontal);
+        }
+    }
+    for solid in solids.iter() {
+        if overlaps(horizontal.0, w, solid.x) {
+            vertical = clip(y, vy, h, solid.y, vertical);
+        }
+    }
+
+    body.position = (horizontal.0, vertical.0);
+    body.velocity = (
+        if horizontal.1 == 0 { vx } else { 0 },
+        if vertical.1 == 0 { vy } else { 0 },
+    );
+    (horizontal.1, vertical.1)
+}

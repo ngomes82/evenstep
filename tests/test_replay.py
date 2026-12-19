@@ -45,6 +45,63 @@ def fixed_trace(x: int, y: int, vx: int, vy: int, ticks: int) -> bytes:
     return "".join(rows).encode("ascii")
 
 
+def sweep(position, speed, half, cross, cross_half, faces):
+    """Measure the distance from the leading edge to the nearest obstacle."""
+    target = fixed_at(position, speed, 1)
+    if speed == 0:
+        return position, 0, 0
+    direction = 1 if speed > 0 else -1
+    edge = position + direction * half
+    distances = []
+    for low, high, bottom, top in faces:
+        if max(cross - cross_half, bottom) >= min(cross + cross_half, top):
+            continue
+        face = low if direction > 0 else high
+        gap = direction * (face - edge)
+        if 0 <= gap <= abs(target - position):
+            distances.append(gap)
+    if distances:
+        return position + direction * min(distances), 0, -direction
+    return target, speed, 0
+
+
+def gravity_trace(x, y, vx, vy, w, h, gravity, ticks, *bounds) -> bytes:
+    """Replay a valid scene with exact fractions and unbounded edge coordinates."""
+    solids = [bounds[i:i + 4] for i in range(0, len(bounds), 4)]
+    horizontal = [(x0, x1, y0, y1) for x0, y0, x1, y1 in solids]
+    vertical = [(y0, y1, x0, x1) for x0, y0, x1, y1 in solids]
+    rows = [f"0,{x},{y},{vx},{vy},0,0\n"]
+    for tick in range(1, ticks + 1):
+        vy = fixed_at(vy, gravity, 1)
+        x, vx, nx = sweep(x, vx, w, y, h, horizontal)
+        y, vy, ny = sweep(y, vy, h, x, w, vertical)
+        rows.append(f"{tick},{x},{y},{vx},{vy},{nx},{ny}\n")
+    return "".join(rows).encode("ascii")
+
+
+class GravityTests(unittest.TestCase):
+    def test_land_and_slide(self):
+        self.assertEqual(
+            gravity_trace(0, 4, 60, 0, 1, 1, -3600, 3, -50, -1, 50, 0),
+            b"0,0,4,60,0,0,0\n1,1,3,60,-60,0,0\n"
+            b"2,2,1,60,0,0,1\n3,3,1,60,0,0,1\n",
+        )
+
+    def test_fast_motion_hits_nearest_thin_wall_in_either_order(self):
+        near, far = (3, -5, 4, 5), (8, -5, 9, 5)
+        for walls in (near + far, far + near):
+            trace = gravity_trace(0, 0, 6000, 60, 1, 1, 0, 1, *walls)
+            self.assertEqual(trace.splitlines()[-1], b"1,2,1,0,60,-1,0")
+
+    def test_horizontal_motion_enters_platform_before_falling(self):
+        trace = gravity_trace(0, 2, 120, -120, 1, 1, 0, 1, 2, -1, 10, 0)
+        self.assertEqual(trace.splitlines()[-1], b"1,2,1,120,0,0,1")
+
+    def test_leave_a_surface(self):
+        trace = gravity_trace(0, 1, 0, 120, 1, 1, -3600, 1, -5, -1, 5, 0)
+        self.assertEqual(trace.splitlines()[-1], b"1,0,2,0,60,0,0")
+
+
 class MotionTests(unittest.TestCase):
     def test_crossing_zero(self):
         self.assertEqual(

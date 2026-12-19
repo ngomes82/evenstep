@@ -1,4 +1,7 @@
+pub mod collision;
 pub mod motion;
+
+use collision::{Aabb, Body};
 
 // One tick of constant motion on a nonnegative integer axis.
 // Contracts operate on mathematical naturals, so the bound cannot wrap.
@@ -43,16 +46,54 @@ fn replay(mut position: (i32, i32), velocity: (i32, i32), ticks: u32) {
 }
 
 #[unconfined]
+fn replay_gravity(mut body: Body, gravity: i32, ticks: u32, solids: &[Aabb]) {
+    let (x, y) = body.position;
+    let (vx, vy) = body.velocity;
+    println!("0,{},{},{},{},0,0", x, y, vx, vy);
+    for tick in 1..=ticks {
+        let (nx, ny) = collision::step(&mut body, gravity, solids);
+        let (x, y) = body.position;
+        let (vx, vy) = body.velocity;
+        println!("{},{},{},{},{},{},{}", tick, x, y, vx, vy, nx, ny);
+    }
+}
+
+#[unconfined]
 fn run() -> Option<()> {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
         first_replay();
         return Some(());
     };
-    let x = first.parse::<i32>().ok()?;
+    let with_gravity = first.as_str() == "gravity";
+    let x = if with_gravity {
+        args.next()?.parse::<i32>().ok()?
+    } else {
+        first.parse::<i32>().ok()?
+    };
     let y = args.next()?.parse::<i32>().ok()?;
     let vx = args.next()?.parse::<i32>().ok()?;
     let vy = args.next()?.parse::<i32>().ok()?;
+    if with_gravity {
+        let w = args.next()?.parse::<i32>().ok()?;
+        let h = args.next()?.parse::<i32>().ok()?;
+        let gravity = args.next()?.parse::<i32>().ok()?;
+        let ticks = args.next()?.parse::<u32>().ok()?;
+        let body = Body { position: (x, y), velocity: (vx, vy), half_size: (w, h) };
+        let mut solids = Vec::new();
+        while let Some(left) = args.next() {
+            let left = left.parse::<i32>().ok()?;
+            let bottom = args.next()?.parse::<i32>().ok()?;
+            let right = args.next()?.parse::<i32>().ok()?;
+            let top = args.next()?.parse::<i32>().ok()?;
+            solids.push(Aabb { x: (left, right), y: (bottom, top) });
+        }
+        if !collision::valid_scene(&body, solids.as_slice()) {
+            return None;
+        }
+        replay_gravity(body, gravity, ticks, solids.as_slice());
+        return Some(());
+    }
     let ticks = args.next()?.parse::<u32>().ok()?;
     if args.next().is_some() {
         return None;
@@ -65,6 +106,7 @@ fn run() -> Option<()> {
 fn main() -> u8 {
     if run().is_none() {
         eprintln!("Usage: evenstep [x y vx vy ticks]");
+        eprintln!("       evenstep gravity x y vx vy half_width half_height ay ticks [left bottom right top]...");
         return 2;
     }
     0

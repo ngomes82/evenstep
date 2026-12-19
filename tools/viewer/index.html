@@ -91,6 +91,19 @@
           <dt>Sensor pairs</dt><dd id="sensorCount">—</dd>
         </dl>
       </section>
+      <section id="jointPanel" hidden>
+        <h2>Joint inspector</h2>
+        <select id="joint" aria-label="Inspect joint"></select>
+        <dl>
+          <dt>Endpoints</dt><dd id="ends">—</dd>
+          <dt id="coordinateLabel">Position</dt><dd id="coordinate">—</dd>
+          <dt>Limits</dt><dd id="limits">—</dd>
+          <dt>Drive</dt><dd id="drive">—</dd>
+          <dt>Motor effort</dt><dd id="effort">—</dd>
+          <dt>Force on A</dt><dd id="reaction">—</dd>
+          <dt>Torque</dt><dd id="reactionTorque">—</dd>
+        </dl>
+      </section>
       <section>
         <h2>Body inspector</h2>
         <div class="selection">
@@ -107,12 +120,15 @@
           <dt>Shape</dt><dd id="shape">—</dd>
           <dt>Category / mask</dt><dd id="filter">—</dd>
           <dt>Island</dt><dd id="island">—</dd>
+          <dt>Locked axes</dt><dd id="locks">—</dd>
         </dl>
       </section>
       <section>
         <h2><svg><use href="#i-layers"/></svg>Display layers</h2>
         <div class="layers">
           <label>Grid<input type="checkbox" id="grid" checked></label>
+          <label>Joints and anchors<input type="checkbox" id="joints" checked></label>
+          <label>Limits and motors<input type="checkbox" id="drives" checked></label>
           <label>Body IDs<input type="checkbox" id="ids" checked></label>
           <label>Velocity vectors<input type="checkbox" id="vectors" checked></label>
           <label>Contact normals<input type="checkbox" id="normals" checked></label>

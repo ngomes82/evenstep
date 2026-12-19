@@ -9,6 +9,8 @@ use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
 use crate::friction::Friction;
 use crate::integrator::{Integrator, Rk4, TICK};
+use crate::joint::{self, Joint, JointDef, MotionLocks, Motor};
+use crate::joint_solver;
 use crate::obb;
 use crate::query::{CastHit, Query, QueryBox, QueryFilter, QueryTarget};
 use crate::rigid;
@@ -46,6 +48,8 @@ pub struct IndexedWorld<B: BroadPhase> {
     states: Vec<Control>,
     contacts: Vec<Contact>,
     colliders: Colliders,
+    joints: Vec<Joint>,
+    substeps: u32,
     tracker: Tracker,
     gravity: i32,
     settings: Settings,
@@ -66,7 +70,7 @@ impl IndexedWorld<DynamicTree> {
             return None;
         }
         Self::build(bodies, Vec::new(), solids, gravity, settings, Index::new(DynamicTree::new()),
-                    Colliders::new(0, 0))
+                    Colliders::new(0, 0), Vec::new())
     }
 
     pub fn new_rigid(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
@@ -94,9 +98,16 @@ impl<B: BroadPhase> IndexedWorld<B> {
         Self::rigid_with_colliders(bodies, spins, solids, gravity, settings, backend, colliders)
     }
 
-    pub fn rigid_with_colliders(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+    pub fn rigid_with_colliders(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
                                 gravity: i32, settings: Settings, backend: B,
                                 colliders: Colliders) -> Option<Self> {
+        Self::rigid_with_joints(bodies, spins, solids, gravity, settings, backend, colliders, Vec::new())
+    }
+
+    /// Bind local frames and exclusions before validating the initial pose.
+    pub fn rigid_with_joints(mut bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+                             gravity: i32, settings: Settings, backend: B,
+                             mut colliders: Colliders, definitions: Vec<JointDef>) -> Option<Self> {
         if bodies.len() != colliders.bodies.len() || solids.len() != colliders.walls.len()
             || spins.len() != bodies.len() { return None; }
         for (id, spin) in spins.iter_mut().enumerate() {
@@ -104,16 +115,21 @@ impl<B: BroadPhase> IndexedWorld<B> {
             if !collider.valid(bodies.get(id)?.half_size) { return None; }
             spin.rounded = collider.is_circle() || collider.is_capsule();
             spin.angle = rotation::wrap(spin.angle as i64);
+            spin.phase = spin.angle as i128;
+            spin.locks.enforce(bodies.get_mut(id)?, &mut spin.omega);
         }
+        let mut joints = Vec::new();
+        for def in definitions { joints.push(Joint::bind(def, spins.as_slice())?); }
+        joint::link(joints.as_slice(), spins.as_mut_slice(), &mut colliders);
         let mut index = Index::new(backend);
         if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice(), &mut index, &colliders) {
             return None;
         }
-        Self::build(bodies, spins, solids, gravity, settings, index, colliders)
+        Self::build(bodies, spins, solids, gravity, settings, index, colliders, joints)
     }
 
     fn build(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>, gravity: i32,
-             settings: Settings, index: Index<B>, colliders: Colliders) -> Option<Self> {
+             settings: Settings, index: Index<B>, colliders: Colliders, joints: Vec<Joint>) -> Option<Self> {
         if settings.iterations == 0 || settings.sleep_ticks == 0 || settings.sleep_speed < 0
             || settings.bounce_threshold < 0
         {
@@ -135,6 +151,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         let mut world = Self {
             index, bodies, spins, solids, body_friction, solid_friction, states,
             colliders, tracker: Tracker::new(),
+            joints, substeps: 0,
             contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
@@ -167,7 +184,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     fn install(&mut self, next: Vec<Contact>) {
         self.contacts = next;
         self.mix_friction(false);
-        contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice());
+        contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice(), self.joints.as_slice());
         // A newly touching awake box and a sleeping tower must already
         // share one activation state before the next constraint pass.
         let mut changed = Vec::new();
@@ -217,6 +234,112 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.contacts.as_slice()
     }
 
+    pub fn joint_slots(&self) -> usize { self.joints.len() }
+
+    pub fn joint(&self, id: usize) -> Option<&Joint> {
+        let j = self.joints.get(id)?;
+        if j.live { Some(j) } else { None }
+    }
+
+    pub fn joint_geometry(&self, id: usize) -> Option<joint_solver::Geometry> {
+        Some(joint_solver::geometry(self.joint(id)?, self.bodies.as_slice(), self.spins.as_slice()))
+    }
+
+    pub fn substeps(&self) -> u32 {
+        if self.substeps > 0 { return self.substeps; }
+        for j in self.joints.iter() {
+            if j.live { return 4; }
+        }
+        1
+    }
+
+    pub fn set_substeps(&mut self, count: u32) -> Option<()> {
+        if self.spins.is_empty() || count == 0 || count > 32 { return None; }
+        if self.substeps() != count {
+            for c in self.contacts.iter_mut() { c.clear(); }
+            for j in self.joints.iter_mut() { j.clear(); }
+        }
+        self.substeps = count;
+        Some(())
+    }
+
+    pub fn set_locks(&mut self, id: usize, locks: MotionLocks) -> Option<()> {
+        self.spin(id)?;
+        self.invalidate(id)?;
+        let s = self.spins.get_mut(id)?;
+        s.locks = locks;
+        s.locks.enforce(self.bodies.get_mut(id)?, &mut s.omega);
+        if s.locks.rotation { s.torque = 0; }
+        Some(())
+    }
+
+    fn relink(&mut self) {
+        joint::link(self.joints.as_slice(), self.spins.as_mut_slice(), &mut self.colliders);
+        self.tracker.edit();
+        self.refresh();
+    }
+
+    pub fn add_joint(&mut self, def: JointDef) -> Option<usize> {
+        self.spin(def.a)?;
+        if let Some(b) = def.b { self.spin(b)?; }
+        let j = Joint::bind(def, self.spins.as_slice())?;
+        self.invalidate(j.def.a)?;
+        if let Some(b) = j.def.b { self.invalidate(b)?; }
+        let id = self.joints.len();
+        self.joints.push(j);
+        self.relink();
+        Some(id)
+    }
+
+    pub fn remove_joint(&mut self, id: usize) -> Option<()> {
+        let a = self.joint(id)?.def.a;
+        self.invalidate(a)?;
+        self.joints.get_mut(id)?.live = false;
+        self.relink();
+        Some(())
+    }
+
+    pub fn set_motor(&mut self, id: usize, motor: Motor) -> Option<()> {
+        let j = self.joint(id)?;
+        if !motor.valid(j.def.kind) { return None; }
+        let a = j.def.a;
+        self.wake(a)?;
+        let joint = self.joints.get_mut(id)?;
+        joint.def.motor = motor;
+        *joint.cache.get_mut(2)? = 0;
+        Some(())
+    }
+
+    pub fn set_joint_limits(&mut self, id: usize, limits: Option<(i32, i32)>) -> Option<()> {
+        let j = self.joint(id)?;
+        if !j.def.valid_limits(limits) { return None; }
+        let a = j.def.a;
+        self.invalidate(a)?;
+        self.joints.get_mut(id)?.def.limits = limits;
+        Some(())
+    }
+
+    pub fn set_joint_length(&mut self, id: usize, length: i32) -> Option<()> {
+        let j = self.joint(id)?;
+        if length <= 0 || (j.def.kind != joint::DISTANCE && j.def.kind != joint::ROPE
+            && j.def.kind != joint::SPRING) { return None; }
+        let a = j.def.a;
+        self.invalidate(a)?;
+        self.joints.get_mut(id)?.def.length = length;
+        Some(())
+    }
+
+    pub fn set_spring(&mut self, id: usize, hertz: i32, damping: i32) -> Option<()> {
+        let j = self.joint(id)?;
+        if j.def.kind != joint::SPRING || hertz <= 0 || damping < 0 { return None; }
+        let a = j.def.a;
+        self.invalidate(a)?;
+        let d = &mut self.joints.get_mut(id)?.def;
+        d.hertz = hertz;
+        d.damping = damping;
+        Some(())
+    }
+
     /// Includes sensors. Only physical pairs appear in contacts().
     pub fn contact_pairs(&self) -> &[ContactPair] { self.tracker.pairs.as_slice() }
 
@@ -245,7 +368,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 else { obb::moving(self.bodies.get(id)?, self.spins.get(id)?) };
             let area = obb::bounds(&shape);
             for slot in self.index.spatial(false, area, (0, 0), self.bodies.len(), false).iter() {
-                if !wall && *slot == id { continue; }
+                if !wall && (*slot == id || self.colliders.excluded(id, *slot)) { continue; }
                 let peer = self.colliders.filter(false, *slot);
                 if !old.blocks(peer) && filter.blocks(peer)
                     && obb::overlaps(&shape, &obb::moving(self.bodies.get(*slot)?, self.spins.get(*slot)?)) {
@@ -474,6 +597,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         let dy = (y as i128).saturating_mul(65536).checked_div(mass)?;
         body.velocity.0 = dynamics::velocity((body.velocity.0 as i128).saturating_add(dx), 1);
         body.velocity.1 = dynamics::velocity((body.velocity.1 as i128).saturating_add(dy), 1);
+        if let Some(s) = self.spins.get_mut(id) { s.locks.enforce(body, &mut s.omega); }
         Some(())
     }
 
@@ -499,8 +623,12 @@ impl<B: BroadPhase> IndexedWorld<B> {
     /// Validate the rotated pose before changing the world or waking anyone.
     pub fn set_rotation(&mut self, id: usize, angle: i32, omega: i32) -> Option<()> {
         let mut next = Spin::new(angle, omega);
-        next.rounded = self.spin(id)?.rounded;
-        next.torque = self.spin(id)?.torque;
+        let old = self.spin(id)?;
+        next.rounded = old.rounded;
+        next.jointed = old.jointed;
+        next.torque = old.torque;
+        next.locks = MotionLocks::new(old.locks.x, old.locks.y, old.locks.rotation);
+        if next.locks.rotation { next.omega = 0; }
         if !obb::valid_edit(id, self.bodies.get(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
                             self.solids.as_slice(), &mut self.index, &self.colliders) {
             return None;
@@ -517,6 +645,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
     fn invalidate(&mut self, id: usize) -> Option<()> {
         self.wake(id)?;
         let island = self.states.get(id)?.island;
+        for j in self.joints.iter_mut() {
+            if j.live && self.states.get(j.def.a)?.island == island { j.clear(); }
+        }
         for c in self.contacts.iter_mut() {
             if self.states.get(c.a)?.island == island {
                 c.clear();
@@ -529,6 +660,11 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.invalidate(id)?;
         self.tracker.edit();
         self.states.get_mut(id)?.live = false;
+        for j in self.joints.iter_mut() {
+            let peer = if let Some(b) = j.def.b { b == id } else { false };
+            if j.def.a == id || peer { j.live = false; }
+        }
+        joint::link(self.joints.as_slice(), self.spins.as_mut_slice(), &mut self.colliders);
         if !self.spins.is_empty() { self.index.remove(false, id); }
         self.refresh();
         Some(())
@@ -588,6 +724,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.invalidate(id)?;
         self.tracker.edit();
         *self.bodies.get_mut(id)? = body;
+        if let Some(s) = self.spins.get_mut(id) {
+            s.locks.enforce(self.bodies.get_mut(id)?, &mut s.omega);
+        }
         self.refresh();
         self.invalidate(id)
     }
@@ -598,6 +737,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.tracker.step();
+        for j in self.joints.iter_mut() { j.reset(); }
         self.last_active = 0;
         self.ccd_stats = CcdStats::empty();
         self.index.stats = BroadPhaseStats::empty();
@@ -652,18 +792,45 @@ impl<B: BroadPhase> IndexedWorld<B> {
             state.frozen = false;
             state.ccd_events = 0;
         }
+        let count = self.substeps() as i64;
+        let mut start = 0i64;
+        for i in 1..=count {
+            let end = TICK.saturating_mul(i).checked_div(count).expect("positive substeps");
+            flights.restart();
+            self.substep(integrator, &mut flights, end.saturating_sub(start), TICK.saturating_sub(end));
+            start = end;
+        }
+        for s in self.states.iter() {
+            if s.live && s.frozen {
+                self.ccd_stats.limited_bodies = self.ccd_stats.limited_bodies.saturating_add(1);
+            }
+        }
+        for spin in self.spins.iter_mut() { spin.torque = 0; }
+        let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+        joint::support(self.joints.as_slice(), self.spins.as_slice(), self.states.as_mut_slice());
+        for j in self.joints.iter() {
+            if !j.live { continue; }
+            let motor = &j.def.motor;
+            if (motor.mode == 1 && motor.target != 0 && motor.maximum > 0)
+                || (motor.mode == 3 && motor.target != 0) {
+                self.states.get_mut(j.def.a).expect("motor body").disturbed = true;
+            }
+        }
+    }
+
+    fn substep<I: Integrator>(&mut self, integrator: &I, flights: &mut rigid::Flights,
+                              mut remaining: i64, later: i64) {
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
-        let mut remaining = TICK;
         // Each pass either consumes time or freezes the unresolved pair's
         // islands. A stopped island never re-enters this tick's active set.
         while remaining > 0 {
             let (hit, shapes) = rigid::advance(
                 self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
-                self.solids.as_slice(), self.contacts.as_mut_slice(), &mut flights,
+                self.solids.as_slice(), self.contacts.as_mut_slice(), flights,
                 self.gravity, remaining, integrator, iterations, threshold,
                 &self.ccd_limits, &mut self.ccd_stats, &mut self.index, &self.colliders,
-                &mut self.tracker,
+                &mut self.tracker, self.joints.as_mut_slice(),
             );
             remaining = remaining.saturating_sub(hit.time);
             // Build all simultaneous contacts at the swept pose, before
@@ -675,28 +842,19 @@ impl<B: BroadPhase> IndexedWorld<B> {
             ccd::propagate(self.states.as_mut_slice());
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),
-                                iterations, threshold, false, None, None);
-            ccd::charge(&hit, self.states.as_mut_slice(), remaining,
+                                iterations, threshold, false, None, None, self.joints.as_mut_slice(), 0);
+            ccd::charge(&hit, self.states.as_mut_slice(), remaining.saturating_add(later),
                         &self.ccd_limits, &mut self.ccd_stats);
-        }
-        for s in self.states.iter() {
-            if s.live && s.frozen {
-                self.ccd_stats.limited_bodies = self.ccd_stats.limited_bodies.saturating_add(1);
-            }
         }
         // Reconcile the final quantized pose with the contact cache.
         self.refresh();
         for _ in 0..iterations {
-            if !rigid_solver::separate(self.bodies.as_mut_slice(), self.states.as_slice(),
+            if !rigid_solver::separate(self.bodies.as_mut_slice(), self.spins.as_slice(), self.states.as_slice(),
                                        self.contacts.as_slice()) {
                 break;
             }
             self.refresh();
         }
-        for spin in self.spins.iter_mut() {
-            spin.torque = 0;
-        }
-        let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
     }
 
     fn moved(&self, previous: &[(i32, i32)], vertical: bool) -> bool {

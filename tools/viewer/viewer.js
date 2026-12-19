@@ -8,6 +8,7 @@ const text = (id, value) => {
 const rate = 60;
 const history = new Map();
 let meta, view, preview, selected = 0, follow = false, capacity;
+let selectedJoint = 0;
 let tick = 0, newest = -1, oldest = 0, done = false, failure = null;
 let playing = true, dirty = true, pendingStep = false, previousTime = 0, carry = 0;
 
@@ -25,9 +26,16 @@ function decode(frame) {
     const [, , , , w, h, m] = meta.bodies[id];
     return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
             a: a / ONE, spin: spin / ONE, w: w / ONE, h: h / ONE, mass: m / ONE,
-            shape: meta.shapes[id], filter: meta.filters[id], island, quiet, sleep, frozen: frozen.has(id)};
+            shape: meta.shapes[id], filter: meta.filters[id], locks: meta.locks[id],
+            island, quiet, sleep, frozen: frozen.has(id)};
   });
   frame.byId = new Map(frame.bodies.map(b => [b.id, b]));
+  frame.joints = frame.J.map(([id, ...row]) => {
+    const [ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort] = row.map(v => v / ONE);
+    return {...meta.joints[id], id, ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort};
+  });
+  const joints = new Map(frame.joints.map(j => [j.id, j]));
+  delete frame.J;
   frame.gravity = meta.gravity / ONE;
   frame.wallFilters = meta.wallFilters;
   frame.activity = [];
@@ -36,6 +44,16 @@ function decode(frame) {
     if (t > frame.tick) break;
     if (t === frame.tick) frame.activity.push(action === 'gravity' ? 'Gravity changed' : action + ' ' + id);
     if (action === 'gravity') frame.gravity = id / ONE;
+    if (action === 'lock' && frame.byId.has(id)) frame.byId.get(id).locks = args[0];
+    const j = joints.get(id);
+    if (j) {
+      if (['servo', 'motor', 'drive'].includes(action)) j.motor = [action, ...args];
+      if (action === 'stop') j.motor = null;
+      if (action === 'limits') j.limits = args;
+      if (action === 'unlimit') j.limits = null;
+      if (action === 'length') j.params = [args[0], ...j.params.slice(1)];
+      if (action === 'tune') j.params = [j.params[0], ...args];
+    }
     if (action === 'material' && frame.byId.has(id)) frame.byId.get(id).mass = args[0] / ONE;
     if (action === 'filter' && frame.byId.has(id)) frame.byId.get(id).filter = args;
     if (action === 'wall-filter') {
@@ -54,7 +72,41 @@ function decode(frame) {
 
 function current() { return history.get(tick) || preview; }
 
+function inspectJoint(frame) {
+  const list = frame.joints;
+  const steps = meta.substeps ?? (list.length || (frame === preview && meta.joints.length) ? 4 : 1);
+  text('description', [meta.mode.toUpperCase(), meta.method.toUpperCase(), '60 Hz',
+    ...(steps > 1 ? [steps + ' substeps'] : [])].join(' · '));
+  el('jointPanel').hidden = !list.length;
+  if (!list.length) return;
+  const menu = el('joint');
+  const j = list.find(item => item.id === selectedJoint) || list[0];
+  selectedJoint = j.id;
+  if (menu.options.length !== list.length || menu.value !== String(j.id)) {
+    menu.replaceChildren(...list.map(item => new Option('Joint ' + item.id + ' · ' + item.kind, item.id)));
+    menu.value = String(j.id);
+  }
+  const angular = j.kind === 'revolute' || j.kind === 'weld';
+  const measure = n => angular ? (n * 180 / Math.PI).toFixed(1) + '°' : n.toFixed(3) + ' u';
+  text('ends', j.a + ' ↔ ' + (j.b < 0 ? 'World' : j.b));
+  text('coordinateLabel', angular ? 'Angle' : j.kind === 'prismatic' ? 'Travel' : 'Length');
+  text('coordinate', measure(j.q));
+  text('limits', j.limits ? j.limits.map(v => measure(v / ONE)).join(' … ') :
+    ['rope', 'spring', 'distance'].includes(j.kind) ? measure(j.params[0] / ONE) : '—');
+  let drive = j.kind === 'spring' ? (j.params[1] / ONE).toFixed(2) + ' Hz' : 'Off';
+  if (j.motor) {
+    const [mode, value] = j.motor;
+    drive = mode === 'drive' ? 'Effort ' + (value / ONE).toFixed(2) :
+      (mode === 'servo' ? 'Servo ' : 'Speed ') + measure(value / ONE) + (mode === 'motor' ? '/s' : '');
+  }
+  text('drive', drive);
+  text('effort', j.motor ? j.effort.toFixed(3) : '—');
+  text('reaction', j.fx.toFixed(2) + ', ' + j.fy.toFixed(2));
+  text('reactionTorque', j.torque.toFixed(3));
+}
+
 function updateInspector(frame) {
+  inspectJoint(frame);
   const bodies = frame.bodies;
   text('bodyCount', bodies.length);
   text('awakeCount', bodies.reduce((n, b) => n + !b.sleep, 0));
@@ -97,13 +149,14 @@ function updateInspector(frame) {
   text('shape', body ? body.shape + (body.filter[3] ? ' · sensor' : '') : '—');
   text('filter', body ? body.filter[0] + ' / ' + body.filter[1] : '—');
   text('island', body && frame !== preview ? body.island : '—');
+  text('locks', body ? ['X', 'Y', 'Rotation'].filter((_, i) => body.locks & (1 << i)).join(', ') || 'None' : '—');
   el('warning').hidden = !frame.limited;
 }
 
 function render() {
   const frame = current();
   updateInspector(frame);
-  view.draw(frame, history, selected, follow);
+  view.draw(frame, history, selected, follow, selectedJoint);
   text('elapsed', time(tick));
   text('tick', tick.toLocaleString('en-US'));
   const seek = el('seek');
@@ -233,6 +286,7 @@ function controls() {
   el('first').onclick = () => seekTo(oldest);
   el('seek').oninput = event => seekTo(Number(event.target.value));
   el('body').onchange = event => { selected = Number(event.target.value); dirty = true; };
+  el('joint').onchange = event => { selectedJoint = Number(event.target.value); dirty = true; };
   el('follow').onclick = () => setFollow(!follow);
   el('fit').onclick = fit;
   for (const input of document.querySelectorAll('.layers input')) input.onchange = () => { dirty = true; };
@@ -273,9 +327,11 @@ function controls() {
   };
   canvas.onpointerup = e => {
     if (press && !press.moved) {
+      const joint = view.pickJoint(current(), e.offsetX, e.offsetY);
       const id = view.pick(current(), e.offsetX, e.offsetY);
-      if (id !== null) {
-        selected = id;
+      if (joint !== null || id !== null) {
+        if (joint !== null) selectedJoint = joint;
+        if (id !== null) selected = id;
         if (compact.matches) panel(true);
         dirty = true;
       }
@@ -302,13 +358,12 @@ async function main() {
   document.title = meta.title + ' · Evenstep';
   text('title', meta.title);
   text('source', meta.source);
-  text('description', [meta.mode.toUpperCase(), meta.method.toUpperCase(), '60 Hz'].join('  ·  '));
   text('total', '/ ' + meta.ticks.toLocaleString('en-US'));
   text('duration', time(meta.ticks));
-  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / meta.bodies.length)));
+  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / (meta.bodies.length + meta.joints.length))));
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
-  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [],
+  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [],
     B: meta.bodies.map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
     R: meta.bodies.map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);

@@ -45,6 +45,7 @@ pub(crate) type Pose = (i128, i128, i128);
 #[derive(Drop)]
 pub(crate) struct Path {
     start: Pose,
+    turns: i128,
     delta: Pose,
     curve: Pose,
     pub elapsed: i64,
@@ -92,6 +93,7 @@ impl Path {
         let round = if s.rounded { wide(b.half_size.1) } else { 0 };
         Self {
             start: (x, y, angle),
+            turns: s.phase.saturating_sub(s.angle as i128),
             delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
                     (slope.2 as i128).saturating_mul(duration as i128)),
             curve: (curvature(slope.0, first.0, duration), curvature(slope.1, first.1, duration),
@@ -105,7 +107,7 @@ impl Path {
     fn wall(s: &Aabb, duration: i64) -> Self {
         let r = obb::fixed(s);
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
-               elapsed: 0, w: r.w, h: r.h, round: 0, duration }
+               elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration }
     }
 
     fn pose(&self, t: i64) -> Pose {
@@ -145,6 +147,7 @@ impl Path {
         let angle = nearest(p.2);
         b.position = (x, y);
         s.angle = rotation::wrap(angle as i64);
+        s.phase = self.turns.saturating_add(angle as i128);
         *carry = (p.0.saturating_sub(wide(x)), p.1.saturating_sub(wide(y)),
                   p.2.saturating_sub(wide(angle)));
     }
@@ -376,6 +379,7 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
 fn physical(colliders: &Colliders, sensors: &mut Vec<ContactPair>,
             a: usize, wall: bool, b: usize) -> bool {
     let owner = colliders.filter(false, a);
+    if !wall && colliders.excluded(a, b) { return false; }
     let peer = colliders.filter(wall, b);
     if !owner.allows(peer) { return false; }
     if !owner.sensor && !peer.sensor { return true; }

@@ -2,7 +2,12 @@
 
 use crate::queries;
 use evenstep::integrator::SemiImplicitEuler;
-use evenstep::{Body, BroadPhase, CollisionFilter, Friction, IndexedWorld, rotation};
+use evenstep::{Body, BroadPhase, CollisionFilter, Friction, IndexedWorld, MotionLocks, Motor, rotation};
+
+pub fn locks(bits: i32) -> Option<MotionLocks> {
+    if bits < 0 || bits > 7 { return None; }
+    Some(MotionLocks::new((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0))
+}
 
 #[derive(Drop)]
 pub struct Event {
@@ -18,6 +23,18 @@ pub struct Event {
 fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()> {
     let action = event.action.as_str();
     let id = event.id;
+    if action == "lock" { return world.set_locks(id, locks(event.x)?); }
+    if action == "remove-joint" { return world.remove_joint(id); }
+    if action == "limits" { return world.set_joint_limits(id, Some((event.x, event.y))); }
+    if action == "unlimit" { return world.set_joint_limits(id, None); }
+    if action == "length" { return world.set_joint_length(id, event.x); }
+    if action == "tune" { return world.set_spring(id, event.x, event.y); }
+    if action == "motor" { return world.set_motor(id, Motor::speed(event.x, event.y)); }
+    if action == "drive" { return world.set_motor(id, Motor::drive(event.x)); }
+    if action == "stop" { return world.set_motor(id, Motor::off()); }
+    if action == "servo" {
+        return world.set_motor(id, Motor::servo(event.x, event.y, event.offset.0, event.offset.1));
+    }
     if let Some(f) = event.filter.as_ref() {
         return world.set_filter(action == "wall-filter", id, CollisionFilter {
             category: f.category, mask: f.mask, group: f.group, sensor: f.sensor,
@@ -101,6 +118,14 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
             if let Some(spin) = world.spin(id) {
                 println!("R,{},{},{},{},{}", tick, id, spin.angle, spin.omega, rotation::shape_inertia(b, spin));
             }
+        }
+    }
+    for id in 0..world.joint_slots() {
+        if let Some(j) = world.joint(id) {
+            let g = world.joint_geometry(id).expect("live joint");
+            let (fx, fy, torque, motor) = j.reaction();
+            println!("J,{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, id, g.a.0, g.a.1,
+                     g.b.0, g.b.1, g.axis.0, g.axis.1, g.coordinate, g.frame_angle, fx, fy, torque, motor);
         }
     }
     if report_events {

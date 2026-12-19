@@ -1,0 +1,26 @@
+# Grab the last link with two scripted impulses.
+rigid --stats --events --substeps 8 --iterations 8 rk4 -642908 900 7
+0 221184 0 0 49152 9175 65536 0 102944 0
+0 139264 0 0 49152 9175 65536 0 102944 0
+0 57344 0 0 49152 9175 65536 0 102944 0
+0 -24576 0 0 49152 9175 65536 0 102944 0
+0 -106496 0 0 49152 9175 65536 0 102944 0
+0 -188416 0 0 49152 9175 65536 0 102944 0
+0 -270336 0 0 49152 9175 65536 0 102944 0
+-393216 -386662 393216 -360448
+shape 0 capsule
+shape 1 capsule
+shape 2 capsule
+shape 3 capsule
+shape 4 capsule
+shape 5 capsule
+shape 6 capsule
+joint revolute 0 -1 40960 0 0 262144
+joint revolute 1 0 40960 0 -40960 0
+joint revolute 2 1 40960 0 -40960 0
+joint revolute 3 2 40960 0 -40960 0
+joint revolute 4 3 40960 0 -40960 0
+joint revolute 5 4 40960 0 -40960 0
+joint revolute 6 5 40960 0 -40960 0
+at 45 impulse 6 589824 0
+at 300 impulse 6 -786432 0

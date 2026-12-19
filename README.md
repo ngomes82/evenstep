@@ -27,7 +27,130 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.5 · Collision filters, sensors, contact events and rounded bodies
+## v0.8.6 · Joints, motors and substepping
+
+Try the robotic arm. Two servos steer the shoulder and elbow while a weld
+holds the payload. Pause at tick 179, select joint 1 and step forward once
+to see the elbow target change.
+
+```sh
+python3 tools/viewer/serve.py --demo robotic-arm
+```
+
+The [seven joint demos](tools/viewer/README.md#joint-demos) also include
+two pendulums, a chain, a suspension bridge, a wheel and a piston.
+
+### Unified constraint solver
+
+The [rigid solver](engine/src/rigid_solver.rt) solves contacts, friction
+and [joint constraints](engine/src/joint_solver.rt) in the same iteration
+loop. It reuses accumulated impulses to start the next solve. Bodies linked
+by joints share sleep and wake islands with bodies in physical contact.
+
+Each replay tick still lasts 1/60 second. Two settings control the work
+inside a tick.
+
+| Rigid option | Default | What it changes |
+| --- | --- | --- |
+| `--substeps N` | 4 with any live joint, otherwise 1 | Split the whole world's tick into 1–32 shorter steps. Increase this first if a fast linkage drifts. |
+| `--iterations N` | 8 | Make more passes over the constraints at each solve. Increase this if a long chain stretches under load. Use a positive integer. |
+
+An explicit substep count stays in effect after the last joint is removed.
+Motor force and torque limits scale with substep duration. Extra collision
+passes within a substep do not grant another motor impulse budget. Scheduled
+edits, sleep counters and replay frames still use whole ticks.
+
+### Define a joint
+
+This beam starts at (1, 0) with its left end pinned to the origin.
+The servo aims for +1 radian, then switches to −1 radian at tick 120.
+The stops allow a quarter turn in either direction.
+
+```sh
+python3 tools/viewer/serve.py -- rigid --substeps 4 --iterations 8 0 240 1 \
+  65536 0 0 0 65536 8192 65536 0 0 0 \
+  joint revolute 0 -1 -65536 0 0 0 \
+  limits 0 -102944 102944 \
+  servo 0 65536 655360 131072 65536 \
+  at 120 servo 0 -65536 655360 131072 65536
+```
+
+Use `joint KIND A B ax ay bx by [parameters...]` after the bodies and walls.
+Anchors are offsets from each body's center in its local frame. Use `B = -1`
+to interpret `(bx, by)` as a fixed world point. Joint IDs start at zero in
+definition order and stay stable after removals.
+
+| Kind | Extra parameters | Behavior |
+| --- | --- | --- |
+| `distance` | `length` | Holds the anchors a fixed distance apart. |
+| `rope` | `length` | Limits maximum separation and lets the rope go slack. |
+| `spring` | `length hertz damping` | Pulls or pushes toward a rest length with damping. |
+| `revolute` | None | Keeps the anchors together and allows relative rotation. |
+| `prismatic` | `axis_angle` | Slides along an axis in B's frame while preserving the initial relative angle. Zero selects B's positive X axis. |
+| `weld` | None | Holds the anchors together and preserves the initial relative angle. |
+
+Connected bodies skip collision with each other by default. Add
+`collide J 1` after the definition to allow normal collision filtering.
+If several joints connect the same pair, each must allow collision.
+Removing a body also removes all its joints.
+
+### Motors, servos and limits
+
+Revolute and prismatic joints measure A relative to B. A hinge measures
+rotation from the initial relative angle and tracks complete turns. A slider
+measures the signed projection of anchor A minus anchor B onto its axis.
+The drive uses radians and torque for a hinge, or distance and force for a
+slider. Speeds are per second.
+
+| Setting | Effect |
+| --- | --- |
+| `limits J low high` | Set lower and upper stops with `low ≤ high`. |
+| `motor J speed maximum` | Track a speed up to the effort cap. A zero speed applies a brake. |
+| `servo J target maximum hertz damping` | Track an angle or travel target up to the effort cap. |
+| `drive J effort` | Apply a constant signed torque or force. |
+
+Place settings after joint `J` or prefix them with `at T` to change them
+during a replay. The latest drive replaces the previous mode. Use
+`at T stop J` to switch the drive off and let the joint coast.
+
+Physical values use Q16.16, including frequency and damping ratio.
+Lengths and frequencies must be positive. Effort caps and damping ratios
+must be nonnegative. The example above uses a torque cap of 10, a frequency
+of 2 Hz and a damping ratio of 1.
+
+### Lock individual axes
+
+`lock ID bits` freezes a body's motion along selected world axes. Add
+`1` for X, `2` for Y and `4` for rotation. For example, `lock 1 6` lets
+body 1 slide only along X. Use `7` to freeze all motion and `0` to unlock
+everything. Each edit replaces the entire mask. The solver zeros locked
+velocity components and accounts for the locks when distributing impulses.
+
+### Joints in Rattle
+
+For the beam above, add a [joint definition](engine/src/joint.rt) to a
+rigid world with body 0 already in place.
+
+```rust
+use evenstep::{JointDef, Motor, World, joint};
+
+fn pin_beam(world: &mut World) -> Option<usize> {
+    let mut hinge = JointDef::new(joint::REVOLUTE, 0, None, (-65536, 0), (0, 0));
+    hinge.limits = Some((-102944, 102944));
+    hinge.motor = Motor::servo(65536, 655360, 131072, 65536);
+    world.add_joint(hinge)
+}
+```
+
+Use [`World::rigid_with_joints`](engine/src/scene.rt) to supply joints
+before initial collision validation, for example when connected parts
+overlap. At runtime, use `set_motor`, `set_joint_limits`, `set_joint_length`,
+`set_spring` or `remove_joint`. Set a body's locks with
+`world.set_locks(id, MotionLocks::new(false, true, true))`.
+Read `world.joint_geometry(id)` for the current anchors and coordinate,
+and `world.joint(id)?.reaction()` for the last tick's average load.
+
+## Collision filters, sensors, contact events and rounded bodies
 
 Watch a disk cross a sensor and strike a vertical capsule off center.
 The [sensor gate scene](tools/viewer/sensor-gate.txt) uses the same
@@ -331,7 +454,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.5` produces the tag `v0.8.5`. Unchanged versions
+commit. For example, `0.8.6` produces the tag `v0.8.6`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -358,13 +481,19 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--events] [--broad-phase tree|exhaustive]
-  [--limits events intervals] [--friction static_mu dynamic_mu]
+rigid [--stats] [--events] [--substeps N] [--iterations N]
+  [--broad-phase tree|exhaustive] [--limits events intervals]
+  [--friction static_mu dynamic_mu]
   [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
   [shape ID box|circle|capsule]...
   [filter|wall-filter ID category mask group sensor]...
+  [lock ID bits]...
+  [joint KIND A B ax ay bx by parameters...]...
+  [collide J 0|1]...
+  [limits J low high]...
+  [motor J speed maximum | servo J target maximum hertz damping | drive J effort]...
   [at T action args...]...
   [query T filters... operation args...]...
 ```
@@ -376,7 +505,7 @@ integers, so `65536` means one unit.
 - Positions are centers, positive Y points up and `ay` is gravity.
   Velocities are per second. Half-sizes and mass must be positive.
   Colliding solids can start touching. Their interiors must be disjoint.
-  Sensors and filtered pairs may start overlapped.
+  Sensors, filtered pairs and pairs excluded by a joint may start overlapped.
 - Angles increase counterclockwise in radians. A quarter turn is `102944`
   and angles wrap at `411775`. Angular velocity `omega` is in radians per second.
 - Restitution runs from `0` to `65536` (elastic). Pairs use the lower value.
@@ -390,7 +519,7 @@ integers, so `65536` means one unit.
 
 ### Commands
 
-Body and wall IDs each start at zero in input order and survive removals.
+Body, wall and joint IDs each start at zero in input order and survive removals.
 List events in tick order starting at tick 1. Events on the same tick run
 in input order before integration.
 
@@ -406,10 +535,22 @@ in input order before integration.
 | `at T solid-friction ID static_mu dynamic_mu` | Set the wall's friction coefficients |
 | `at T filter ID category mask group sensor` | Replace a body's collision filter |
 | `at T wall-filter ID category mask group sensor` | Replace a wall's collision filter |
-| `at T wake ID` | Wake the whole contact island |
-| `at T remove ID` | Remove a body and wake its old island |
+| `at T lock ID bits` | Replace the body's [axis locks](#lock-individual-axes) |
+| `at T wake ID` | Wake the whole contact and joint island |
+| `at T remove ID` | Remove a body and its joints and wake its old island |
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
 | `at T gravity ay` | Change gravity and wake all bodies |
+
+Use a joint ID `J` for the following commands. The [drive and limit
+settings](#motors-servos-and-limits) also accept the `at T` prefix.
+
+| Command | Effect |
+| --- | --- |
+| `at T stop J` | Disable the motor, servo or constant drive |
+| `at T unlimit J` | Clear both hinge or slider stops |
+| `at T length J L` | Set a distance, rope maximum or spring rest length |
+| `at T tune J hertz damping` | Change a spring's frequency and damping ratio |
+| `at T remove-joint J` | Disconnect the joint and retain both bodies |
 
 ### Replay queries
 
@@ -441,6 +582,7 @@ awake bodies other than body 0 within two units of the origin at tick 12.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
+| `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
 | `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
 | `S` | with `--events`, tick, A, B, B is a wall (0/1) for each current sensor pair |
 | `Y` | with `--events`, tick and unresolved sensor sweep count, omitted when zero |
@@ -449,6 +591,12 @@ awake bodies other than body 0 within two units of the origin at tick 12.
 | `U` | tick, zero-based query index in input order, result count including zero for a miss |
 | `O` | tick, query index, wall flag (0/1), ID of overlapping target |
 | `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
+
+Each live joint emits a `J` row without extra flags. Anchors and axes are
+in world space. The coordinate is length, signed slider travel or unwrapped
+relative angle. For hinges and welds the frame angle is B's current angle
+plus the initial relative angle. The last four fields report the tick's
+average force on A, direct torque and signed motor effort in Q16.16.
 
 The `Q` work counters cover both sweeps and contact refreshes. They reset
 at the start of each step. Visits count tree nodes or exhaustive slots.
@@ -486,7 +634,7 @@ two contact points when parallel sides meet. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
 and solves both ends of a face together.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
-between impacts. For sustained sliding it uses the average of initial and
+between impacts. For sustained sliding without joints it uses the average of initial and
 solved speeds on constrained axes. If an impact shortens a sweep, the
 engine recomputes frictional loads for the elapsed time and updates
 the swept bounds for the next interval.
@@ -495,7 +643,10 @@ the swept bounds for the next interval.
 [`Integrator`](engine/src/integrator.rt) for linear and angular free motion.
 It receives position, speed, acceleration and duration in 2⁻³⁰ ticks and
 returns displacement per full tick and final speed. The solver scales
-displacement to the impact time and applies contact impulses.
+displacement to the impact time and applies contact impulses. For a body
+attached to a joint, the integrator updates velocity at the start of each
+substep. The solver then applies constraints and advances the body at the
+solved velocity until the next impact or substep boundary.
 
 ## v0.6 · Axis-aligned scenes and sleeping
 
@@ -574,6 +725,9 @@ and [continuous collision](tests/check_ccd.py) replays. The
 island limits, momentum, kinetic energy and seeded stress cases.
 The [friction checks](tests/check_friction.py) cover breakaway, stopping
 distance, material mixing, wake behavior and tangential impact response.
+The [joint checks](tests/check_joints.py) cover lock masks, drive limits,
+substep budgets, continuous hinge angles, sliders, ropes, springs and
+sleeping or removing connected bodies.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

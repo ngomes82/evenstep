@@ -29,12 +29,13 @@ impl CollisionFilter {
 pub struct Collider {
     pub filter: CollisionFilter,
     pub(crate) kind: u8,
+    pub(crate) excluded: Vec<usize>,
 }
 
 impl Collider {
-    pub fn rectangle() -> Self { Self { filter: CollisionFilter::standard(), kind: 0 } }
-    pub fn circle() -> Self { Self { filter: CollisionFilter::standard(), kind: 1 } }
-    pub fn capsule() -> Self { Self { filter: CollisionFilter::standard(), kind: 2 } }
+    pub fn rectangle() -> Self { Self { filter: CollisionFilter::standard(), kind: 0, excluded: Vec::new() } }
+    pub fn circle() -> Self { Self { filter: CollisionFilter::standard(), kind: 1, excluded: Vec::new() } }
+    pub fn capsule() -> Self { Self { filter: CollisionFilter::standard(), kind: 2, excluded: Vec::new() } }
 
     pub fn is_circle(&self) -> bool { self.kind == 1 }
     pub fn is_capsule(&self) -> bool { self.kind == 2 }
@@ -67,8 +68,16 @@ impl Colliders {
         else { &self.bodies.get(id).expect("body collider").filter }
     }
 
+    pub(crate) fn excluded(&self, a: usize, b: usize) -> bool {
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        for peer in self.bodies.get(hi).expect("collider").excluded.iter() {
+            if *peer == lo { return true; }
+        }
+        false
+    }
+
     pub(crate) fn blocks(&self, a: usize, wall: bool, b: usize) -> bool {
-        self.filter(false, a).blocks(self.filter(wall, b))
+        (wall || !self.excluded(a, b)) && self.filter(false, a).blocks(self.filter(wall, b))
     }
 }
 

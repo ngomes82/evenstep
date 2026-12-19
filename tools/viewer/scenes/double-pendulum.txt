@@ -1,0 +1,9 @@
+# Two five-unit rods released from different angles.
+rigid --stats --events --substeps 8 --iterations 6 rk4 -642908 900 2
+-196608 -262144 0 0 29491 29491 65536 0 0 0
+-393216 0 0 0 24904 24904 65536 0 0 0
+-655360 -747110 655360 -720896
+shape 0 circle
+shape 1 circle
+joint distance 0 -1 0 0 0 0 327680
+joint distance 1 0 0 0 0 0 327680

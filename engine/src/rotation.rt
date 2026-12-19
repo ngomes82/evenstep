@@ -2,6 +2,7 @@
 
 use crate::collision::Body;
 use crate::dynamics::velocity;
+use crate::joint::MotionLocks;
 use crate::motion::coordinate;
 
 pub const TURN: i64 = 411775;
@@ -14,11 +15,15 @@ pub struct Spin {
     pub omega: i32,
     pub(crate) torque: i128,
     pub(crate) rounded: bool,
+    pub locks: MotionLocks,
+    pub(crate) jointed: bool,
+    pub(crate) phase: i128,
 }
 
 impl Spin {
     pub fn new(angle: i32, omega: i32) -> Self {
-        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false }
+        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false,
+               locks: MotionLocks::new(false, false, false), jointed: false, phase: angle as i128 }
     }
 }
 
@@ -67,6 +72,7 @@ pub fn shape_inertia(body: &Body, spin: &Spin) -> i128 {
 }
 
 pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
+    if spin.locks.rotation { return 0; }
     velocity(spin.torque.saturating_mul(3).saturating_mul(ONE)
         .saturating_mul(ONE).saturating_mul(ONE), shape_moment(body, spin))
 }
@@ -74,6 +80,7 @@ pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
 // Both collision impulses and external impulses use this path. The input
 // angular impulse is a raw lever arm times raw mass times raw velocity.
 pub(crate) fn apply(body: &Body, spin: &mut Spin, angular_impulse: i128) {
+    if spin.locks.rotation { return; }
     let change = angular_impulse.saturating_mul(3).saturating_mul(ONE)
         .checked_div(shape_moment(body, spin)).expect("positive inertia");
     spin.omega = velocity((spin.omega as i128).saturating_add(change), 1);

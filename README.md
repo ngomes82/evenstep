@@ -9,6 +9,8 @@ against the same state at every tick.
 
 ## Watch a simulation
 
+![Evenstep’s tower demo at tick 216 with body 0 selected and contact normals visible](tools/viewer/example.png)
+
 Run the standalone [simulation viewer](tools/viewer/README.md) from the
 repository root in a terminal where Docker Compose works.
 
@@ -17,8 +19,11 @@ python3 tools/viewer/serve.py
 ```
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765/) to launch the tower demo.
+At tick 240 (4 seconds), the [demo script](tools/viewer/tower-strike.txt)
+gives body 0 an off-center kick that sends it back toward the tower.
 Press **Space** to pause, use **←** and **→** to step through a collision,
 and click a box to inspect it. Stop the viewer with **Ctrl+C**.
+
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 

@@ -4,6 +4,8 @@ Watch a running `rigid` or `scene` replay and inspect individual ticks. The
 viewer uses Python's standard library and a browser canvas. Evenstep computes
 all motion and collisions. The browser converts Q16.16 to display units.
 
+![Tower strike paused at tick 216. The inspector shows body 0 awake with zero velocity.](example.png)
+
 ## Run the tower demo
 
 From the repository root, use the same terminal you use for Docker Compose.
@@ -19,9 +21,28 @@ The initial layout stays visible while Bazel starts. Check the terminal for
 build output. Use `--port 8766` to change the port or `--open` to open a browser
 on the same host. **Ctrl+C** stops the server.
 
-The [tower scene](tower-strike.txt) has 14 moving bodies and three static
-walls. Watch body 0 hit the tower, then look for its second impulse at tick
-240. At normal speed, 600 ticks take ten seconds if the source keeps up.
+The [tower scene](tower-strike.txt) has 14 dynamic bodies and three static
+walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
+
+### Why body 0 launches at tick 240
+
+In the screenshot, body 0 has come to rest but is still dynamic. Four
+seconds into the demo, the replay applies this scripted impulse just
+before stepping tick 240.
+
+```text
+at 240 kick 0 1310720 2359296 0 49152
+```
+
+In world units, the impulse is (20, 36). Body 0 has mass 4, so the kick
+adds (5, 9) units per second to its velocity before gravity and collisions
+act. Applying it 0.75 units above the center of mass also adds clockwise spin.
+
+To watch the tower settle without the kick, copy `tower-strike.txt` to
+`tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
+and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
+
+## Controls
 
 | Control | Effect |
 | --- | --- |

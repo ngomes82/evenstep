@@ -1,0 +1,276 @@
+//! v0.5. Resolve impacts along the free-flight chord, X before Y.
+
+use crate::collision::{Aabb, Body};
+use crate::integrator::{Integrator, Rk4, TICK};
+use crate::motion::coordinate;
+use crate::world::{Axis, overlap, project};
+
+const ONE: i128 = 65536;
+
+#[derive(Drop)]
+struct Flight {
+    axis: Axis,
+    mass: i32,
+    restitution: i32,
+    position: i64,
+    origin: i32,
+    velocity: i32,
+    final_velocity: i32,
+    drift: i32,
+    duration: i64,
+    normal: i32,
+    fixed: bool,
+    hits_left: usize,
+}
+
+fn center(position: i64) -> i32 {
+    // Round to nearest raw unit, with ties toward positive infinity.
+    coordinate(position.saturating_add(TICK / 2).div_euclid(TICK))
+}
+
+// Keep the segment's initial state so an early impact can be integrated
+// at its own time, before applying the impulse and restarting the flight.
+fn predict<I: Integrator>(p: &mut Flight, integrator: &I, gravity: i32, remaining: i64) {
+    p.origin = center(p.position);
+    let (drift, speed) = integrator.integrate(p.origin, p.velocity, gravity, remaining);
+    p.drift = drift;
+    p.final_velocity = speed;
+    p.duration = remaining;
+}
+
+fn incoming<I: Integrator>(p: &Flight, integrator: &I, gravity: i32, remaining: i64) -> i32 {
+    if remaining == 0 {
+        return p.final_velocity;
+    }
+    let elapsed = p.duration.saturating_sub(remaining);
+    integrator.integrate(p.origin, p.velocity, gravity, elapsed).1
+}
+
+#[derive(Drop)]
+struct Hit {
+    delay: i64,
+    a: usize,
+    b: usize,
+}
+
+// Round the impact time down so a fast box cannot pass through a thin face.
+// The scan order breaks ties. Equal IDs denote a wall.
+fn schedule(best: &mut Hit, remaining: i64, gap: i64, closing: i64, a: usize, b: usize) {
+    if closing < 0 || gap > closing.saturating_mul(remaining) {
+        return;
+    }
+    let delay = if gap <= 0 { 0 } else { gap.checked_div(closing).expect("closing speed") };
+    if delay < best.delay {
+        *best = Hit { delay, a, b };
+    }
+}
+
+fn next_hit(paths: &[Flight], remaining: i64) -> Option<Hit> {
+    let mut best = Hit { delay: remaining.saturating_add(1), a: 0, b: 0 };
+    for (i, p) in paths.iter().enumerate() {
+        if p.drift > 0 || (p.drift == 0 && p.final_velocity > 0) {
+            let gap = p.axis.high.saturating_mul(TICK).saturating_sub(p.position);
+            schedule(&mut best, remaining, gap, p.drift as i64, i, i);
+        } else if p.drift < 0 || (p.drift == 0 && p.final_velocity < 0) {
+            let gap = p.position.saturating_sub(p.axis.low.saturating_mul(TICK));
+            schedule(&mut best, remaining, gap, 0i64 - p.drift as i64, i, i);
+        }
+    }
+    for (i, p) in paths.iter().enumerate() {
+        for (j, q) in paths.iter().take(i).enumerate() {
+            if !overlap(p.axis.cross, q.axis.cross) {
+                continue;
+            }
+            let (a, b, left, right) = if p.axis.start < q.axis.start {
+                (i, j, p, q)
+            } else {
+                (j, i, q, p)
+            };
+            let closing = left.drift as i64 - right.drift as i64;
+            if closing > 0 || (closing == 0 && left.final_velocity > right.final_velocity) {
+                let width = left.axis.half as i64 + right.axis.half as i64;
+                let gap = right.position.saturating_sub(left.position)
+                    .saturating_sub(width.saturating_mul(TICK));
+                schedule(&mut best, remaining, gap, closing, a, b);
+            }
+        }
+    }
+    if best.delay <= remaining { Some(best) } else { None }
+}
+
+fn velocity(numerator: i128, denominator: i128) -> i32 {
+    let v = numerator.checked_div(denominator).expect("positive total mass required");
+    if v < i32::MIN as i128 {
+        return i32::MIN;
+    }
+    if v > i32::MAX as i128 {
+        return i32::MAX;
+    }
+    v as i32
+}
+
+// Solve conservation of momentum and v_right' - v_left' = e * (u - v).
+// Widen before multiplying and round only the two final velocities.
+fn collide<I: Integrator>(left: &mut Flight, right: &mut Flight, integrator: &I,
+                          gravity: i32, remaining: i64) {
+    let e = if left.restitution < right.restitution {
+        left.restitution
+    } else {
+        right.restitution
+    };
+    // A settled body can support the next one in a stack.
+    if left.fixed {
+        rebound(right, 1, e, integrator, gravity, remaining);
+        return;
+    }
+    if right.fixed {
+        rebound(left, -1, e, integrator, gravity, remaining);
+        return;
+    }
+    let u = incoming(left, integrator, gravity, remaining) as i128;
+    let v = incoming(right, integrator, gravity, remaining) as i128;
+    let a = left.mass as i128;
+    let b = right.mass as i128;
+    let momentum = a.saturating_mul(u).saturating_add(b.saturating_mul(v)).saturating_mul(ONE);
+    let separating = if u > v { u.saturating_sub(v).saturating_mul(e as i128) } else { 0 };
+    let total = a.saturating_add(b).saturating_mul(ONE);
+    left.velocity = velocity(momentum.saturating_sub(b.saturating_mul(separating)), total);
+    right.velocity = velocity(momentum.saturating_add(a.saturating_mul(separating)), total);
+    left.normal = -1;
+    right.normal = 1;
+    predict(left, integrator, gravity, remaining);
+    predict(right, integrator, gravity, remaining);
+}
+
+fn settle(p: &mut Flight) {
+    p.velocity = 0;
+    p.final_velocity = 0;
+    p.drift = 0;
+    p.fixed = true;
+}
+
+fn rebound<I: Integrator>(p: &mut Flight, normal: i32, restitution: i32,
+                          integrator: &I, gravity: i32, remaining: i64) {
+    if p.fixed {
+        return;
+    }
+    p.normal = normal;
+    let speed = incoming(p, integrator, gravity, remaining) as i128;
+    p.velocity = velocity(0i128.saturating_sub(speed).saturating_mul(restitution as i128), ONE);
+    predict(p, integrator, gravity, remaining);
+    // A resting contact supports the body against inward acceleration.
+    if (normal < 0 && p.drift >= 0 && p.final_velocity >= 0)
+        || (normal > 0 && p.drift <= 0 && p.final_velocity <= 0)
+    {
+        settle(p);
+    }
+}
+
+// Two perfectly elastic contacts can alternate at the same instant. Keep
+// this bound local so a trapped body cannot stop unrelated bodies.
+fn count_hit(p: &mut Flight) {
+    if p.hits_left == 0 {
+        settle(p);
+    } else {
+        p.hits_left = p.hits_left.saturating_sub(1);
+    }
+}
+
+fn resolve<I: Integrator>(paths: &mut [Flight], hit: &Hit, integrator: &I,
+                          gravity: i32, remaining: i64) {
+    let (a, b) = (hit.a, hit.b);
+    if a == b {
+        let p = paths.get_mut(a).expect("missing wall path");
+        let upper = p.drift > 0 || (p.drift == 0 && p.final_velocity > 0);
+        let limit = if upper { p.axis.high } else { p.axis.low };
+        let normal = if upper { -1 } else { 1 };
+        let e = p.restitution;
+        p.position = limit.saturating_mul(TICK);
+        count_hit(p);
+        rebound(p, normal, e, integrator, gravity, remaining);
+        return;
+    }
+    let (i, j) = if a < b { (a, b) } else { (b, a) };
+    if j >= paths.len() {
+        panic!("impact index out of bounds");
+    }
+    let (before, after) = paths.split_at_mut(j);
+    let first = before.get_mut(i).expect("missing first impact path");
+    let second = after.first_mut().expect("missing second impact path");
+    count_hit(first);
+    count_hit(second);
+    if a < b {
+        collide(first, second, integrator, gravity, remaining);
+    } else {
+        collide(second, first, integrator, gravity, remaining);
+    }
+}
+
+fn sweep<I: Integrator>(paths: &mut [Flight], integrator: &I, gravity: i32) {
+    let mut remaining = TICK;
+    loop {
+        let hit = next_hit(paths, remaining);
+        let delay = match hit.as_ref() {
+            Some(event) => event.delay,
+            None => remaining,
+        };
+        for p in paths.iter_mut() {
+            p.position = p.position.saturating_add((p.drift as i64).saturating_mul(delay));
+        }
+        let Some(event) = hit else { return; };
+        remaining = remaining.saturating_sub(delay);
+        resolve(paths, &event, integrator, gravity, remaining);
+    }
+}
+
+fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I,
+                            vertical: bool, gravity: i32, normals: &mut [(i32, i32)]) {
+    let mut paths = Vec::new();
+    for body in bodies.iter() {
+        let axis = project(body, solids, vertical);
+        let mut path = Flight {
+            position: (axis.start as i64).saturating_mul(TICK),
+            origin: axis.start,
+            velocity: axis.speed,
+            axis,
+            mass: body.mass,
+            restitution: body.restitution,
+            duration: TICK,
+            drift: 0,
+            final_velocity: 0,
+            normal: 0,
+            fixed: false,
+            hits_left: 64,
+        };
+        predict(&mut path, integrator, gravity, TICK);
+        paths.push(path);
+    }
+    sweep(paths.as_mut_slice(), integrator, gravity);
+    for ((body, p), normal) in bodies.iter_mut().zip(paths.iter()).zip(normals.iter_mut()) {
+        if vertical {
+            body.position.1 = center(p.position);
+            body.velocity.1 = p.final_velocity;
+            normal.1 = p.normal;
+        } else {
+            body.position.0 = center(p.position);
+            body.velocity.0 = p.final_velocity;
+            normal.0 = p.normal;
+        }
+    }
+}
+
+/// Advance a validated scene, returning the last normal per body and axis.
+pub fn step_with<I: Integrator>(bodies: &mut [Body], gravity: i32, solids: &[Aabb],
+                               integrator: &I) -> Vec<(i32, i32)> {
+    let mut normals = Vec::new();
+    for _ in bodies.iter() {
+        normals.push((0, 0));
+    }
+    axis_step(bodies, solids, integrator, false, 0, normals.as_mut_slice());
+    axis_step(bodies, solids, integrator, true, gravity, normals.as_mut_slice());
+    normals
+}
+
+pub fn step(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32)> {
+    step_with(bodies, gravity, solids, &Rk4 {})
+}

@@ -8,9 +8,55 @@ an AI agent can make the simulation faster while preserving the exact state
 at every tick. The long-term test is to compare a scalar CPU implementation
 with SIMD, parallel CPU and GPU versions against the same specification.
 
+## v0.5 · Mass, restitution and RK4
+
+The [v0.5 solver](engine/src/dynamics.rt) uses RK4 by default. In this
+example a box hits a stationary box three times its mass halfway through
+the first tick. The first box rebounds at −240 and the second leaves at
++240 in raw velocity units.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep:evenstep -- simulate 0 1 2 \
+  0 0 480 0 1 1 65536 65536   6 0 0 0 1 1 196608 65536
+```
+
+Use `simulate [rk4|euler] ay ticks count`, one group of
+`x y vx vy half_width half_height mass restitution` per moving box,
+then optional `left bottom right top` groups for static rectangles.
+Body IDs and the CSV format match v0.4. The original `world` and
+`gravity` commands retain their semi-implicit Euler replay rules.
+
+- Mass is positive Q16.16. A mass of 65,536 represents one unit.
+  All masses experience the same gravitational acceleration.
+- Restitution ranges from 0 to 65,536. At zero, two bodies share a
+  normal velocity after impact. At 65,536 the impact is elastic.
+  Pairs use the lower value and static walls use the body's value.
+  Tangential velocity is unchanged. The solver truncates final impulse
+  velocities toward zero and saturates them to signed 32-bit range.
+- RK4 integrates constant gravity between contacts. For a full tick its
+  displacement is `v/60 + ay/7200`, truncated once. Collision detection
+  sweeps a straight segment along each axis, so impact times approximate
+  curved trajectories. The solver restarts integration after each hit.
+  A box that exceeds 64 hits on an axis stops on that axis for the rest
+  of the tick. This bounds repeated contacts in tight spaces.
+
+### Custom integration
+
+Call `world::step` for RK4 or pass an implementation of
+[`Integrator`](engine/src/integrator.rt) to `world::step_with`. The callback
+receives one axis's position, velocity, acceleration and the duration in
+units of 1/2³⁰ of a tick. It returns the average displacement per full tick
+and the final velocity. The solver scales displacement by the fraction of
+the tick and handles collisions. Keep the callback deterministic since a
+contact can require a second evaluation over a shorter interval.
+
+```rust
+let contacts = world::step_with(bodies, gravity, solids, &integrator::SemiImplicitEuler {});
+```
+
 ## v0.4 · Moving boxes
 
-The [world solver](engine/src/world.rt) handles collisions between moving
+The [v0.4 solver](engine/src/world.rt) handles collisions between moving
 boxes under shared gravity. In this three-box example the first box transfers
 its motion to the second, which hits the third during the same tick.
 
@@ -104,6 +150,8 @@ python3 -B tests/test_replay.py
 
 The [reference](tests/test_replay.py) uses closed-form arithmetic for constant
 motion and measures the distance to each obstacle for gravity replays.
+The [v0.5 fixtures](tests/dynamics_reference.py) use exact fractions and
+known impact times to check integration and collision response.
 Run the separate compiler check below to test the Rattle code itself.
 
 ## Build and check Rattle

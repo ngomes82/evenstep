@@ -1,7 +1,8 @@
-//! Equal-mass boxes. Resolve a whole axis at a time, in order of impact.
+//! Shared world geometry and the original equal-mass replay.
 
 use crate::collision::{self, Aabb, Body};
-use crate::motion::advance_axis;
+use crate::motion::{advance_axis, coordinate};
+pub use crate::dynamics::{step, step_with};
 
 #[total]
 fn span(center: i32, half: i32) -> (i64, i64) {
@@ -9,7 +10,7 @@ fn span(center: i32, half: i32) -> (i64, i64) {
 }
 
 #[total]
-fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+pub(crate) fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
@@ -35,15 +36,20 @@ pub fn valid_scene(bodies: &[Body], solids: &[Aabb]) -> bool {
     true
 }
 
-// At fraction t of the tick the center is end - (1 - t) * travel(speed).
-// Keep the endpoint wide until all impacts, including world limits, are resolved.
+/// Projected geometry is fixed throughout one axis sweep.
+#[derive(Drop)]
+pub(crate) struct Axis {
+    pub start: i32,
+    pub half: i32,
+    pub cross: (i64, i64),
+    pub low: i64,
+    pub high: i64,
+    pub speed: i32,
+}
+
 #[derive(Drop)]
 struct Path {
-    start: i32,
-    half: i32,
-    cross: (i64, i64),
-    low: i64,
-    high: i64,
+    axis: Axis,
     end: i64,
     speed: i32,
     normal: i32,
@@ -54,7 +60,7 @@ fn travel(speed: i32) -> i64 {
     (speed / 60) as i64
 }
 
-fn project(body: &Body, solids: &[Aabb], vertical: bool) -> Path {
+pub(crate) fn project(body: &Body, solids: &[Aabb], vertical: bool) -> Axis {
     let (x, y) = body.position;
     let (w, h) = body.half_size;
     let (start, half, speed, cross) = if vertical {
@@ -78,8 +84,15 @@ fn project(body: &Body, solids: &[Aabb], vertical: bool) -> Path {
             }
         }
     }
-    let end = (start as i64).saturating_add(travel(speed));
-    Path { start, half, cross, low, high, end, speed, normal: 0 }
+    Axis { start, half, cross, low, high, speed }
+}
+
+// v0.4 exchanges complete paths. Keep this exact for old replay files.
+fn legacy_path(body: &Body, solids: &[Aabb], vertical: bool) -> Path {
+    let axis = project(body, solids, vertical);
+    let speed = axis.speed;
+    let end = (axis.start as i64).saturating_add(travel(speed));
+    Path { axis, end, speed, normal: 0 }
 }
 
 // The first impact has the largest fraction of the tick remaining.
@@ -109,24 +122,24 @@ fn first_impact(paths: &[Path]) -> Option<(usize, usize)> {
     // Stable tie break: walls by ID, then pairs by larger ID and smaller ID.
     for (i, p) in paths.iter().enumerate() {
         if p.speed > 0 {
-            consider(&mut best, i, i, p.end.saturating_sub(p.high), travel(p.speed));
+            consider(&mut best, i, i, p.end.saturating_sub(p.axis.high), travel(p.speed));
         } else if p.speed < 0 {
             let distance = 0i64.saturating_sub(travel(p.speed));
-            consider(&mut best, i, i, p.low.saturating_sub(p.end), distance);
+            consider(&mut best, i, i, p.axis.low.saturating_sub(p.end), distance);
         }
     }
     for (i, p) in paths.iter().enumerate() {
         for (j, q) in paths.iter().take(i).enumerate() {
-            if !overlap(p.cross, q.cross) {
+            if !overlap(p.axis.cross, q.axis.cross) {
                 continue;
             }
-            let (a, b, left, right) = if p.start < q.start {
+            let (a, b, left, right) = if p.axis.start < q.axis.start {
                 (i, j, p, q)
             } else {
                 (j, i, q, p)
             };
             if left.speed > right.speed {
-                let width = left.half as i64 + right.half as i64;
+                let width = left.axis.half as i64 + right.axis.half as i64;
                 let excess = left.end.saturating_sub(right.end).saturating_add(width);
                 let closing = travel(left.speed).saturating_sub(travel(right.speed));
                 consider(&mut best, a, b, excess, closing);
@@ -139,7 +152,7 @@ fn first_impact(paths: &[Path]) -> Option<(usize, usize)> {
 // At contact the centers differ by exactly width. Exchange the remaining
 // paths with that offset, without rounding a time or position.
 fn exchange(left: &mut Path, right: &mut Path) {
-    let width = left.half as i64 + right.half as i64;
+    let width = left.axis.half as i64 + right.axis.half as i64;
     let end = left.end;
     let speed = left.speed;
     left.end = right.end.saturating_sub(width);
@@ -157,10 +170,10 @@ fn solve(paths: &mut [Path]) {
         if a == b {
             let p = paths.get_mut(a).expect("wall impact must identify a path");
             if p.speed > 0 {
-                p.end = p.high;
+                p.end = p.axis.high;
                 p.normal = -1;
             } else {
-                p.end = p.low;
+                p.end = p.axis.low;
                 p.normal = 1;
             }
             p.speed = 0;
@@ -182,26 +195,13 @@ fn solve(paths: &mut [Path]) {
     }
 }
 
-// Only narrow after all impacts have been resolved, at the Q16.16 limits.
-#[total]
-fn coordinate(end: i64) -> i32 {
-    if end < i32::MIN as i64 {
-        return i32::MIN;
-    }
-    if end > i32::MAX as i64 {
-        return i32::MAX;
-    }
-    end as i32
-}
-
-/// Advance a valid scene at 60 Hz. Slice order is the stable body ID.
-/// Each result records that body's last contact normal per axis this tick.
-pub fn step(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32)> {
+/// Replay v0.4 with semi-implicit Euler, equal masses and stopping walls.
+pub(crate) fn step_legacy(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32)> {
     let mut paths = Vec::new();
     let mut normals = Vec::new();
     for body in bodies.iter_mut() {
         body.velocity.1 = advance_axis(body.velocity.1, gravity);
-        paths.push(project(body, solids, false));
+        paths.push(legacy_path(body, solids, false));
     }
     solve(paths.as_mut_slice());
     for (body, path) in bodies.iter_mut().zip(paths.iter()) {
@@ -211,7 +211,7 @@ pub fn step(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32
     }
     paths.clear();
     for body in bodies.iter() {
-        paths.push(project(body, solids, true));
+        paths.push(legacy_path(body, solids, true));
     }
     solve(paths.as_mut_slice());
     for ((body, path), normal) in bodies.iter_mut().zip(paths.iter()).zip(normals.iter_mut()) {

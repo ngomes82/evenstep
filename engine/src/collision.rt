@@ -1,4 +1,4 @@
-//! Signed Q16.16, positive Y up. Static solids have no friction or bounce.
+//! Signed Q16.16, positive Y up. The original gravity replay uses stopping walls.
 
 use crate::motion::advance_axis;
 
@@ -14,6 +14,8 @@ pub struct Body {
     pub position: (i32, i32),
     pub velocity: (i32, i32),
     pub half_size: (i32, i32),
+    pub mass: i32,
+    pub restitution: i32,
 }
 
 /// Semi-implicit Euler. Update velocity before using it for displacement.
@@ -37,7 +39,7 @@ fn overlaps(center: i32, half: i32, span: (i32, i32)) -> bool {
 /// Check once when creating a scene. Touching faces are valid at tick zero.
 pub fn valid_scene(body: &Body, solids: &[Aabb]) -> bool {
     let (w, h) = body.half_size;
-    if w <= 0 || h <= 0 {
+    if w <= 0 || h <= 0 || body.mass <= 0 || body.restitution < 0 || body.restitution > 65536 {
         return false;
     }
     for solid in solids.iter() {

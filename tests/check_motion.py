@@ -3,17 +3,21 @@
 import subprocess
 import sys
 
+from dynamics_reference import scenarios
 from test_replay import MAX_I32, MIN_I32, fixed_trace, gravity_trace
 from world_reference import world_trace
 
 
+def compare_runs(launcher, prefix, case, expected):
+    for run in (1, 2):
+        actual = subprocess.check_output(["bash", launcher, *prefix, *map(str, case)])
+        if actual != expected:
+            raise SystemExit(f"Replay mismatch for {prefix} {case} on run {run}")
+
+
 def compare(launcher, prefix, cases, reference):
     for case in cases:
-        expected = reference(*case)
-        for run in (1, 2):
-            actual = subprocess.check_output(["bash", launcher, *prefix, *map(str, case)])
-            if actual != expected:
-                raise SystemExit(f"Replay mismatch for {prefix} {case} on run {run}")
+        compare_runs(launcher, prefix, case, reference(*case))
 
 
 def reject(launcher, mode, cases):
@@ -74,6 +78,9 @@ def check(launcher: str) -> None:
     compare(launcher, [], signed, fixed_trace)
     compare(launcher, ["gravity"], gravity, gravity_trace)
     compare(launcher, ["world"], worlds, world_trace)
+    simulations = list(scenarios())
+    for case, expected in simulations:
+        compare_runs(launcher, ["simulate"], case, expected)
 
     reject(launcher, "gravity", [
         (0, 0, 0, 0, 0, 1, 0, 1),                  # zero half-width
@@ -87,7 +94,14 @@ def check(launcher: str) -> None:
         (0, 1, 2, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1),
         (0, 1, 2, 0, 4, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, *floor),
     ])
-    total = len(signed) + len(gravity) + len(worlds)
+    reject(launcher, "simulate", [
+        (0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0),
+        (0, 1, 1, 0, 0, 0, 0, 1, 1, -1, 0),
+        (0, 1, 1, 0, 0, 0, 0, 1, 1, 1, -1),
+        (0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 65537),
+        ("unknown", 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 0),
+    ])
+    total = len(signed) + len(gravity) + len(worlds) + len(simulations)
     print(f"Both runs of all {total} motion replays match the reference.")
 
 

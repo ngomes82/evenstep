@@ -4,6 +4,7 @@ import unittest
 from fractions import Fraction
 from pathlib import Path
 
+from dynamics_reference import ONE, free_flight, impact
 from world_reference import world_trace
 
 MAX_U32 = (1 << 32) - 1
@@ -79,6 +80,21 @@ def gravity_trace(x, y, vx, vy, w, h, gravity, ticks, *bounds) -> bytes:
         y, vy, ny = sweep(y, vy, h, x, w, vertical)
         rows.append(f"{tick},{x},{y},{vx},{vy},{nx},{ny}\n")
     return "".join(rows).encode("ascii")
+
+
+class DynamicsTests(unittest.TestCase):
+    def test_constant_acceleration(self):
+        self.assertEqual(free_flight(0, -7200), (-1, -120))
+        self.assertEqual(free_flight(0, -7200, euler=True), (-2, -120))
+        self.assertEqual(free_flight(-60, 1), (0, -60))
+
+    def test_mass_and_restitution(self):
+        for e in (0, ONE // 2, ONE):
+            u, v = impact(480, 0, ONE, 3 * ONE, e)
+            self.assertEqual(u + 3 * v, 480)
+            self.assertEqual(v - u, 480 * e // ONE)
+        self.assertEqual(impact(480, 0, ONE, 3 * ONE, ONE), (-240, 240))
+        self.assertEqual(impact(480, 0, ONE, 3 * ONE, 0), (120, 120))
 
 
 class WorldTests(unittest.TestCase):

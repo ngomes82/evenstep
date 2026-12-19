@@ -11,31 +11,31 @@ use crate::rotation::{self, ONE, Spin, UNIT};
 
 type V = (i128, i128);
 
-fn neg(x: i128) -> i128 { 0i128.saturating_sub(x) }
+pub(crate) fn neg(x: i128) -> i128 { 0i128.saturating_sub(x) }
 
-fn magnitude(x: i128) -> i128 { if x < 0 { neg(x) } else { x } }
+pub(crate) fn magnitude(x: i128) -> i128 { if x < 0 { neg(x) } else { x } }
 
-fn add(a: V, b: V) -> V { (a.0.saturating_add(b.0), a.1.saturating_add(b.1)) }
+pub(crate) fn add(a: V, b: V) -> V { (a.0.saturating_add(b.0), a.1.saturating_add(b.1)) }
 
-fn sub(a: V, b: V) -> V { (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1)) }
+pub(crate) fn sub(a: V, b: V) -> V { (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1)) }
 
-fn reverse(a: V) -> V { (neg(a.0), neg(a.1)) }
+pub(crate) fn reverse(a: V) -> V { (neg(a.0), neg(a.1)) }
 
-fn tangent(a: V) -> V { (neg(a.1), a.0) }
+pub(crate) fn tangent(a: V) -> V { (neg(a.1), a.0) }
 
-fn scale(axis: V, distance: i128) -> V {
+pub(crate) fn scale(axis: V, distance: i128) -> V {
     (axis.0.saturating_mul(distance) / UNIT, axis.1.saturating_mul(distance) / UNIT)
 }
 
-fn dot(a: V, b: V) -> i128 {
+pub(crate) fn dot(a: V, b: V) -> i128 {
     a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1)) / UNIT
 }
 
-fn raw(x: i128) -> i128 {
+pub(crate) fn raw(x: i128) -> i128 {
     x.saturating_add(UNIT / 2).div_euclid(UNIT)
 }
 
-fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
+pub(crate) fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
 
 #[derive(Drop)]
 pub(crate) struct Rect {
@@ -51,7 +51,7 @@ pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
     Rect { center, u, v: tangent(u), w, h }
 }
 
-fn moving(body: &Body, spin: &Spin) -> Rect {
+pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
     let u = rotation::axis(spin.angle);
     Rect {
         center: (wide(body.position.0), wide(body.position.1)),
@@ -68,7 +68,7 @@ pub(crate) fn fixed(s: &Aabb) -> Rect {
     }
 }
 
-fn radius(r: &Rect, n: V) -> i128 {
+pub(crate) fn radius(r: &Rect, n: V) -> i128 {
     let x = r.w.saturating_mul(magnitude(dot(r.u, n)));
     let y = r.h.saturating_mul(magnitude(dot(r.v, n)));
     x.saturating_add(y) / UNIT

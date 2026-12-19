@@ -1,0 +1,330 @@
+//! Fixed-point scene queries at the current pose. Cast a point or translate
+//! an oriented rectangle by clipping the segment against the SAT slabs.
+
+use crate::broad_phase::{self, BroadPhase, Index, Order, expand, high, low};
+use crate::collision::{Aabb, Body};
+use crate::dynamics::Control;
+use crate::obb::{self, Rect, add, dot, magnitude, neg, radius, raw, reverse, scale, sub, tangent, wide};
+use crate::rotation::{ONE, Spin, UNIT};
+
+type V = (i128, i128);
+type Point = (i32, i32);
+
+/// A complete cast has this fraction. Coordinates and normals remain Q16.16.
+pub const FRACTION_ONE: i128 = UNIT;
+
+#[derive(Drop)]
+pub struct QueryFilter {
+    pub bodies: bool,
+    pub walls: bool,
+    pub sleeping: bool,
+    pub exclude_body: Option<usize>,
+    pub exclude_wall: Option<usize>,
+}
+
+impl QueryFilter {
+    pub fn all() -> Self {
+        Self { bodies: true, walls: true, sleeping: true, exclude_body: None, exclude_wall: None }
+    }
+}
+
+/// The half sizes must be strictly positive. Angle is in Q16.16 radians.
+#[derive(Drop)]
+pub struct QueryBox {
+    center: Point,
+    half_size: Point,
+    angle: i32,
+}
+
+impl QueryBox {
+    pub fn new(center: Point, half_size: Point, angle: i32) -> Option<Self> {
+        if half_size.0 <= 0 || half_size.1 <= 0 { return None; }
+        Some(Self { center, half_size, angle })
+    }
+
+    fn rect(&self) -> Rect {
+        obb::oriented(position(self.center), wide(self.angle),
+                      wide(self.half_size.0), wide(self.half_size.1))
+    }
+}
+
+#[derive(Drop)]
+pub struct QueryTarget {
+    pub wall: bool,
+    pub id: usize,
+}
+
+#[derive(Drop)]
+pub struct CastHit {
+    pub target: QueryTarget,
+    /// Nearest Q30 fraction of the requested segment, including both ends.
+    pub fraction: i128,
+    /// Location of the ray or the moving box's center at first contact.
+    pub center: (i128, i128),
+    /// Contact on the target. For initial penetration, use the starting center.
+    pub point: (i128, i128),
+    /// Points out of the target. Zero for initial penetration.
+    pub normal: (i128, i128),
+    pub started_inside: bool,
+}
+
+fn position(p: Point) -> V { (wide(p.0), wide(p.1)) }
+
+fn coordinates(p: V) -> V { (raw(p.0), raw(p.1)) }
+
+// Each time is a nonnegative numerator and positive denominator. Clip to
+// [0,1] before comparing. A projected full-range i32 segment with 30
+// guard bits is below 2^63, so both cross products fit in i128.
+fn earlier(a: V, b: V) -> bool {
+    a.0.saturating_mul(b.1) < b.0.saturating_mul(a.1)
+}
+
+#[derive(Drop)]
+struct Interval {
+    enter: V,
+    exit: V,
+    normal: V,
+    inside: bool,
+}
+
+impl Interval {
+    fn new() -> Self {
+        Self { enter: (0, 1), exit: (1, 1), normal: (0, 0), inside: true }
+    }
+
+    // Solve -extent <= origin + speed*t <= extent. Parallel motion
+    // stays in the slab exactly when its starting projection is inside.
+    fn clip(&mut self, origin: i128, speed: i128, extent: i128, axis: V) -> bool {
+        let distance = magnitude(origin);
+        if distance >= extent {
+            if distance == extent && self.inside {
+                self.normal = if origin < 0 { reverse(axis) } else { axis };
+            }
+            self.inside = false;
+        }
+        if speed == 0 { return distance <= extent; }
+        let p = if speed < 0 { neg(origin) } else { origin };
+        let v = magnitude(speed);
+        let first = neg(extent).saturating_sub(p);
+        let last = extent.saturating_sub(p);
+        if first > v || last < 0 { return false; }
+        if first > 0 && earlier(self.enter, (first, v)) {
+            self.enter = (first, v);
+            self.normal = if speed < 0 { axis } else { reverse(axis) };
+        }
+        if last < v && earlier((last, v), self.exit) {
+            self.exit = (last, v);
+        }
+        !earlier(self.exit, self.enter)
+    }
+}
+
+fn intersect(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
+    let offset = sub(probe.center, target.center);
+    let mut interval = Interval::new();
+    // A point adds no axes. Test target axes first to resolve corner ties.
+    let count = if probe.w == 0 && probe.h == 0 { 2i32 } else { 4i32 };
+    for i in 0..count {
+        let n = if i == 0 { target.u } else if i == 1 { target.v }
+                else if i == 2 { probe.u } else { probe.v };
+        let extent = radius(target, n).saturating_add(radius(probe, n));
+        if !interval.clip(dot(offset, n), dot(delta, n), extent, n) { return None; }
+    }
+    Some(interval)
+}
+
+fn within_circle(center: V, r: i128, target: &Rect) -> bool {
+    let d = sub(center, target.center);
+    let x = high(0, magnitude(dot(d, target.u)).saturating_sub(target.w));
+    let y = high(0, magnitude(dot(d, target.v)).saturating_sub(target.h));
+    x.saturating_mul(x).saturating_add(y.saturating_mul(y)) <= r.saturating_mul(r)
+}
+
+// Center and half length of the supporting edge, or a single vertex.
+// Dot products before rescaling distinguish nearly parallel faces.
+fn support(r: &Rect, center: V, n: V) -> (V, i128) {
+    let mut p = center;
+    let mut half = 0i128;
+    for i in 0..2 {
+        let (axis, size) = if i == 0 { (r.u, r.w) } else { (r.v, r.h) };
+        let side = axis.0.saturating_mul(n.0).saturating_add(axis.1.saturating_mul(n.1));
+        if side == 0 {
+            half = size;
+        } else {
+            p = add(p, scale(axis, if side > 0 { size } else { neg(size) }));
+        }
+    }
+    (p, half)
+}
+
+fn contact(probe: &Rect, center: V, target: &Rect, n: V) -> V {
+    if probe.w == 0 && probe.h == 0 { return center; }
+    let (a, ra) = support(probe, center, reverse(n));
+    if ra == 0 { return a; }
+    let (b, rb) = support(target, target.center, n);
+    if rb == 0 { return b; }
+    // Parallel edges have a segment of contact. Use its midpoint.
+    let t = tangent(n);
+    let d = dot(sub(a, b), t);
+    let left = high(neg(rb), d.saturating_sub(ra));
+    let right = low(rb, d.saturating_add(ra));
+    add(b, scale(t, left.saturating_add(right) / 2))
+}
+
+fn at(delta: i128, time: V) -> i128 {
+    delta.saturating_mul(time.0).checked_div(time.1).expect("positive cast denominator")
+}
+
+#[derive(Drop)]
+struct Entry {
+    target: QueryTarget,
+    time: V,
+    center: V,
+    point: V,
+    normal: V,
+    inside: bool,
+}
+
+impl Entry {
+    fn hit(&self) -> CastHit {
+        let fraction = self.time.0.saturating_mul(UNIT).saturating_add(self.time.1 / 2)
+            .checked_div(self.time.1).expect("positive cast denominator");
+        CastHit {
+            target: QueryTarget { wall: self.target.wall, id: self.target.id },
+            fraction, center: coordinates(self.center), point: coordinates(self.point),
+            normal: coordinates((self.normal.0.saturating_mul(ONE), self.normal.1.saturating_mul(ONE))),
+            started_inside: self.inside,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Query {
+    probe: Rect,
+    delta: V,
+    circle: Option<i128>,
+    casting: bool,
+    closest: bool,
+    targets: Vec<QueryTarget>,
+    entries: Vec<Entry>,
+}
+
+impl Order for Query {
+    fn less(&self, a: usize, b: usize) -> bool {
+        let x = self.entries.get(a).expect("cast hit").time;
+        let y = self.entries.get(b).expect("cast hit").time;
+        // The index already visits walls first, then bodies in ID order.
+        if earlier(x, y) { true } else if earlier(y, x) { false } else { a < b }
+    }
+}
+
+impl Query {
+    fn region(probe: Rect) -> Self {
+        Self { probe, delta: (0, 0), circle: None, casting: false, closest: false,
+               targets: Vec::new(), entries: Vec::new() }
+    }
+
+    pub(crate) fn point(p: Point) -> Self {
+        Self::region(obb::oriented(position(p), 0, 0, 0))
+    }
+
+    pub(crate) fn circle(p: Point, radius: i32) -> Option<Self> {
+        if radius < 0 { return None; }
+        let mut q = Self::point(p);
+        q.circle = Some(wide(radius));
+        Some(q)
+    }
+
+    pub(crate) fn aabb(area: &Aabb) -> Option<Self> {
+        if area.x.0 > area.x.1 || area.y.0 > area.y.1 { return None; }
+        Some(Self::region(obb::fixed(area)))
+    }
+
+    pub(crate) fn rectangle(shape: &QueryBox) -> Self { Self::region(shape.rect()) }
+
+    pub(crate) fn cast(mut self, end: Point, closest: bool) -> Self {
+        self.delta = sub(position(end), self.probe.center);
+        self.casting = true;
+        self.closest = closest;
+        self
+    }
+
+    fn consider(&mut self, target: QueryTarget, r: &Rect) {
+        if let Some(radius) = self.circle {
+            if within_circle(self.probe.center, radius, r) { self.targets.push(target); }
+            return;
+        }
+        if let Some(interval) = intersect(&self.probe, self.delta, r) {
+            if !self.casting {
+                self.targets.push(target);
+                return;
+            }
+            let time = interval.enter;
+            if self.closest {
+                if let Some(best) = self.entries.get(0) {
+                    if !earlier(time, best.time) { return; }
+                }
+                self.entries.clear();
+            }
+            let center = add(self.probe.center, (at(self.delta.0, time), at(self.delta.1, time)));
+            let point = if interval.inside { center } else {
+                contact(&self.probe, center, r, interval.normal)
+            };
+            self.entries.push(Entry { target, time, center, point,
+                                      normal: interval.normal, inside: interval.inside });
+        }
+    }
+
+    pub(crate) fn run<B: BroadPhase>(&mut self, index: &mut Index<B>, bodies: &[Body],
+                                      spins: &[Spin], walls: &[Aabb], states: &[Control],
+                                      filter: &QueryFilter) {
+        let mut bounds = obb::bounds(&self.probe);
+        if let Some(r) = self.circle { bounds = expand(bounds, r, r); }
+        let legacy = spins.is_empty();
+        if filter.walls {
+            for &id in index.spatial(true, bounds, self.delta, walls.len(), legacy).iter() {
+                if let Some(skip) = filter.exclude_wall {
+                    if id == skip { continue; }
+                }
+                let wall = walls.get(id).expect("wall");
+                if wall.x.0 < wall.x.1 {
+                    self.consider(QueryTarget { wall: true, id }, &obb::fixed(wall));
+                }
+            }
+        }
+        if filter.bodies {
+            for &id in index.spatial(false, bounds, self.delta, bodies.len(), legacy).iter() {
+                if let Some(skip) = filter.exclude_body {
+                    if id == skip { continue; }
+                }
+                let state = states.get(id).expect("body state");
+                if !state.live || (state.sleeping && !filter.sleeping) { continue; }
+                let b = bodies.get(id).expect("body");
+                let r = if let Some(s) = spins.get(id) { obb::moving(b, s) }
+                        else { obb::moving(b, &Spin::new(0, 0)) };
+                self.consider(QueryTarget { wall: false, id }, &r);
+            }
+        }
+    }
+
+    pub(crate) fn targets(self) -> Vec<QueryTarget> {
+        // Move out the result without leaving a partially moved query.
+        let Query { targets, .. } = self;
+        targets
+    }
+
+    pub(crate) fn first(&self) -> Option<CastHit> {
+        Some(self.entries.get(0)?.hit())
+    }
+
+    pub(crate) fn all(&self) -> Vec<CastHit> {
+        let mut order = Vec::new();
+        for id in 0..self.entries.len() { order.push(id); }
+        broad_phase::sort(order.as_mut_slice(), self);
+        let mut hits = Vec::new();
+        for i in order.iter() {
+            hits.push(self.entries.get(*i).expect("cast hit").hit());
+        }
+        hits
+    }
+}

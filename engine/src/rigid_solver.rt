@@ -43,7 +43,10 @@ fn arm(body: &Body, p: Pair, n: Pair) -> i128 {
     x.saturating_mul(n.1).saturating_sub(y.saturating_mul(n.0)) / ONE
 }
 
-fn arms(body: &Body, m: &Manifold) -> Pair {
+fn arms(body: &Body, spin: &Spin, m: &Manifold) -> Pair {
+    // A disk's normal goes through its center. Quantizing the shared point
+    // must not introduce a torque. Friction still uses the tangent arm.
+    if spin.rounded && body.half_size.0 == body.half_size.1 { return (0, 0); }
     let first = arm(body, m.point, m.direction);
     let second = if let Some(p) = m.second { arm(body, p, m.direction) } else { 0 };
     (first, second)
@@ -63,25 +66,25 @@ fn inverse_mass(body: &Body) -> i128 {
     SCALE.checked_div(body.mass as i128).expect("positive mass")
 }
 
-fn angular(body: &Body, x: i128, y: i128) -> i128 {
+fn angular(moment: i128, x: i128, y: i128) -> i128 {
     SCALE.saturating_mul(3).saturating_mul(x).saturating_mul(y)
-        .checked_div(rotation::moment(body)).expect("positive inertia")
+        .checked_div(moment).expect("positive inertia")
 }
 
 // Inverse effective mass contribution 1/m + (r_i x n)(r_j x n)/I.
-fn coupling(body: &Body, x: i128, y: i128) -> i128 {
-    inverse_mass(body).saturating_add(angular(body, x, y))
+fn coupling(body: &Body, moment: i128, x: i128, y: i128) -> i128 {
+    inverse_mass(body).saturating_add(angular(moment, x, y))
 }
 
 // The tangent lever arm is constant along a flat face. Use the midpoint
 // of the clipped segment to share one friction limit across both points.
-fn add_surface(t: &mut Tangent, body: &Body, point: Pair, normal: Pair) -> i128 {
+fn add_surface(t: &mut Tangent, body: &Body, moment: i128, point: Pair, normal: Pair) -> i128 {
     let r = arm(body, point, t.axis);
     t.linear = t.linear.saturating_add(inverse_mass(body));
-    t.k = t.k.saturating_add(coupling(body, r, r));
+    t.k = t.k.saturating_add(coupling(body, moment, r, r));
     // n and t are orthogonal, so only rotation couples these rows.
-    t.cross.0 = t.cross.0.saturating_add(angular(body, normal.0, r));
-    t.cross.1 = t.cross.1.saturating_add(angular(body, normal.1, r));
+    t.cross.0 = t.cross.0.saturating_add(angular(moment, normal.0, r));
+    t.cross.1 = t.cross.1.saturating_add(angular(moment, normal.1, r));
     r
 }
 
@@ -107,8 +110,9 @@ fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, ra: Pair, rb: Pair) ->
 // that later time instead of reacting to the predicted end speed now.
 pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, bool) {
     let m = c.manifold.as_ref().expect("oriented contact");
-    let a = arms(bodies.get(c.a).expect("owner"), m);
-    let b = if c.wall { (0, 0) } else { arms(bodies.get(c.b).expect("peer"), m) };
+    let a = arms(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"), m);
+    let b = if c.wall { (0, 0) }
+        else { arms(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"), m) };
     let v = relative(bodies, spins, c, a, b);
     let departing = v.0 > 0 && (m.second.is_none() || v.1 > 0);
     let resting = v.0 == 0 && (m.second.is_none() || v.1 == 0);
@@ -139,12 +143,14 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
     let m = c.manifold.as_ref().expect("oriented contact");
     let body = bodies.get(c.a).expect("owner");
     let mut e = body.restitution;
-    let a = arms(body, m);
+    let ma = rotation::shape_moment(body, spins.get(c.a).expect("spin"));
+    let mut mb = 0i128;
+    let a = arms(body, spins.get(c.a).expect("spin"), m);
     let mut row = Row {
         index, a, b: (0, 0),
-        k11: coupling(body, a.0, a.0),
-        k12: coupling(body, a.0, a.1),
-        k22: coupling(body, a.1, a.1),
+        k11: coupling(body, ma, a.0, a.0),
+        k12: coupling(body, ma, a.0, a.1),
+        k22: coupling(body, ma, a.1, a.1),
         target: (0, 0),
         load: if warm { (c.impulse, c.impulse2) } else { (0, 0) },
         tangent: Tangent {
@@ -155,22 +161,23 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
     };
     if !c.wall {
         let other = bodies.get(c.b).expect("peer");
-        let b = arms(other, m);
+        let b = arms(other, spins.get(c.b).expect("spin"), m);
         row.b = b;
-        row.k11 = row.k11.saturating_add(coupling(other, b.0, b.0));
-        row.k12 = row.k12.saturating_add(coupling(other, b.0, b.1));
-        row.k22 = row.k22.saturating_add(coupling(other, b.1, b.1));
+        mb = rotation::shape_moment(other, spins.get(c.b).expect("spin"));
+        row.k11 = row.k11.saturating_add(coupling(other, mb, b.0, b.0));
+        row.k12 = row.k12.saturating_add(coupling(other, mb, b.0, b.1));
+        row.k22 = row.k22.saturating_add(coupling(other, mb, b.1, b.1));
         if other.restitution < e {
             e = other.restitution;
         }
     }
     if c.friction.static_mu > 0 {
         let point = midpoint(m);
-        let ra = add_surface(&mut row.tangent, body, point, a);
+        let ra = add_surface(&mut row.tangent, body, ma, point, a);
         row.tangent.a = ra;
         if !c.wall {
             let other = bodies.get(c.b).expect("peer");
-            let rb = add_surface(&mut row.tangent, other, point, row.b);
+            let rb = add_surface(&mut row.tangent, other, mb, point, row.b);
             row.tangent.b = rb;
         }
     }

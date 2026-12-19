@@ -13,11 +13,12 @@ pub struct Spin {
     pub angle: i32,
     pub omega: i32,
     pub(crate) torque: i128,
+    pub(crate) rounded: bool,
 }
 
 impl Spin {
     pub fn new(angle: i32, omega: i32) -> Self {
-        Self { angle: wrap(angle as i64), omega, torque: 0 }
+        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false }
     }
 }
 
@@ -39,16 +40,42 @@ pub fn inertia(body: &Body) -> i128 {
     moment(body) / 12884901888
 }
 
+// A uniform capsule is a 2l by 2r rectangle plus two semicircles.
+// Weight by area, including each cap's first moment about its endpoint.
+// 3I/m = l²+r² + [pi*r*(4l²+r²)+16*l*r²] / [2*(4l+pi*r)].
+// Split the division before multiplying by mass to stay within i128.
+pub(crate) fn shape_moment(body: &Body, spin: &Spin) -> i128 {
+    if !spin.rounded { return moment(body); }
+    let m = body.mass as i128;
+    let r = body.half_size.1 as i128;
+    let l = (body.half_size.0 as i128).saturating_sub(r);
+    let ll = l.saturating_mul(l);
+    let rr = r.saturating_mul(r);
+    let pi_r = 3373259426i128.saturating_mul(r);
+    let num = pi_r.saturating_mul(ll.saturating_mul(4).saturating_add(rr))
+        .saturating_add(l.saturating_mul(rr).saturating_mul(16).saturating_mul(UNIT));
+    let den = l.saturating_mul(4).saturating_mul(UNIT).saturating_add(pi_r).saturating_mul(2);
+    let whole = num.checked_div(den).expect("positive radius");
+    let rem = num.checked_rem(den).expect("positive radius");
+    ll.saturating_add(rr).saturating_add(whole).saturating_mul(m)
+        .saturating_add(rem.saturating_mul(m).checked_div(den).expect("positive radius"))
+}
+
+/// Inertia for a body and its spin from the same rigid world slot.
+pub fn shape_inertia(body: &Body, spin: &Spin) -> i128 {
+    shape_moment(body, spin) / 12884901888
+}
+
 pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
     velocity(spin.torque.saturating_mul(3).saturating_mul(ONE)
-        .saturating_mul(ONE).saturating_mul(ONE), moment(body))
+        .saturating_mul(ONE).saturating_mul(ONE), shape_moment(body, spin))
 }
 
 // Both collision impulses and external impulses use this path. The input
 // angular impulse is a raw lever arm times raw mass times raw velocity.
 pub(crate) fn apply(body: &Body, spin: &mut Spin, angular_impulse: i128) {
     let change = angular_impulse.saturating_mul(3).saturating_mul(ONE)
-        .checked_div(moment(body)).expect("positive inertia");
+        .checked_div(shape_moment(body, spin)).expect("positive inertia");
     spin.omega = velocity((spin.omega as i128).saturating_add(change), 1);
 }
 

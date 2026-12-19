@@ -2,6 +2,7 @@
 
 pub mod broad_phase;
 mod ccd;
+mod collider;
 pub mod collision;
 mod constraints;
 pub mod contacts;
@@ -14,11 +15,13 @@ pub mod query;
 mod rigid;
 mod rigid_solver;
 pub mod rotation;
+mod rounded;
 mod scene;
 mod tree;
 pub mod world;
 
 pub use collision::{Aabb, Body};
+pub use collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair};
 pub use broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Exhaustive};
 pub use scene::IndexedWorld;
 pub use tree::DynamicTree;

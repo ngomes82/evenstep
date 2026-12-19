@@ -3,6 +3,7 @@
 use crate::broad_phase::{BroadPhase, BroadPhaseStats, Index};
 use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
+use crate::collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair, Tracker};
 use crate::constraints;
 use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
@@ -44,6 +45,8 @@ pub struct IndexedWorld<B: BroadPhase> {
     solid_friction: Vec<Friction>,
     states: Vec<Control>,
     contacts: Vec<Contact>,
+    colliders: Colliders,
+    tracker: Tracker,
     gravity: i32,
     settings: Settings,
     awake: bool,
@@ -62,7 +65,8 @@ impl IndexedWorld<DynamicTree> {
         if !valid_scene(bodies.as_slice(), solids.as_slice()) {
             return None;
         }
-        Self::build(bodies, Vec::new(), solids, gravity, settings, Index::new(DynamicTree::new()))
+        Self::build(bodies, Vec::new(), solids, gravity, settings, Index::new(DynamicTree::new()),
+                    Colliders::new(0, 0))
     }
 
     pub fn new_rigid(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
@@ -74,24 +78,42 @@ impl IndexedWorld<DynamicTree> {
                                gravity: i32, settings: Settings) -> Option<Self> {
         Self::rigid_with_broad_phase(bodies, spins, solids, gravity, settings, DynamicTree::new())
     }
+
+    pub fn new_with_colliders(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
+                              gravity: i32, colliders: Colliders) -> Option<Self> {
+        Self::rigid_with_colliders(bodies, spins, solids, gravity, Settings::standard(),
+                                   DynamicTree::new(), colliders)
+    }
 }
 
 impl<B: BroadPhase> IndexedWorld<B> {
     /// The backend must start empty and is owned by this world.
-    pub fn rigid_with_broad_phase(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+    pub fn rigid_with_broad_phase(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>,
                                   gravity: i32, settings: Settings, backend: B) -> Option<Self> {
-        for spin in spins.iter_mut() {
+        let colliders = Colliders::new(bodies.len(), solids.len());
+        Self::rigid_with_colliders(bodies, spins, solids, gravity, settings, backend, colliders)
+    }
+
+    pub fn rigid_with_colliders(bodies: Vec<Body>, mut spins: Vec<Spin>, solids: Vec<Aabb>,
+                                gravity: i32, settings: Settings, backend: B,
+                                colliders: Colliders) -> Option<Self> {
+        if bodies.len() != colliders.bodies.len() || solids.len() != colliders.walls.len()
+            || spins.len() != bodies.len() { return None; }
+        for (id, spin) in spins.iter_mut().enumerate() {
+            let collider = colliders.bodies.get(id)?;
+            if !collider.valid(bodies.get(id)?.half_size) { return None; }
+            spin.rounded = collider.is_circle() || collider.is_capsule();
             spin.angle = rotation::wrap(spin.angle as i64);
         }
         let mut index = Index::new(backend);
-        if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice(), &mut index) {
+        if !obb::valid_scene(bodies.as_slice(), spins.as_slice(), solids.as_slice(), &mut index, &colliders) {
             return None;
         }
-        Self::build(bodies, spins, solids, gravity, settings, index)
+        Self::build(bodies, spins, solids, gravity, settings, index, colliders)
     }
 
     fn build(bodies: Vec<Body>, spins: Vec<Spin>, solids: Vec<Aabb>, gravity: i32,
-             settings: Settings, index: Index<B>) -> Option<Self> {
+             settings: Settings, index: Index<B>, colliders: Colliders) -> Option<Self> {
         if settings.iterations == 0 || settings.sleep_ticks == 0 || settings.sleep_speed < 0
             || settings.bounce_threshold < 0
         {
@@ -112,6 +134,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         let mut world = Self {
             index, bodies, spins, solids, body_friction, solid_friction, states,
+            colliders, tracker: Tracker::new(),
             contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
@@ -125,11 +148,18 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     fn refresh(&mut self) {
         let next = if self.spins.is_empty() {
-            contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
-                              self.states.as_mut_slice(), self.contacts.as_slice())
+            let contacts = contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
+                                             self.states.as_mut_slice(), self.contacts.as_slice());
+            let mut pairs = Vec::new();
+            for c in contacts.iter() {
+                pairs.push(ContactPair { a: c.a, b: c.b, wall: c.wall, sensor: false });
+            }
+            self.tracker.reconcile(pairs);
+            contacts
         } else {
             obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
-                         self.states.as_mut_slice(), self.contacts.as_slice(), &mut self.index)
+                         self.states.as_mut_slice(), self.contacts.as_slice(), &mut self.index,
+                         &self.colliders, &mut self.tracker)
         };
         self.install(next);
     }
@@ -187,11 +217,61 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.contacts.as_slice()
     }
 
+    /// Includes sensors. Only physical pairs appear in contacts().
+    pub fn contact_pairs(&self) -> &[ContactPair] { self.tracker.pairs.as_slice() }
+
+    /// Construction, then each step including intervening edits.
+    pub fn contact_events(&self) -> &[ContactEvent] { self.tracker.events.as_slice() }
+
+    pub fn collider(&self, id: usize) -> Option<&Collider> {
+        if !self.states.get(id)?.live { return None; }
+        self.colliders.bodies.get(id)
+    }
+
+    pub fn filter(&self, wall: bool, id: usize) -> Option<&CollisionFilter> {
+        if wall {
+            let s = self.solids.get(id)?;
+            if s.x.0 >= s.x.1 { return None; }
+            self.colliders.walls.get(id)
+        } else { Some(&self.collider(id)?.filter) }
+    }
+
+    /// Reject changes that would turn an existing penetration into a solid contact.
+    pub fn set_filter(&mut self, wall: bool, id: usize, filter: CollisionFilter) -> Option<()> {
+        self.filter(wall, id)?;
+        let old = self.colliders.filter(wall, id);
+        if !filter.sensor {
+            let shape = if wall { obb::fixed(self.solids.get(id)?) }
+                else { obb::moving(self.bodies.get(id)?, self.spins.get(id)?) };
+            let area = obb::bounds(&shape);
+            for slot in self.index.spatial(false, area, (0, 0), self.bodies.len(), false).iter() {
+                if !wall && *slot == id { continue; }
+                let peer = self.colliders.filter(false, *slot);
+                if !old.blocks(peer) && filter.blocks(peer)
+                    && obb::overlaps(&shape, &obb::moving(self.bodies.get(*slot)?, self.spins.get(*slot)?)) {
+                    return None;
+                }
+            }
+            if !wall {
+                for slot in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
+                    let peer = self.colliders.filter(true, *slot);
+                    if !old.blocks(peer) && filter.blocks(peer)
+                        && obb::overlaps(&shape, &obb::fixed(self.solids.get(*slot)?)) { return None; }
+                }
+            }
+        }
+        if wall { *self.colliders.walls.get_mut(id)? = filter; }
+        else { self.colliders.bodies.get_mut(id)?.filter = filter; }
+        self.tracker.edit();
+        self.refresh();
+        Some(())
+    }
+
     // The mutable borrow is for reusable index scratch. Queries never
     // advance time, wake bodies, or change simulation counters.
     fn search(&mut self, mut q: Query, filter: &QueryFilter) -> Query {
         q.run(&mut self.index, self.bodies.as_slice(), self.spins.as_slice(),
-              self.solids.as_slice(), self.states.as_slice(), filter);
+              self.solids.as_slice(), self.states.as_slice(), filter, &self.colliders);
         q
     }
 
@@ -419,12 +499,14 @@ impl<B: BroadPhase> IndexedWorld<B> {
     /// Validate the rotated pose before changing the world or waking anyone.
     pub fn set_rotation(&mut self, id: usize, angle: i32, omega: i32) -> Option<()> {
         let mut next = Spin::new(angle, omega);
+        next.rounded = self.spin(id)?.rounded;
         next.torque = self.spin(id)?.torque;
         if !obb::valid_edit(id, self.bodies.get(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
-                            self.solids.as_slice(), &mut self.index) {
+                            self.solids.as_slice(), &mut self.index, &self.colliders) {
             return None;
         }
         self.invalidate(id)?;
+        self.tracker.edit();
         *self.spins.get_mut(id)? = next;
         self.refresh();
         self.invalidate(id)
@@ -445,6 +527,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn remove_body(&mut self, id: usize) -> Option<()> {
         self.invalidate(id)?;
+        self.tracker.edit();
         self.states.get_mut(id)?.live = false;
         if !self.spins.is_empty() { self.index.remove(false, id); }
         self.refresh();
@@ -459,6 +542,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         // Keep the slot so surviving wall contact IDs stay stable.
         solid.x = (0, 0);
         solid.y = (0, 0);
+        self.tracker.edit();
         if !self.spins.is_empty() { self.index.remove(true, id); }
         let mut owners = Vec::new();
         for c in self.contacts.iter() {
@@ -477,7 +561,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if !self.states.get(id)?.live { return None; }
         if let Some(spin) = self.spins.get(id) {
             if !obb::valid_edit(id, body, spin, self.bodies.as_slice(), self.spins.as_slice(),
-                                self.solids.as_slice(), &mut self.index) {
+                                self.solids.as_slice(), &mut self.index, &self.colliders) {
                 return None;
             }
             return Some(());
@@ -502,6 +586,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn replace(&mut self, id: usize, body: Body) -> Option<()> {
         self.validate_edit(id, &body)?;
         self.invalidate(id)?;
+        self.tracker.edit();
         *self.bodies.get_mut(id)? = body;
         self.refresh();
         self.invalidate(id)
@@ -512,6 +597,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
+        self.tracker.step();
         self.last_active = 0;
         self.ccd_stats = CcdStats::empty();
         self.index.stats = BroadPhaseStats::empty();
@@ -576,14 +662,15 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
                 self.solids.as_slice(), self.contacts.as_mut_slice(), &mut flights,
                 self.gravity, remaining, integrator, iterations, threshold,
-                &self.ccd_limits, &mut self.ccd_stats, &mut self.index,
+                &self.ccd_limits, &mut self.ccd_stats, &mut self.index, &self.colliders,
+                &mut self.tracker,
             );
             remaining = remaining.saturating_sub(hit.time);
             // Build all simultaneous contacts at the swept pose, before
             // rounding the centers and angles for the public frame.
             let next = obb::refresh_shapes(shapes.as_slice(), self.solids.as_slice(),
                                            self.states.as_mut_slice(), self.contacts.as_slice(),
-                                           &mut self.index);
+                                           &mut self.index, &self.colliders, &mut self.tracker);
             self.install(next);
             ccd::propagate(self.states.as_mut_slice());
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),

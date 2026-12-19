@@ -39,6 +39,7 @@ canvas:active { cursor: grabbing }
 h1 { font-weight: 590; letter-spacing: -.5px; font-size: 22px; margin: 0 0 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 #description, .hint, .scale { color: var(--muted); font-size: 12px }
 #description { font: 12px var(--mono) }
+#activity { margin-top: 10px; font: 12px/1.6 var(--mono); color: #ffdc94; white-space: pre-line }
 .camera { position: absolute; top: 24px; right: 24px; background: #151c26f2; border: 1px solid #303947; border-radius: 9px; padding: 2px; box-shadow: 0 5px 12px #0002 }
 .camera button { height: 30px; width: 32px; font-size: 18px }
 #fit { border-left-color: #303947; border-radius: 0 6px 6px 0; margin-left: 3px; width: 37px }

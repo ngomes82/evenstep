@@ -3,6 +3,8 @@
 
 use crate::broad_phase::{self, BroadPhase, Index, Order, expand, high, low};
 use crate::collision::{Aabb, Body};
+use crate::collider::{Colliders, CollisionFilter};
+use crate::rounded::{approaching, support};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect, add, dot, magnitude, neg, radius, raw, reverse, scale, sub, tangent, wide};
 use crate::rotation::{ONE, Spin, UNIT};
@@ -20,11 +22,20 @@ pub struct QueryFilter {
     pub sleeping: bool,
     pub exclude_body: Option<usize>,
     pub exclude_wall: Option<usize>,
+    pub sensors: bool,
+    pub category_mask: Option<u32>,
 }
 
 impl QueryFilter {
     pub fn all() -> Self {
-        Self { bodies: true, walls: true, sleeping: true, exclude_body: None, exclude_wall: None }
+        Self { bodies: true, walls: true, sleeping: true, exclude_body: None, exclude_wall: None,
+               sensors: true, category_mask: None }
+    }
+
+    fn accepts(&self, collider: &CollisionFilter) -> bool {
+        if !self.sensors && collider.sensor { return false; }
+        if let Some(mask) = self.category_mask { return mask & collider.category != 0; }
+        true
     }
 }
 
@@ -120,6 +131,7 @@ impl Interval {
 }
 
 fn intersect(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
+    if target.round != 0 { return curved(probe, delta, target); }
     let offset = sub(probe.center, target.center);
     let mut interval = Interval::new();
     // A point adds no axes. Test target axes first to resolve corner ties.
@@ -140,21 +152,40 @@ fn within_circle(center: V, r: i128, target: &Rect) -> bool {
     x.saturating_mul(x).saturating_add(y.saturating_mul(y)) <= r.saturating_mul(r)
 }
 
-// Center and half length of the supporting edge, or a single vertex.
-// Dot products before rescaling distinguish nearly parallel faces.
-fn support(r: &Rect, center: V, n: V) -> (V, i128) {
-    let mut p = center;
-    let mut half = 0i128;
-    for i in 0..2 {
-        let (axis, size) = if i == 0 { (r.u, r.w) } else { (r.v, r.h) };
-        let side = axis.0.saturating_mul(n.0).saturating_add(axis.1.saturating_mul(n.1));
-        if side == 0 {
-            half = size;
+// A translated convex probe intersects over one closed interval. At an
+// outside sample the separating plane rules out one entire half of the
+// segment, even when neither endpoint hits. Keep 62 fractional time bits
+// until the final result so long rays can still hit very small caps.
+fn curved(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
+    let (start, normal) = obb::separation(probe, target);
+    let mut hit = Interval::new();
+    if start <= 0 {
+        if start == 0 { hit.inside = false; hit.normal = normal; }
+        return Some(hit);
+    }
+    if delta.0 == 0 && delta.1 == 0 { return None; }
+    let full = UNIT.saturating_mul(UNIT).saturating_mul(4);
+    let mut lo = 1i128;
+    let mut hi = full;
+    let mut r = Rect { center: probe.center, u: probe.u, v: probe.v,
+                       w: probe.w, h: probe.h, round: 0 };
+    while lo <= hi {
+        let mid = lo.saturating_add(hi) / 2;
+        let time = (mid, full);
+        r.center = add(probe.center, (at(delta.0, time), at(delta.1, time)));
+        let (gap, n) = obb::separation(&r, target);
+        if gap <= 0 {
+            hit.inside = false;
+            hit.normal = n;
+            hit.enter = time;
+            hi = mid.saturating_sub(1);
+        } else if approaching(&r, target, delta, n) {
+            lo = mid.saturating_add(1);
         } else {
-            p = add(p, scale(axis, if side > 0 { size } else { neg(size) }));
+            hi = mid.saturating_sub(1);
         }
     }
-    (p, half)
+    if hit.inside { None } else { Some(hit) }
 }
 
 fn contact(probe: &Rect, center: V, target: &Rect, n: V) -> V {
@@ -251,7 +282,9 @@ impl Query {
 
     fn consider(&mut self, target: QueryTarget, r: &Rect) {
         if let Some(radius) = self.circle {
-            if within_circle(self.probe.center, radius, r) { self.targets.push(target); }
+            let inside = if r.round > 0 { obb::separation(&self.probe, r).0 <= radius }
+                else { within_circle(self.probe.center, radius, r) };
+            if inside { self.targets.push(target); }
             return;
         }
         if let Some(interval) = intersect(&self.probe, self.delta, r) {
@@ -277,7 +310,7 @@ impl Query {
 
     pub(crate) fn run<B: BroadPhase>(&mut self, index: &mut Index<B>, bodies: &[Body],
                                       spins: &[Spin], walls: &[Aabb], states: &[Control],
-                                      filter: &QueryFilter) {
+                                      filter: &QueryFilter, colliders: &Colliders) {
         let mut bounds = obb::bounds(&self.probe);
         if let Some(r) = self.circle { bounds = expand(bounds, r, r); }
         let legacy = spins.is_empty();
@@ -288,6 +321,7 @@ impl Query {
                     if id == skip { continue; }
                 }
                 let wall = walls.get(id).expect("wall");
+                if !legacy && !filter.accepts(colliders.filter(true, id)) { continue; }
                 if wall.x.0 < wall.x.1 {
                     self.consider(QueryTarget { wall: true, id }, &obb::fixed(wall));
                 }
@@ -300,6 +334,7 @@ impl Query {
                     if id == skip { continue; }
                 }
                 let state = states.get(id).expect("body state");
+                if !legacy && !filter.accepts(colliders.filter(false, id)) { continue; }
                 if !state.live || (state.sleeping && !filter.sleeping) { continue; }
                 let b = bodies.get(id).expect("body");
                 let r = if let Some(s) = spins.get(id) { obb::moving(b, s) }

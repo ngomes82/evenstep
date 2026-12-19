@@ -1,0 +1,18 @@
+# A disk crosses a trigger, then hits a vertical capsule off center.
+rigid --stats --events rk4 0 600 2
+# x       y     vx     vy  hx     hy    mass   bounce angle   spin
+-393216 32768 262144    0 49152  49152  65536 65536      0     0
+ 196608     0      0    0 131072 32768 196608 65536 102944     0
+
+# Gate, floor, ceiling and end walls.
+-163840 -196608 -131072 196608
+-589824 -262144  589824 -196608
+-589824  196608  589824  262144
+-655360 -196608 -589824  196608
+ 589824 -196608  655360  196608
+
+shape 0 circle
+shape 1 capsule
+# The gate sees category 1 (the disk). The capsule ignores the gate.
+wall-filter 0 2 1 0 1
+filter 1 4 1 0 0

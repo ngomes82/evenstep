@@ -27,7 +27,87 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.4 · Raycasts, box casts and spatial queries
+## v0.8.5 · Collision filters, sensors, contact events and rounded bodies
+
+Watch a disk cross a sensor and strike a vertical capsule off center.
+The [sensor gate scene](tools/viewer/sensor-gate.txt) uses the same
+fixed-point solver, continuous collision detection and replay format as
+the tower demo.
+
+```sh
+python3 tools/viewer/serve.py --scene tools/viewer/sensor-gate.txt
+```
+
+### Shapes and filters
+
+Rigid bodies default to boxes. Add collider definitions after the walls
+and before scheduled edits. Dimensions come from the body's existing
+`half_width` and `half_height` fields.
+
+| Definition | Meaning |
+| --- | --- |
+| `shape 0 circle` | Body 0 is a disk. Both half sizes equal the radius. |
+| `shape 1 capsule` | Body 1 has radius `half_height` and a center segment of half length `half_width - half_height` along local X. Rotate it by a quarter turn for a vertical capsule. |
+| `filter 1 4 1 0 0` | Body 1 belongs to category 4 and accepts category 1. |
+| `wall-filter 0 2 1 0 1` | Wall 0 is a sensor in category 2 that detects category 1. |
+
+Filters take `ID category mask group sensor`. Both 32-bit masks must
+accept at least one bit of the other category. Two equal nonzero signed
+groups override both masks. A positive group always allows the pair and
+a negative group excludes it. The default is `1 4294967295 0 0`.
+The last flag is 0 for a solid and 1 for a sensor. If either collider
+is a sensor, the pair reports overlaps without applying impulses,
+supporting stacks or connecting sleep islands. Static walls remain AABBs.
+
+### Contact events
+
+Use `--events` to include begin and end records. An initial overlap
+begins at tick zero. Contact points can change without restarting a pair.
+Removal or exclusion ends a pair. Switching between solid and sensor
+ends the old pair and begins the new one if still touching.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid --events 0 1 1 \
+  -262144 0 31457280 0 65536 65536 65536 0 0 0 \
+  -32768 -131072 32768 131072 \
+  shape 0 circle wall-filter 0 2 1 0 1
+```
+
+The disk travels from x = −4 to x = 4 in one tick. Look for
+`E,1,0,0,1,1,1` followed by `E,1,0,0,1,1,0`. It leaves the gate before
+the tick ends, so there is no active sensor pair in that frame.
+
+Physical transitions follow accepted CCD poses. Sensor sweeps check only
+the part of the trajectory the solver actually took. For a pair outside
+at both ends, the viewer can report one crossing per accepted flight.
+Multiple crossings within that flight can merge. An exhausted sensor
+search can miss a transient crossing. It increments `CcdStats.sensor_limits`
+and emits a `Y` record with `--events`. The body keeps moving.
+
+### Rattle API
+
+```rust
+use evenstep::{Aabb, Body, Collider, Colliders, Spin, World};
+
+fn gate(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>) -> Option<World> {
+    let mut shapes = Colliders::new(bodies.len(), walls.len());
+    *shapes.bodies.get_mut(0)? = Collider::circle();
+    *shapes.bodies.get_mut(1)? = Collider::capsule();
+    shapes.walls.get_mut(0)?.sensor = true;
+    World::new_with_colliders(bodies, spins, walls, 0, shapes)
+}
+```
+
+Read `world.contact_events()` after construction and after each step.
+The first geometry or filter edit starts the next batch, and the next
+step retains its transitions. `contact_pairs()` includes current sensor
+overlaps. `contacts()` contains physical solver contacts. For a custom
+broad phase, use `IndexedWorld::rigid_with_colliders`.
+`world.set_filter(wall, id, filter)` returns `None` if enabling solid
+collision would create an initial penetration.
+
+## Raycasts, box casts and spatial queries
 
 Find the first obstacle along a path, check whether a box will fit, or
 list nearby bodies without advancing the world. Queries use the current
@@ -95,8 +175,9 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
   traveled. A cast starting in penetration returns fraction zero, its
   initial center as the point and a zero normal. Starting exactly on a
   face returns a hit with that face's normal.
-- The tree prunes branches along the cast. The narrow phase clips the
-  path against the separating axes of the actual boxes. A rotating body
+- The tree prunes branches along the cast. The narrow phase clips against
+  box axes or searches for first contact on a disk or capsule using
+  separating planes and 62 fractional time bits. A rotating body
   is sampled at its current angle. Use the simulation's continuous
   collision detection for motion that changes angle during a step.
   Legacy `scene` worlds use a linear scan for these queries.
@@ -250,17 +331,17 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.4` produces the tag `v0.8.4`. Unchanged versions
+commit. For example, `0.8.5` produces the tag `v0.8.5`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
 `SHA256SUMS`. Match precompiled files to the compiler revision and image
 in `evenstep/toolchain.txt`. The source archive is the Bazel dependency.
 
-## Rotating boxes
+## Rigid bodies
 
-The `rigid` mode simulates oriented boxes with angular velocity, torque
-and rotational inertia. This example starts two boxes facing each other.
+The `rigid` mode simulates boxes, circles and capsules with angular velocity,
+torque and rotational inertia. This example starts two boxes facing each other.
 The first spins under a one-tick torque, then strikes the second off-center.
 
 ```sh
@@ -277,11 +358,13 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--broad-phase tree|exhaustive]
+rigid [--stats] [--events] [--broad-phase tree|exhaustive]
   [--limits events intervals] [--friction static_mu dynamic_mu]
   [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
+  [shape ID box|circle|capsule]...
+  [filter|wall-filter ID category mask group sensor]...
   [at T action args...]...
   [query T filters... operation args...]...
 ```
@@ -292,7 +375,8 @@ integers, so `65536` means one unit.
 
 - Positions are centers, positive Y points up and `ay` is gravity.
   Velocities are per second. Half-sizes and mass must be positive.
-  Boxes can start touching. Their interiors must be disjoint.
+  Colliding solids can start touching. Their interiors must be disjoint.
+  Sensors and filtered pairs may start overlapped.
 - Angles increase counterclockwise in radians. A quarter turn is `102944`
   and angles wrap at `411775`. Angular velocity `omega` is in radians per second.
 - Restitution runs from `0` to `65536` (elastic). Pairs use the lower value.
@@ -320,6 +404,8 @@ in input order before integration.
 | `at T material ID mass restitution` | Change mass and restitution, updating inertia |
 | `at T friction ID static_mu dynamic_mu` | Set the body's friction coefficients |
 | `at T solid-friction ID static_mu dynamic_mu` | Set the wall's friction coefficients |
+| `at T filter ID category mask group sensor` | Replace a body's collision filter |
+| `at T wall-filter ID category mask group sensor` | Replace a wall's collision filter |
 | `at T wake ID` | Wake the whole contact island |
 | `at T remove ID` | Remove a body and wake its old island |
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
@@ -331,12 +417,16 @@ Append observations after all edits. Use any number of requests with
 the optional filters in the order shown below.
 
 ```text
-query T [bodies|walls] [awake] [skip-body ID] [skip-wall ID] operation args...
+query T [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] operation args...
 ```
 
 Tick zero observes the initial scene. Later queries run after the specified
 step, including that tick's edits. The `-final` modes accept only queries
 for the final tick. `awake` excludes sleeping bodies and keeps walls.
+In rigid worlds, `physical` excludes sensors and `mask` selects matching
+category bits. Queries include all categories and sensors by default,
+independently of the pair collision rules. In Rattle, start with
+`QueryFilter::all()` and set `sensors` or `category_mask` as needed.
 For example, `query 12 bodies awake skip-body 0 circle 0 0 131072` finds
 awake bodies other than body 0 within two units of the origin at tick 12.
 
@@ -351,6 +441,9 @@ awake bodies other than body 0 within two units of the origin at tick 12.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
+| `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
+| `S` | with `--events`, tick, A, B, B is a wall (0/1) for each current sensor pair |
+| `Y` | with `--events`, tick and unresolved sensor sweep count, omitted when zero |
 | `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
 | `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
 | `U` | tick, zero-based query index in input order, result count including zero for a miss |
@@ -366,7 +459,7 @@ scaled by 1000. `World::broad_phase_stats()` returns work counters.
 
 Swept impacts count pairs at the selected times, excluding resting
 constraints. A pair can be checked more than once in a tick.
-Each touching pair has one or two `P` rows. Points are in world coordinates,
+Each touching rigid solid pair has one or two `P` rows. Points are in world coordinates,
 normals point toward A and impulses use raw mass × raw velocity. A frame
 shows contacts still present at its end. A bounce can separate the boxes
 before the frame is printed. Each `T` row covers the whole face. Its
@@ -379,10 +472,17 @@ Create a [`World::new_rigid`](engine/src/scene.rt) with one
 [`Spin::new(angle, omega)`](engine/src/rotation.rt) per body. A uniform
 rectangle has center inertia `I = mass × (half_width² + half_height²) / 3`.
 The engine keeps the full product when computing `torque / I` and angular
-impulses. Only the reported inertia is truncated to Q16.16.
+impulses. A disk uses `I = mass × radius² / 2`. A capsule combines
+the central rectangle and two semicircles at uniform density.
+Use `rotation::shape_inertia(body, spin)` with values from the same slot
+for the reported Q16.16 inertia. The original `rotation::inertia(body)`
+still assumes a box.
 
-The [collision detector](engine/src/obb.rt) checks the four local face axes
-and clips the incident edge against the reference face. The
+For box pairs the [collision detector](engine/src/obb.rt) checks the four
+local face axes and clips the incident edge against the reference face.
+[Rounded bodies](engine/src/rounded.rt) use a point or segment expanded
+by a disk. The detector checks face normals and closest vertices, retaining
+two contact points when parallel sides meet. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
 and solves both ends of a face together.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion

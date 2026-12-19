@@ -42,6 +42,24 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Try circles, capsules and sensors
+
+```sh
+python3 tools/viewer/serve.py --scene tools/viewer/sensor-gate.txt
+```
+
+In [Sensor gate](sensor-gate.txt), a disk crosses the dashed purple
+sensor and hits a capsule. The gate lights up while the disk is inside.
+The inspector shows the selected collider's shape, category and mask.
+Select the capsule to see its angular speed after the off-center hit.
+
+Use `rigid --stats --events` to include contact transitions and sensor
+overlaps. The viewer shows the latest tick with events for up to 45 ticks.
+Scheduled edits such as the tower's kick also appear here. Step through
+the timeline to distinguish a begin and end in the same tick from a
+persistent overlap. See the [engine guide](../../README.md#shapes-and-filters)
+for the scene syntax.
+
 ## Controls
 
 | Control | Effect |

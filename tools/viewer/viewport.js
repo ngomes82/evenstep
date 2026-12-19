@@ -108,8 +108,11 @@ export class Viewport {
       const b = frame.bodies[i];
       const dx = x - this.X(b.x), dy = this.Y(b.y) - y;
       const c = Math.cos(b.a), s = Math.sin(b.a);
-      if (Math.abs(dx * c + dy * s) <= Math.max(3, b.w * this.scale)
-          && Math.abs(dy * c - dx * s) <= Math.max(3, b.h * this.scale)) return b.id;
+      const x = Math.abs(dx * c + dy * s), y = Math.abs(dy * c - dx * s);
+      const h = Math.max(3, b.h * this.scale);
+      if (b.shape === 'box') {
+        if (x <= Math.max(3, b.w * this.scale) && y <= h) return b.id;
+      } else if (Math.hypot(Math.max(0, x - (b.w - b.h) * this.scale), y) <= h) return b.id;
     }
     return null;
   }
@@ -144,7 +147,7 @@ export class Viewport {
     line(ctx, 0, this.Y(0), this.width, this.Y(0));
   }
 
-  wall(rect) {
+  wall(rect, sensor, active) {
     const ctx = this.ctx;
     const [l, b, r, t] = rect.map(v => v / ONE);
     const x = this.X(l), y = this.Y(t);
@@ -153,6 +156,15 @@ export class Viewport {
     const y0 = Math.max(y, 0), y1 = Math.min(this.height, y + h);
     if (x1 < x0 || y1 < y0) return;
     ctx.save();
+    if (sensor) {
+      ctx.fillStyle = active ? '#bc9cff66' : '#bc9cff18';
+      ctx.strokeStyle = '#ccadff';
+      ctx.setLineDash([6, 4]);
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+      return;
+    }
     ctx.fillStyle = '#27323f';
     ctx.strokeStyle = '#738193';
     ctx.lineWidth = 1;
@@ -168,7 +180,7 @@ export class Viewport {
     ctx.restore();
   }
 
-  body(b, selected, marked) {
+  body(b, selected, marked, active) {
     const ctx = this.ctx;
     const x = this.X(b.x), y = this.Y(b.y);
     const w = Math.max(.6, b.w * this.scale), h = Math.max(.6, b.h * this.scale);
@@ -180,8 +192,18 @@ export class Viewport {
     ctx.fillStyle = ink + (selected ? '83' : b.sleep ? '24' : '53');
     ctx.strokeStyle = marked ? '#ffed97' : ink;
     ctx.lineWidth = selected || marked ? 2 : 1.35;
-    ctx.fillRect(-w, -h, w * 2, h * 2);
-    ctx.strokeRect(-w, -h, w * 2, h * 2);
+    if (b.filter[3]) {
+      ctx.fillStyle = active ? '#bc9cff66' : '#bc9cff18';
+      ctx.strokeStyle = marked ? '#ffed97' : '#ccadff';
+      ctx.setLineDash([6, 4]);
+    }
+    ctx.beginPath();
+    if (b.shape === 'circle') ctx.arc(0, 0, h, 0, TAU);
+    else if (b.shape === 'capsule') ctx.roundRect(-w, -h, w * 2, h * 2, h);
+    else ctx.rect(-w, -h, w * 2, h * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
     if (Math.min(w, h) > 5) {
       ctx.lineWidth = 2.5;
       line(ctx, -Math.min(6, w / 2), -h + 3, Math.min(6, w / 2), -h + 3);
@@ -305,8 +327,13 @@ export class Viewport {
     if (follow && b) { this.cx = b.x; this.cy = b.y; }
     this.ctx.clearRect(0, 0, this.width, this.height);
     this.grid();
+    const bodies = new Set(), walls = new Set();
+    for (const [a, b, wall] of frame.S) {
+      bodies.add(a);
+      (wall ? walls : bodies).add(b);
+    }
     this.meta.walls.forEach((r, id) => {
-      if (!(this.removed.get(id) <= frame.tick)) this.wall(r);
+      if (!(this.removed.get(id) <= frame.tick)) this.wall(r, frame.wallFilters[id][3], walls.has(id));
     });
     if (on('trail')) this.trail(frame, history, selected);
     const marked = new Set();
@@ -321,7 +348,9 @@ export class Viewport {
         }
       }
     }
-    for (const body of frame.bodies) this.body(body, body.id === selected, marked.has(body.id));
+    for (const body of frame.bodies) {
+      this.body(body, body.id === selected, marked.has(body.id), bodies.has(body.id));
+    }
     if (on('normals')) this.contacts(frame);
     if (on('queries')) this.queries(frame);
   }

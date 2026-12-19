@@ -3,6 +3,7 @@
 
 use crate::broad_phase::{Bounds, BroadPhase, Index, expand, union};
 use crate::collision::{Aabb, Body};
+use crate::collider::{Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
 use crate::rotation::{self, ONE, Spin, UNIT};
@@ -27,13 +28,15 @@ pub struct CcdStats {
     pub event_limits: u64,
     pub search_limits: u64,
     pub precision_limits: u64,
+    /// Sensor sweeps that could not prove or rule out a transient crossing.
+    pub sensor_limits: u64,
     pub limited_bodies: usize,
 }
 
 impl CcdStats {
     pub(crate) fn empty() -> Self {
         Self { pairs: 0, intervals: 0, impacts: 0, event_limits: 0, search_limits: 0,
-               precision_limits: 0, limited_bodies: 0 }
+               precision_limits: 0, sensor_limits: 0, limited_bodies: 0 }
     }
 }
 
@@ -47,6 +50,7 @@ pub(crate) struct Path {
     pub elapsed: i64,
     w: i128,
     h: i128,
+    round: i128,
     duration: i64,
 }
 
@@ -85,6 +89,7 @@ impl Path {
         let x = wide(b.position.0).saturating_add(carry.0);
         let y = wide(b.position.1).saturating_add(carry.1);
         let angle = wide(s.angle).saturating_add(carry.2);
+        let round = if s.rounded { wide(b.half_size.1) } else { 0 };
         Self {
             start: (x, y, angle),
             delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
@@ -92,14 +97,15 @@ impl Path {
             curve: (curvature(slope.0, first.0, duration), curvature(slope.1, first.1, duration),
                     curvature(slope.2, first.2, duration)),
             elapsed: 0,
-            w: wide(b.half_size.0), h: wide(b.half_size.1), duration,
+            w: wide(b.half_size.0).saturating_sub(round),
+            h: wide(b.half_size.1).saturating_sub(round), round, duration,
         }
     }
 
     fn wall(s: &Aabb, duration: i64) -> Self {
         let r = obb::fixed(s);
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
-               elapsed: 0, w: r.w, h: r.h, duration }
+               elapsed: 0, w: r.w, h: r.h, round: 0, duration }
     }
 
     fn pose(&self, t: i64) -> Pose {
@@ -111,7 +117,9 @@ impl Path {
 
     pub(crate) fn shape(&self, t: i64) -> Rect {
         let p = self.pose(t);
-        obb::oriented((p.0, p.1), p.2, self.w, self.h)
+        let mut r = obb::oriented((p.0, p.1), p.2, self.w, self.h);
+        r.round = self.round;
+        r
     }
 
     // Bound each corner's departure from its endpoint chord with the
@@ -276,6 +284,7 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         return;
     }
     let reach = a.w.saturating_add(a.h).saturating_add(b.w).saturating_add(b.h)
+        .saturating_add(a.round).saturating_add(b.round)
         .saturating_add(extra).saturating_add(12);
     if outside(x, dx, reach) || outside(y, dy, reach) {
         return;
@@ -362,9 +371,37 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     }
 }
 
+// Remember only broad-phase candidates. Check sensor crossings against
+// the accepted flight, never the discarded tail beyond a physical impact.
+fn physical(colliders: &Colliders, sensors: &mut Vec<ContactPair>,
+            a: usize, wall: bool, b: usize) -> bool {
+    let owner = colliders.filter(false, a);
+    let peer = colliders.filter(wall, b);
+    if !owner.allows(peer) { return false; }
+    if !owner.sensor && !peer.sensor { return true; }
+    sensors.push(ContactPair { a, b, wall, sensor: true });
+    false
+}
+
+fn observe(a: &Path, b: &Path, pair: &ContactPair, span: i64,
+           limits: &CcdLimits, tracker: &mut Tracker, stats: &mut CcdStats) {
+    // Ordinary transitions are emitted by the endpoint cache. A transient
+    // crossing has no overlap at either end and needs a separate sweep.
+    if span == 0 || obb::separation(&a.shape(0), &b.shape(0)).0 <= UNIT / 2
+        || obb::separation(&a.shape(span), &b.shape(span)).0 <= UNIT / 2 { return; }
+    let mut result = Sweep { time: span, events: Vec::new() };
+    let mut work = CcdStats::empty();
+    search(a, b, (pair.a, pair.b), &mut result, limits, &mut work);
+    for event in result.events.iter() {
+        if event.kind == IMPACT { tracker.crossing(pair); }
+        else { stats.sensor_limits = stats.sensor_limits.saturating_add(1); }
+    }
+}
+
 pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
                                       duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
-                                      index: &mut Index<B>) -> Sweep {
+                                      index: &mut Index<B>, colliders: &Colliders,
+                                      tracker: &mut Tracker) -> Sweep {
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
@@ -373,12 +410,14 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         }
     }
     let mut best = Sweep { time: duration, events: Vec::new() };
+    let mut sensors = Vec::new();
     for (id, a) in paths.iter().enumerate() {
         let state = states.get(id).expect("owner");
         if !state.live { continue; }
         let area = index.body_bounds(id);
         if !state.sleeping && !state.frozen {
             for b in index.query(true, area, solids.len()).iter() {
+                if !physical(colliders, &mut sensors, id, true, *b) { continue; }
                 let wall = solids.get(*b).expect("wall");
                 search(a, &Path::wall(wall, duration), (id, id), &mut best, limits, stats);
             }
@@ -386,9 +425,20 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         for peer in index.query(false, area, id).iter() {
             let other = states.get(*peer).expect("peer");
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
+                if !physical(colliders, &mut sensors, id, false, *peer) { continue; }
                 let b = paths.get(*peer).expect("peer path");
                 search(a, b, (id, *peer), &mut best, limits, stats);
             }
+        }
+    }
+    for pair in sensors.iter() {
+        let a = paths.get(pair.a).expect("sensor owner");
+        if pair.wall {
+            let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration);
+            observe(a, &wall, pair, best.time, limits, tracker, stats);
+        } else {
+            let b = paths.get(pair.b).expect("sensor peer");
+            observe(a, b, pair, best.time, limits, tracker, stats);
         }
     }
     best

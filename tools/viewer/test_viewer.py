@@ -23,6 +23,21 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(meta["events"][0][:3], [240, "kick", 0])
         self.assertEqual(meta["ticks"], 600)
 
+    def test_sensor_gate(self):
+        path = DEFAULT.with_name("sensor-gate.txt")
+        meta = scene(shlex.split(path.read_text(), comments=True))
+        self.assertEqual(meta["shapes"], ["circle", "capsule"])
+        self.assertEqual(meta["wallFilters"][0], [2, 1, 0, 1])
+        self.assertEqual(meta["filters"][1], [4, 1, 0, 0])
+        self.assertTrue(meta["report"])
+        meta = scene((f"rigid --events 0 0 1 {BOX} 0 0 -1 -1 1 1 shape 0 circle "
+                      "wall-filter 0 2 1 0 1 query 0 physical mask 1 point 0 0").split())
+        data = "W,0,0\n" + BODY + ROTATION + "E,0,0,0,1,1,1\nS,0,0,0,1\nU,0,0,0\n"
+        frame, = frames(io.StringIO(data), meta)
+        self.assertEqual(frame["E"], [[0, 0, 1, 1, 1]])
+        self.assertEqual(frame["S"], [[0, 0, 1]])
+        self.assertEqual(meta["queries"], [[0, "point", 0, 0]])
+
     def test_yields_before_eof_and_allows_removal(self):
         meta = scene(f"scene euler 0 1 1 {BOX} at 1 remove 0".split())
         stream = io.StringIO("startup message\nW,0,0\n" + BODY + "C,0,0,0,1,1,1,0\nW,1,0\nL,1\n")

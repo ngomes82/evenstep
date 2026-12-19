@@ -7,12 +7,13 @@ from collections import Counter, defaultdict
 EVENT_ARGS = {
     "gravity": 1, "wake": 1, "remove": 1, "remove-solid": 1, "torque": 2,
     "kick": 5, "spin": 3, "impulse": 3, "move": 3, "material": 3,
-    "friction": 3, "solid-friction": 3,
+    "friction": 3, "solid-friction": 3, "filter": 5, "wall-filter": 5,
 }
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1,
-          "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3}
+          "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
+DEFAULT_FILTER = (1, 4294967295, 0, 0)
 
 
 def scene(args):
@@ -32,8 +33,13 @@ def scene(args):
     if mode not in ("rigid", "scene"):
         raise ValueError("use rigid or scene, with output for every tick")
     head = take()
+    if mode == "rigid" and head == "--stats":
+        head = take()
+    report = head == "--events"
+    if report:
+        head = take()
     if mode == "rigid":
-        for flag, size in (("--stats", 0), ("--broad-phase", 1), ("--limits", 2), ("--friction", 2)):
+        for flag, size in (("--broad-phase", 1), ("--limits", 2), ("--friction", 2)):
             if head == flag:
                 for _ in range(size):
                     take()
@@ -49,8 +55,27 @@ def scene(args):
     if any(b[4] <= 0 or b[5] <= 0 for b in bodies):
         raise ValueError("body half sizes must be positive")
     walls, events, queries = [], [], []
+    shapes = ["box"] * count
+    filters, wall_filters = [DEFAULT_FILTER] * count, []
     for token in tokens:
-        if token == "at":
+        if token in ("shape", "filter", "wall-filter"):
+            if mode != "rigid" or events or queries:
+                raise ValueError("place rigid collider definitions before edits and queries")
+            target = wall_filters if token == "wall-filter" else filters
+            index = int(take())
+            if not 0 <= index < len(target):
+                raise ValueError("unknown collider ID")
+            if token == "shape":
+                kind = take()
+                w, h = bodies[index][4:6]
+                if kind not in ("box", "circle", "capsule"):
+                    raise ValueError("unknown shape " + kind)
+                if (kind == "circle" and w != h) or (kind == "capsule" and w < h):
+                    raise ValueError("invalid half sizes for " + kind)
+                shapes[index] = kind
+            else:
+                target[index] = numbers(4)
+        elif token == "at":
             tick, action = int(take()), take()
             if queries or not 1 <= tick <= ticks or (events and tick < events[-1][0]):
                 raise ValueError("schedule edits in tick order before queries")
@@ -61,8 +86,8 @@ def scene(args):
             tick, kind = int(take()), take()
             if not 0 <= tick <= ticks:
                 raise ValueError("query tick is outside the replay")
-            while kind in ("bodies", "walls", "awake", "skip-body", "skip-wall"):
-                if kind.startswith("skip-"):
+            while kind in ("bodies", "walls", "awake", "physical", "mask", "skip-body", "skip-wall"):
+                if kind.startswith("skip-") or kind == "mask":
                     take()
                 kind = take()
             if kind not in QUERY_ARGS:
@@ -72,8 +97,10 @@ def scene(args):
             if events or queries:
                 raise ValueError("place wall bounds before edits and queries")
             walls.append([int(token), *numbers(3)])
+            wall_filters.append(DEFAULT_FILTER)
     return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies,
-                walls=walls, events=events, queries=queries)
+                walls=walls, events=events, queries=queries, shapes=shapes, report=report,
+                filters=filters, wallFilters=wall_filters)
 
 
 def frames(stream, meta):
@@ -117,7 +144,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [],
-                     "C": [], "F": [], "T": [], "H": [], "O": [], "U": []}
+                     "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
             expected += 1
             continue
@@ -137,6 +164,8 @@ def frames(stream, meta):
                     raise ValueError(f"unknown query target on line {line}")
         if tag in ("D", "Q"):
             frame[tag] = values
+        elif tag == "Y":
+            frame["sensorLimits"] = values[0]
         elif tag == "L":
             frame["limited"] = True
         else:

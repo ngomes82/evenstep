@@ -282,7 +282,8 @@ impl Query {
         if let Some(r) = self.circle { bounds = expand(bounds, r, r); }
         let legacy = spins.is_empty();
         if filter.walls {
-            for &id in index.spatial(true, bounds, self.delta, walls.len(), legacy).iter() {
+            for slot in index.spatial(true, bounds, self.delta, walls.len(), legacy).iter() {
+                let id = *slot;
                 if let Some(skip) = filter.exclude_wall {
                     if id == skip { continue; }
                 }
@@ -293,7 +294,8 @@ impl Query {
             }
         }
         if filter.bodies {
-            for &id in index.spatial(false, bounds, self.delta, bodies.len(), legacy).iter() {
+            for slot in index.spatial(false, bounds, self.delta, bodies.len(), legacy).iter() {
+                let id = *slot;
                 if let Some(skip) = filter.exclude_body {
                     if id == skip { continue; }
                 }

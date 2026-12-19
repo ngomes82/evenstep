@@ -68,10 +68,10 @@ fn replay_world(bodies: &mut [Body], gravity: i32, ticks: u32, solids: &[Aabb]) 
     }
     for tick in 1..=ticks {
         let contacts = world::step(bodies, gravity, solids);
-        for (id, body) in bodies.iter().enumerate() {
+        for (id, (body, contact)) in bodies.iter().zip(contacts.iter()).enumerate() {
             let (x, y) = body.position;
             let (vx, vy) = body.velocity;
-            let (nx, ny) = contacts[id];
+            let (nx, ny) = *contact;
             println!("{},{},{},{},{},{},{},{}", tick, id, x, y, vx, vy, nx, ny);
         }
     }

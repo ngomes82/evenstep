@@ -136,12 +136,26 @@ fn first_impact(paths: &[Path]) -> Option<(usize, usize)> {
     if best.excess < 0 { None } else { Some((best.a, best.b)) }
 }
 
+// At contact the centers differ by exactly width. Exchange the remaining
+// paths with that offset, without rounding a time or position.
+fn exchange(left: &mut Path, right: &mut Path) {
+    let width = left.half as i64 + right.half as i64;
+    let end = left.end;
+    let speed = left.speed;
+    left.end = right.end.saturating_sub(width);
+    right.end = end.saturating_add(width);
+    left.speed = right.speed;
+    right.speed = speed;
+    left.normal = -1;
+    right.normal = 1;
+}
+
 fn solve(paths: &mut [Path]) {
     // Each exchange removes a velocity inversion in spatial order. Each wall
     // removes a nonzero velocity. This also terminates for touching chains.
     while let Some((a, b)) = first_impact(paths) {
         if a == b {
-            let p = &mut paths[a];
+            let p = paths.get_mut(a).expect("wall impact must identify a path");
             if p.speed > 0 {
                 p.end = p.high;
                 p.normal = -1;
@@ -151,21 +165,33 @@ fn solve(paths: &mut [Path]) {
             }
             p.speed = 0;
         } else {
-            // At contact the centers differ by exactly width. Exchange the
-            // remaining paths with that offset, without rounding a time or position.
-            let width = paths[a].half as i64 + paths[b].half as i64;
-            let end_a = paths[b].end.saturating_sub(width);
-            let end_b = paths[a].end.saturating_add(width);
-            let speed_a = paths[b].speed;
-            let speed_b = paths[a].speed;
-            paths[a].end = end_a;
-            paths[b].end = end_b;
-            paths[a].speed = speed_a;
-            paths[b].speed = speed_b;
-            paths[a].normal = -1;
-            paths[b].normal = 1;
+            // Split in ID order to borrow disjoint paths, then resolve in spatial order.
+            let (i, j) = if a < b { (a, b) } else { (b, a) };
+            if j >= paths.len() {
+                panic!("impact index out of bounds");
+            }
+            let (before, after) = paths.split_at_mut(j);
+            let first = before.get_mut(i).expect("missing first impact path");
+            let second = after.first_mut().expect("missing second impact path");
+            if a < b {
+                exchange(first, second);
+            } else {
+                exchange(second, first);
+            }
         }
     }
+}
+
+// Only narrow after all impacts have been resolved, at the Q16.16 limits.
+#[total]
+fn coordinate(end: i64) -> i32 {
+    if end < i32::MIN as i64 {
+        return i32::MIN;
+    }
+    if end > i32::MAX as i64 {
+        return i32::MAX;
+    }
+    end as i32
 }
 
 /// Advance a valid scene at 60 Hz. Slice order is the stable body ID.
@@ -179,7 +205,7 @@ pub fn step(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32
     }
     solve(paths.as_mut_slice());
     for (body, path) in bodies.iter_mut().zip(paths.iter()) {
-        body.position.0 = path.end as i32;
+        body.position.0 = coordinate(path.end);
         body.velocity.0 = path.speed;
         normals.push((path.normal, 0));
     }
@@ -188,10 +214,10 @@ pub fn step(bodies: &mut [Body], gravity: i32, solids: &[Aabb]) -> Vec<(i32, i32
         paths.push(project(body, solids, true));
     }
     solve(paths.as_mut_slice());
-    for (i, body) in bodies.iter_mut().enumerate() {
-        body.position.1 = paths[i].end as i32;
-        body.velocity.1 = paths[i].speed;
-        normals[i].1 = paths[i].normal;
+    for ((body, path), normal) in bodies.iter_mut().zip(paths.iter()).zip(normals.iter_mut()) {
+        body.position.1 = coordinate(path.end);
+        body.velocity.1 = path.speed;
+        normal.1 = path.normal;
     }
     normals
 }

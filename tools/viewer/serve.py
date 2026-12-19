@@ -42,11 +42,15 @@ class Session:
         self.error = None
         self.demand = 0
         self.next_tick = 0
+        self.geometry = None
         self.lead = max(2, min(12, 24000 // len(meta["bodies"])))
         self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // len(meta["bodies"]))))
 
     def read(self, stream):
         for frame in frames(stream, self.meta):
+            if frame["tick"] == 0 and frame["G"]:
+                # Late readers also need the canonical hulls once tick 0 leaves the window.
+                self.geometry = {"G": frame.pop("G"), "V": frame.pop("V")}
             data = encode(frame)
             with self.changed:
                 self.changed.wait_for(lambda: self.closed or self.next_tick < self.demand + self.lead)
@@ -89,6 +93,7 @@ class Session:
                 self.changed.notify_all()
 
     def batch(self, start):
+        initial = start == 0
         with self.changed:
             if not self.started:
                 self.started = True
@@ -103,6 +108,7 @@ class Session:
             end = min(start + self.lead, self.next_tick)
             payload = [self.window[i - oldest] for i in range(start, end)]
             status = encode({"done": self.done and end == self.next_tick,
+                             "geometry": self.geometry if initial and payload else None,
                              "error": self.error if end == self.next_tick else None})
         return status[:-1] + b',"frames":[' + b','.join(payload) + b']}'
 

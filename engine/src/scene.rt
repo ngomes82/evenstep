@@ -5,6 +5,7 @@ use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
 use crate::collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair, Tracker};
 use crate::constraints;
+use crate::convex::{self, ShapeDistance};
 use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
 use crate::friction::Friction;
@@ -112,6 +113,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             || spins.len() != bodies.len() { return None; }
         for (id, spin) in spins.iter_mut().enumerate() {
             let collider = colliders.bodies.get(id)?;
+            collider.bind(bodies.get_mut(id)?, &mut spin.polygon)?;
             if !collider.valid(bodies.get(id)?.half_size) { return None; }
             spin.rounded = collider.is_circle() || collider.is_capsule();
             spin.angle = rotation::wrap(spin.angle as i64);
@@ -222,6 +224,14 @@ impl<B: BroadPhase> IndexedWorld<B> {
             return None;
         }
         self.spins.get(id)
+    }
+
+    /// Current surface distance between two rigid bodies, independent of filtering.
+    pub fn shape_distance(&self, a: usize, b: usize) -> Option<ShapeDistance> {
+        if a == b { return None; }
+        let first = obb::moving(self.body(a)?, self.spin(a)?);
+        let second = obb::moving(self.body(b)?, self.spin(b)?);
+        Some(convex::distance(&first, &second))
     }
 
     /// Canonical island ID, consecutive quiet ticks, sleeping flag.
@@ -625,6 +635,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         let mut next = Spin::new(angle, omega);
         let old = self.spin(id)?;
         next.rounded = old.rounded;
+        next.polygon = old.copy_polygon();
         next.jointed = old.jointed;
         next.torque = old.torque;
         next.locks = MotionLocks::new(old.locks.x, old.locks.y, old.locks.rotation);

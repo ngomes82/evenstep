@@ -6,6 +6,7 @@ use crate::collision::{Aabb, Body};
 use crate::collider::{Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
+use crate::polygon::Polygon;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
 /// Per-island impact times and per-pair interval visits, respectively.
@@ -52,6 +53,7 @@ pub(crate) struct Path {
     w: i128,
     h: i128,
     round: i128,
+    polygon: Option<Polygon>,
     duration: i64,
 }
 
@@ -100,14 +102,14 @@ impl Path {
                     curvature(slope.2, first.2, duration)),
             elapsed: 0,
             w: wide(b.half_size.0).saturating_sub(round),
-            h: wide(b.half_size.1).saturating_sub(round), round, duration,
+            h: wide(b.half_size.1).saturating_sub(round), round, duration, polygon: s.copy_polygon(),
         }
     }
 
     fn wall(s: &Aabb, duration: i64) -> Self {
         let r = obb::fixed(s);
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
-               elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration }
+               elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration, polygon: None }
     }
 
     fn pose(&self, t: i64) -> Pose {
@@ -121,7 +123,18 @@ impl Path {
         let p = self.pose(t);
         let mut r = obb::oriented((p.0, p.1), p.2, self.w, self.h);
         r.round = self.round;
+        r.attach(self.polygon.as_ref());
         r
+    }
+
+    // Keep the endpoint's vertex allocation when bisecting or advancing.
+    fn resample(&self, t: i64, r: &mut Rect) {
+        let p = self.pose(t);
+        r.center = (p.0, p.1);
+        r.u = rotation::axis_at(p.2);
+        r.v = obb::tangent(r.u);
+        r.edges.clear();
+        r.attach(self.polygon.as_ref());
     }
 
     // Bound each corner's departure from its endpoint chord with the
@@ -292,9 +305,9 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     if outside(x, dx, reach) || outside(y, dy, reach) {
         return;
     }
-    let start_a = a.shape(0);
-    let start_b = b.shape(0);
-    let initial = obb::separation(&start_a, &start_b).0;
+    let mut a0 = a.shape(0);
+    let mut b0 = b.shape(0);
+    let initial = obb::separation(&a0, &b0).0;
     // The velocity solver already handled an initial touching face.
     // Allow half a raw unit of compression before requesting another
     // impact, so a sliding/resting contact cannot consume time repeatedly.
@@ -313,6 +326,10 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     } else { limit };
     let mut pending = Vec::new();
     pending.push((0i64, best.time));
+    let mut a1 = a.shape(best.time);
+    let mut b1 = b.shape(best.time);
+    let mut from = 0i64;
+    let mut to = best.time;
     let mut budget = limits.intervals;
     while let Some((lo, hi)) = pending.pop() {
         if budget == 0 {
@@ -323,10 +340,16 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         budget = budget.saturating_sub(1);
         stats.intervals = stats.intervals.saturating_add(1);
         let span = hi.saturating_sub(lo);
-        let a0 = a.shape(lo);
-        let b0 = b.shape(lo);
-        let a1 = a.shape(hi);
-        let b1 = b.shape(hi);
+        if lo != from {
+            a.resample(lo, &mut a0);
+            b.resample(lo, &mut b0);
+            from = lo;
+        }
+        if hi != to {
+            a.resample(hi, &mut a1);
+            b.resample(hi, &mut b1);
+            to = hi;
+        }
         let (left, n) = obb::separation(&a0, &b0);
         let bend = a.angular_bound(span).saturating_add(b.angular_bound(span));
         let deviation = relative_curve(a, b, span);
@@ -335,6 +358,20 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         let end_gap = obb::gap(&a1, &b1, n);
         if left > margin && end_gap > margin {
             continue;
+        }
+        // Conservative advancement for convex shapes. The same support
+        // plane bounds every vertex throughout the interval, including
+        // the rotation and acceleration error already included in margin.
+        // Discard only a strictly clear prefix. Fall back to subdivision
+        // when the plane is nearly parallel or gives little progress.
+        if left > margin && span > 1 && (a.polygon.is_some() || b.polygon.is_some()) {
+            let closing = left.saturating_sub(end_gap);
+            let safe = left.saturating_sub(margin).saturating_sub(1)
+                .saturating_mul(span as i128).checked_div(closing).expect("closing plane");
+            if safe > (span / 2) as i128 && safe < span as i128 {
+                pending.push((lo.saturating_add(safe as i64), hi));
+                continue;
+            }
         }
         let (right, m) = obb::separation(&a1, &b1);
         let error_m = bend.saturating_add(projected(deviation, m));

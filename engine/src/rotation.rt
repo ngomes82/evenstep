@@ -4,6 +4,7 @@ use crate::collision::Body;
 use crate::dynamics::velocity;
 use crate::joint::MotionLocks;
 use crate::motion::coordinate;
+use crate::polygon::Polygon;
 
 pub const TURN: i64 = 411775;
 pub(crate) const ONE: i128 = 65536;
@@ -15,6 +16,7 @@ pub struct Spin {
     pub omega: i32,
     pub(crate) torque: i128,
     pub(crate) rounded: bool,
+    pub(crate) polygon: Option<Polygon>,
     pub locks: MotionLocks,
     pub(crate) jointed: bool,
     pub(crate) phase: i128,
@@ -22,8 +24,14 @@ pub struct Spin {
 
 impl Spin {
     pub fn new(angle: i32, omega: i32) -> Self {
-        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false,
+        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false, polygon: None,
                locks: MotionLocks::new(false, false, false), jointed: false, phase: angle as i128 }
+    }
+
+    pub fn polygon(&self) -> Option<&Polygon> { self.polygon.as_ref() }
+
+    pub(crate) fn copy_polygon(&self) -> Option<Polygon> {
+        Some(self.polygon()?.duplicate())
     }
 }
 
@@ -50,6 +58,7 @@ pub fn inertia(body: &Body) -> i128 {
 // 3I/m = l²+r² + [pi*r*(4l²+r²)+16*l*r²] / [2*(4l+pi*r)].
 // Split the division before multiplying by mass to stay within i128.
 pub(crate) fn shape_moment(body: &Body, spin: &Spin) -> i128 {
+    if let Some(p) = spin.polygon() { return p.moment(body.mass); }
     if !spin.rounded { return moment(body); }
     let m = body.mass as i128;
     let r = body.half_size.1 as i128;

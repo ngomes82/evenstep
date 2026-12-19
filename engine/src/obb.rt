@@ -6,6 +6,8 @@ use crate::broad_phase::{Bounds, BroadPhase, Index, wall_bounds};
 use crate::collision::{self, Aabb, Body};
 use crate::collider::{Colliders, ContactPair, Tracker};
 use crate::contacts::{self, Contact, Manifold};
+use crate::convex;
+use crate::polygon::Polygon;
 use crate::rounded;
 use crate::dynamics::Control;
 use crate::friction::Friction;
@@ -47,21 +49,35 @@ pub(crate) struct Rect {
     pub w: i128,
     pub h: i128,
     pub round: i128,
+    // Empty for the specialized box, disk and capsule paths. Otherwise
+    // each entry is a world vertex and the outward normal of its next edge.
+    pub edges: Vec<(V, V)>,
+}
+
+impl Rect {
+    pub(crate) fn attach(&mut self, polygon: Option<&Polygon>) {
+        if let Some(p) = polygon {
+            self.round = wide(p.radius());
+            p.transform(self.center, self.u, self.v, &mut self.edges);
+        }
+    }
 }
 
 pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
     let u = rotation::axis_at(angle);
-    Rect { center, u, v: tangent(u), w, h, round: 0 }
+    Rect { center, u, v: tangent(u), w, h, round: 0, edges: Vec::new() }
 }
 
 pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
     let u = rotation::axis(spin.angle);
     let round = if spin.rounded { wide(body.half_size.1) } else { 0 };
-    Rect {
+    let mut r = Rect {
         center: (wide(body.position.0), wide(body.position.1)),
         u, v: tangent(u), w: wide(body.half_size.0).saturating_sub(round),
-        h: wide(body.half_size.1).saturating_sub(round), round,
-    }
+        h: wide(body.half_size.1).saturating_sub(round), round, edges: Vec::new(),
+    };
+    r.attach(spin.polygon());
+    r
 }
 
 pub(crate) fn fixed(s: &Aabb) -> Rect {
@@ -69,7 +85,7 @@ pub(crate) fn fixed(s: &Aabb) -> Rect {
     let h = wide(s.y.1).saturating_sub(wide(s.y.0)) / 2;
     Rect {
         center: (wide(s.x.0).saturating_add(w), wide(s.y.0).saturating_add(h)),
-        u: (UNIT, 0), v: (0, UNIT), w, h, round: 0,
+        u: (UNIT, 0), v: (0, UNIT), w, h, round: 0, edges: Vec::new(),
     }
 }
 
@@ -84,6 +100,7 @@ pub(crate) fn radius(r: &Rect, n: V) -> i128 {
 // guard for the Q30 rotation approximation, including very long bars.
 pub(crate) fn bounds(r: &Rect) -> Bounds {
     let guard = UNIT.saturating_add(r.w.saturating_add(r.h).saturating_mul(32) / UNIT);
+    if !r.edges.is_empty() { return convex::bounds(r, guard); }
     let x = radius(r, (UNIT, 0)).saturating_add(guard);
     let y = radius(r, (0, UNIT)).saturating_add(guard);
     (r.center.0.saturating_sub(x), r.center.1.saturating_sub(y),
@@ -100,6 +117,7 @@ struct Face {
 
 // Signed separation on the directed axis, in raw units with Q30 guard bits.
 pub(crate) fn gap(a: &Rect, b: &Rect, n: V) -> i128 {
+    if !a.edges.is_empty() || !b.edges.is_empty() { return convex::gap(a, b, n); }
     dot(sub(a.center, b.center), n).saturating_sub(radius(a, n)).saturating_sub(radius(b, n))
 }
 
@@ -145,6 +163,7 @@ fn closest(a: &Rect, b: &Rect) -> Face {
 }
 
 pub(crate) fn separation(a: &Rect, b: &Rect) -> (i128, V) {
+    if !a.edges.is_empty() || !b.edges.is_empty() { return convex::separation(a, b); }
     let face = closest(a, b);
     (neg(face.depth), face.normal)
 }
@@ -155,6 +174,7 @@ fn sat(a: &Rect, b: &Rect) -> Option<Face> {
 }
 
 pub(crate) fn overlaps(a: &Rect, b: &Rect) -> bool {
+    if !a.edges.is_empty() || !b.edges.is_empty() { return raw(neg(convex::separation(a, b).0)) > 0; }
     if let Some(face) = sat(a, b) {
         return raw(face.depth) > 0;
     }
@@ -199,6 +219,7 @@ fn project(p: V, origin: V, out: V) -> Option<V> {
 }
 
 fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
+    if !a.edges.is_empty() || !b.edges.is_empty() { return convex::manifold(a, b); }
     let face = sat(a, b)?;
     if a.round > 0 || b.round > 0 {
         return Some(rounded::manifold(a, b, face.normal, face.depth, face.axis));
@@ -241,7 +262,7 @@ fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
         .saturating_add(code.saturating_mul(4))
         .saturating_add(if sign > 0 { 4 } else { 0 }).saturating_add(slot);
     let direction = (raw(face.normal.0.saturating_mul(ONE)), raw(face.normal.1.saturating_mul(ONE)));
-    Some(Manifold { direction, point, second, depth: raw(face.depth), feature })
+    Some(Manifold { direction, point, second, depth: raw(face.depth), feature, second_feature: 0 })
 }
 
 fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders,

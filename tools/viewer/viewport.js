@@ -5,6 +5,55 @@ const on = id => el(id).checked;
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
 const TAU = 2 * Math.PI;
 
+// Local, Y-up coordinates. The signed half-planes cover the core. The
+// nearest clamped edge also includes the circular sectors at convex tips.
+function contains({vertices, radius}, x, y) {
+  let inside = true;
+  for (let i = 0; i < vertices.length; ++i) {
+    const p = vertices[i], q = vertices[(i + 1) % vertices.length];
+    const dx = q.x - p.x, dy = q.y - p.y, u = x - p.x, v = y - p.y;
+    if (dx * v < dy * u) inside = false;
+    const t = clamp((dx * u + dy * v) / (dx * dx + dy * dy), 0, 1);
+    if (Math.hypot(u - t * dx, v - t * dy) <= radius) return true;
+  }
+  return inside;
+}
+
+function polygonPath(ctx, {vertices, radius}, scale) {
+  let previous = vertices[vertices.length - 1];
+  for (const p of vertices) {
+    const x = p.x * scale, y = -p.y * scale;
+    if (radius) {
+      ctx.arc(x, y, radius * scale, Math.atan2(-previous.ny, previous.nx),
+              Math.atan2(-p.ny, p.nx), true);
+    } else ctx.lineTo(x, y);
+    previous = p;
+  }
+  ctx.closePath();
+}
+
+function hullOverlay(ctx, poly, scale) {
+  const vertices = poly.vertices;
+  const labels = on('vertices'), normals = on('faces');
+  if (!labels && !normals) return;
+  ctx.fillStyle = '#ffecad';
+  ctx.font = 'bold 10px Consolas, monospace';
+  ctx.textAlign = 'left';
+  for (let i = 0; i < vertices.length; ++i) {
+    const p = vertices[i], q = vertices[(i + 1) % vertices.length];
+    if (normals) {
+      const x = (p.x + q.x) / 2 + poly.radius * p.nx;
+      const y = (p.y + q.y) / 2 + poly.radius * p.ny;
+      arrow(ctx, x * scale, -y * scale, p.nx * 19, -p.ny * 19, '#78e6e1');
+    }
+    if (labels) {
+      ctx.fillStyle = '#ffecad';
+      dot(ctx, p.x * scale, -p.y * scale, 2.8);
+      ctx.fillText(i, p.x * scale + 5, -p.y * scale - 4);
+    }
+  }
+}
+
 export function color(b) {
   if (b.frozen) return '#fb8177';
   if (b.sleep) return '#8999b3';
@@ -119,11 +168,15 @@ export class Viewport {
     this.cy -= (y - this.height / 2 - 12) * diff;
   }
 
-  pick(frame, x, y) {
+  pick(frame, screenX, screenY) {
     for (let i = frame.bodies.length - 1; i >= 0; --i) {
       const b = frame.bodies[i];
-      const dx = x - this.X(b.x), dy = this.Y(b.y) - y;
+      const dx = screenX - this.X(b.x), dy = this.Y(b.y) - screenY;
       const c = Math.cos(b.a), s = Math.sin(b.a);
+      if (b.poly) {
+        if (contains(b.poly, (dx * c + dy * s) / this.scale, (dy * c - dx * s) / this.scale)) return b.id;
+        continue;
+      }
       const x = Math.abs(dx * c + dy * s), y = Math.abs(dy * c - dx * s);
       const h = Math.max(3, b.h * this.scale);
       if (b.shape === 'box') {
@@ -214,13 +267,21 @@ export class Viewport {
       ctx.setLineDash([6, 4]);
     }
     ctx.beginPath();
-    if (b.shape === 'circle') ctx.arc(0, 0, h, 0, TAU);
+    if (b.poly) polygonPath(ctx, b.poly, this.scale);
+    else if (b.shape === 'polygon') {
+      // The canonical hull arrives in the first replay batch.
+      ctx.setLineDash([3, 5]);
+      ctx.fillStyle = 'transparent';
+      ctx.rect(-w, -h, w * 2, h * 2);
+    }
+    else if (b.shape === 'circle') ctx.arc(0, 0, h, 0, TAU);
     else if (b.shape === 'capsule') ctx.roundRect(-w, -h, w * 2, h * 2, h);
     else ctx.rect(-w, -h, w * 2, h * 2);
     ctx.fill();
     ctx.stroke();
     ctx.setLineDash([]);
-    if (Math.min(w, h) > 5) {
+    if (b.poly) hullOverlay(ctx, b.poly, this.scale);
+    else if (b.shape !== 'polygon' && Math.min(w, h) > 5) {
       ctx.lineWidth = 2.5;
       line(ctx, -Math.min(6, w / 2), -h + 3, Math.min(6, w / 2), -h + 3);
     }
@@ -238,12 +299,21 @@ export class Viewport {
       }
     }
     ctx.restore();
+    if (on('centers')) {
+      ctx.strokeStyle = '#eefbff';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, TAU);
+      ctx.stroke();
+      line(ctx, x - 8, y, x + 8, y);
+      line(ctx, x, y - 8, x, y + 8);
+    }
     if (on('ids') && Math.min(w, h) >= 8) {
       ctx.font = 'bold 12px Consolas, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#f0f6ff';
-      ctx.fillText(b.id, x, y);
+      ctx.fillText(b.id, x, y - (on('centers') ? 15 : 0));
     }
     if (on('vectors')) {
       const length = Math.hypot(b.vx, b.vy);
@@ -279,7 +349,22 @@ export class Viewport {
       dot(ctx, u, v, 3);
       arrow(ctx, u, v, nx * 17, -ny * 17, '#ff937f');
     };
-    for (const [, , , x, y, nx, ny] of frame.P) mark(x / ONE, y / ONE, nx / ONE, ny / ONE);
+    const features = new Map();
+    if (on('features')) {
+      for (const [a, b, wall, first, second] of frame.K)
+        features.set([a, b, wall].join(), [first, second]);
+    }
+    for (const [a, b, wall, x, y, nx, ny] of frame.P) {
+      if (on('normals')) mark(x / ONE, y / ONE, nx / ONE, ny / ONE);
+      const feature = features.get([a, b, wall].join())?.shift();
+      if (feature >= 0) {
+        ctx.fillStyle = '#ffddac';
+        ctx.font = 'bold 11px Consolas, monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText('#' + feature, this.X(x / ONE) + 5, this.Y(y / ONE) - 8);
+      }
+    }
+    if (!on('normals')) return;
     // Legacy C rows contain only an axis and side. Draw the overlap midpoint.
     for (const [a, b, wall, vertical, sign] of frame.C) {
       const owner = frame.byId.get(a), other = frame.byId.get(b);
@@ -302,7 +387,16 @@ export class Viewport {
       const [x, y, a, b, angle, ex, ey] = raw.map(v => v / ONE);
       const u = this.X(x), v = this.Y(y);
       ctx.setLineDash([5, 4]);
-      if (kind === 'circle') {
+      if (kind === 'distance') {
+        const [, distance, ax, ay, bx, by] = frame.A.find(row => row[0] === index);
+        const l = this.X(ax / ONE), t = this.Y(ay / ONE), r = this.X(bx / ONE), b = this.Y(by / ONE);
+        line(ctx, l, t, r, b);
+        dot(ctx, l, t, 3);
+        dot(ctx, r, b, 3);
+        ctx.textAlign = 'center';
+        ctx.font = 'bold 12px Consolas, monospace';
+        ctx.fillText((distance / ONE).toFixed(3) + ' u', (l + r) / 2, (t + b) / 2 - 10);
+      } else if (kind === 'circle') {
         ctx.beginPath();
         ctx.arc(u, v, a * this.scale, 0, TAU);
         ctx.stroke();
@@ -474,7 +568,7 @@ export class Viewport {
     for (const body of frame.bodies) {
       this.body(body, body.id === selected, marked.has(body.id), bodies.has(body.id));
     }
-    if (on('normals')) this.contacts(frame);
+    if (on('normals') || on('features')) this.contacts(frame);
     if (on('joints')) {
       for (const j of frame.joints) this.joint(j, frame, j.id === selectedJoint);
     }

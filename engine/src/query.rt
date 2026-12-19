@@ -4,6 +4,7 @@
 use crate::broad_phase::{self, BroadPhase, Index, Order, expand, high, low};
 use crate::collision::{Aabb, Body};
 use crate::collider::{Colliders, CollisionFilter};
+use crate::convex;
 use crate::rounded::{approaching, support};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect, add, dot, magnitude, neg, radius, raw, reverse, scale, sub, tangent, wide};
@@ -131,7 +132,7 @@ impl Interval {
 }
 
 fn intersect(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
-    if target.round != 0 { return curved(probe, delta, target); }
+    if target.round != 0 || !target.edges.is_empty() { return curved(probe, delta, target); }
     let offset = sub(probe.center, target.center);
     let mut interval = Interval::new();
     // A point adds no axes. Test target axes first to resolve corner ties.
@@ -168,7 +169,7 @@ fn curved(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
     let mut lo = 1i128;
     let mut hi = full;
     let mut r = Rect { center: probe.center, u: probe.u, v: probe.v,
-                       w: probe.w, h: probe.h, round: 0 };
+                       w: probe.w, h: probe.h, round: 0, edges: Vec::new() };
     while lo <= hi {
         let mid = lo.saturating_add(hi) / 2;
         let time = (mid, full);
@@ -179,10 +180,11 @@ fn curved(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
             hit.normal = n;
             hit.enter = time;
             hi = mid.saturating_sub(1);
-        } else if approaching(&r, target, delta, n) {
-            lo = mid.saturating_add(1);
         } else {
-            hi = mid.saturating_sub(1);
+            let closing = if target.edges.is_empty() { approaching(&r, target, delta, n) }
+                          else { convex::approaching(&r, target, delta, n) };
+            if closing { lo = mid.saturating_add(1); }
+            else { hi = mid.saturating_sub(1); }
         }
     }
     if hit.inside { None } else { Some(hit) }
@@ -192,7 +194,8 @@ fn contact(probe: &Rect, center: V, target: &Rect, n: V) -> V {
     if probe.w == 0 && probe.h == 0 { return center; }
     let (a, ra) = support(probe, center, reverse(n));
     if ra == 0 { return a; }
-    let (b, rb) = support(target, target.center, n);
+    let (b, rb) = if target.edges.is_empty() { support(target, target.center, n) }
+                  else { convex::support_face(target, n) };
     if rb == 0 { return b; }
     // Parallel edges have a segment of contact. Use its midpoint.
     let t = tangent(n);
@@ -282,7 +285,8 @@ impl Query {
 
     fn consider(&mut self, target: QueryTarget, r: &Rect) {
         if let Some(radius) = self.circle {
-            let inside = if r.round > 0 { obb::separation(&self.probe, r).0 <= radius }
+            let inside = if !r.edges.is_empty() { convex::within_disk(&self.probe, r, radius) }
+                else if r.round > 0 { obb::separation(&self.probe, r).0 <= radius }
                 else { within_circle(self.probe.center, radius, r) };
             if inside { self.targets.push(target); }
             return;

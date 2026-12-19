@@ -15,6 +15,7 @@ pub struct Manifold {
     pub second: Option<(i128, i128)>,
     pub depth: i128,
     pub feature: i32,
+    pub second_feature: i32,
 }
 
 #[derive(Drop)]
@@ -105,11 +106,23 @@ fn same_face(p: &Contact, c: &Contact) -> bool {
                     .saturating_add(old.direction.1.saturating_mul(new.direction.1));
                 if dot < 3865470566 { return false; }
             }
+            if old.feature >= 1024 && new.feature >= 1024 {
+                return old.feature == new.feature
+                    || (old.second.is_some() && old.second_feature == new.feature)
+                    || (new.second.is_some() && (old.feature == new.second_feature
+                        || (old.second.is_some() && old.second_feature == new.second_feature)));
+            }
             return old.feature == new.feature;
         }
         return false;
     }
     c.manifold.is_none() && p.vertical == c.vertical && p.normal == c.normal
+}
+
+fn cached_load(c: &Contact, old: &Manifold, id: i32) -> i128 {
+    if old.feature == id { c.impulse }
+    else if old.second.is_some() && old.second_feature == id { c.impulse2 }
+    else { 0 }
 }
 
 pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Contact>) -> Vec<Contact> {
@@ -127,6 +140,13 @@ pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Conta
             if !earlier(c, p) && same_face(p, c) {
                 c.impulse = p.impulse;
                 c.impulse2 = p.impulse2;
+                if let Some(m) = c.manifold.as_ref() {
+                    if m.feature >= 1024 {
+                        let old = p.manifold.as_ref().expect("matching manifold");
+                        c.impulse = cached_load(p, old, m.feature);
+                        c.impulse2 = if m.second.is_some() { cached_load(p, old, m.second_feature) } else { 0 };
+                    }
+                }
                 c.tangent_impulse = p.tangent_impulse;
                 c.sliding = p.sliding;
                 c.friction = p.friction.duplicate();

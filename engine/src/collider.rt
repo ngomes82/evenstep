@@ -1,4 +1,8 @@
-//! One collider per rigid body or static wall. IDs are the world's stable slots.
+//! Geometry and filters are separate from body dynamics. The current
+//! single attachment uses the body slot as its stable collider ID.
+
+use crate::collision::Body;
+use crate::polygon::Polygon;
 
 #[derive(Drop)]
 pub struct CollisionFilter {
@@ -29,20 +33,54 @@ impl CollisionFilter {
 pub struct Collider {
     pub filter: CollisionFilter,
     pub(crate) kind: u8,
+    polygon: Option<Polygon>,
+    density: Option<i32>,
     pub(crate) excluded: Vec<usize>,
 }
 
 impl Collider {
-    pub fn rectangle() -> Self { Self { filter: CollisionFilter::standard(), kind: 0, excluded: Vec::new() } }
-    pub fn circle() -> Self { Self { filter: CollisionFilter::standard(), kind: 1, excluded: Vec::new() } }
-    pub fn capsule() -> Self { Self { filter: CollisionFilter::standard(), kind: 2, excluded: Vec::new() } }
+    fn shape(kind: u8, polygon: Option<Polygon>) -> Self {
+        Self { filter: CollisionFilter::standard(), kind, polygon, density: None, excluded: Vec::new() }
+    }
+
+    pub fn rectangle() -> Self { Self::shape(0, None) }
+    pub fn circle() -> Self { Self::shape(1, None) }
+    pub fn capsule() -> Self { Self::shape(2, None) }
+    pub fn polygon(poly: Polygon) -> Self { Self::shape(3, Some(poly)) }
+    pub fn geometry(&self) -> Option<&Polygon> { self.polygon.as_ref() }
+
+    /// Density is a construction option. Later material edits set mass directly.
+    pub fn set_density(&mut self, density: i32) -> Option<()> {
+        let _ = self.geometry()?.mass(density)?;
+        self.density = Some(density);
+        Some(())
+    }
+
+    pub(crate) fn bind(&self, body: &mut Body, geometry: &mut Option<Polygon>) -> Option<()> {
+        *geometry = None;
+        if let Some(poly) = self.geometry() {
+            body.half_size = poly.half_size();
+            if let Some(d) = self.density { body.mass = poly.mass(d)?; }
+            *geometry = Some(poly.duplicate());
+        }
+        Some(())
+    }
 
     pub fn is_circle(&self) -> bool { self.kind == 1 }
     pub fn is_capsule(&self) -> bool { self.kind == 2 }
 
-    pub fn set_shape(&mut self, shape: Collider) { self.kind = shape.kind; }
+    pub fn set_shape(&mut self, shape: Collider) {
+        let Collider { kind, density, polygon, .. } = shape;
+        self.kind = kind;
+        self.density = density;
+        self.polygon = polygon;
+    }
 
     pub(crate) fn valid(&self, size: (i32, i32)) -> bool {
+        if let Some(p) = self.geometry() {
+            let h = p.half_size();
+            return h.0 == size.0 && h.1 == size.1;
+        }
         if self.is_circle() { size.0 == size.1 }
         else if self.is_capsule() { size.0 >= size.1 }
         else { true }

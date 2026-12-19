@@ -9,6 +9,20 @@ const rate = 60;
 const history = new Map();
 let meta, view, preview, selected = 0, follow = false, capacity;
 let selectedJoint = 0;
+const polygons = new Map();
+
+function geometry({G, V}) {
+  for (const [id, area, mass, cx, cy, radius] of G) {
+    polygons.set(id, {area: area / ONE, mass: mass / ONE, radius: radius / ONE,
+                      cx: cx / ONE, cy: cy / ONE, vertices: [], w: 0, h: 0});
+  }
+  for (const [id, , x, y, nx, ny] of V) {
+    const p = polygons.get(id);
+    p.vertices.push({x: x / ONE, y: y / ONE, nx: nx / ONE, ny: ny / ONE});
+    p.w = Math.max(p.w, Math.abs(x / ONE) + p.radius);
+    p.h = Math.max(p.h, Math.abs(y / ONE) + p.radius);
+  }
+}
 let tick = 0, newest = -1, oldest = 0, done = false, failure = null;
 let playing = true, dirty = true, pendingStep = false, previousTime = 0, carry = 0;
 
@@ -22,10 +36,12 @@ function decode(frame) {
   const rotation = new Map(frame.R.map(r => [r[0], r]));
   const frozen = new Set(frame.F.flat());
   frame.bodies = frame.B.map(([id, x, y, vx, vy, island, quiet, sleep]) => {
-    const [, a, spin] = rotation.get(id) || [id, 0, 0];
+    const [, a, spin, inertia] = rotation.get(id) || [id, 0, 0];
+    const poly = polygons.get(id);
     const [, , , , w, h, m] = meta.bodies[id];
     return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
-            a: a / ONE, spin: spin / ONE, w: w / ONE, h: h / ONE, mass: m / ONE,
+            a: a / ONE, spin: spin / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
+            poly, mass: poly?.mass ?? m / ONE, inertia: inertia == null ? null : Number(inertia) / ONE,
             shape: meta.shapes[id], filter: meta.filters[id], locks: meta.locks[id],
             island, quiet, sleep, frozen: frozen.has(id)};
   });
@@ -146,7 +162,16 @@ function updateInspector(frame) {
   text('angle', body ? (body.a * 180 / Math.PI).toFixed(1) + '°' : '—');
   text('spin', body ? body.spin.toFixed(3) + ' rad/s' : '—');
   text('mass', body ? body.mass.toFixed(3) : '—');
-  text('shape', body ? body.shape + (body.filter[3] ? ' · sensor' : '') : '—');
+  text('inertia', body?.inertia == null ? '—' : body.inertia.toFixed(4));
+  const poly = body?.poly;
+  const shape = poly ? (poly.radius ? 'Rounded ' : '') + poly.vertices.length + '-gon' : body?.shape;
+  text('shape', body ? shape + (body.filter[3] ? ' · sensor' : '') : '—');
+  for (const item of document.querySelectorAll('.polygonInfo')) item.hidden = !poly;
+  if (poly) {
+    text('area', poly.area.toFixed(4));
+    text('radius', poly.radius.toFixed(4));
+    text('centroid', pair(poly.cx, poly.cy));
+  }
   text('filter', body ? body.filter[0] + ' / ' + body.filter[1] : '—');
   text('island', body && frame !== preview ? body.island : '—');
   text('locks', body ? ['X', 'Y', 'Rotation'].filter((_, i) => body.locks & (1 << i)).join(', ') || 'None' : '—');
@@ -261,6 +286,7 @@ async function pump() {
       continue;
     }
     const response = await get('/frames?start=' + (newest + 1));
+    if (response.geometry) geometry(response.geometry);
     for (const f of response.frames) {
       if (f.tick !== newest + 1) {
         // A second tab may have advanced beyond our server window.
@@ -268,6 +294,7 @@ async function pump() {
         oldest = tick = f.tick;
       }
       history.set(f.tick, decode(f));
+      if (newest < 0 && response.geometry && view.zoom === 1 && !follow) view.fit(history.get(f.tick));
       newest = f.tick;
       while (history.size > capacity) history.delete(oldest++);
       if (tick < oldest) tick = oldest;
@@ -363,7 +390,7 @@ async function main() {
   capacity = Math.max(12, Math.min(1801, Math.floor(150000 / (meta.bodies.length + meta.joints.length))));
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
-  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [],
+  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [],
     B: meta.bodies.map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
     R: meta.bodies.map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);

@@ -21,7 +21,7 @@ pub(crate) fn length(d: V) -> i128 {
     if x.saturating_mul(x) < squared { x.saturating_add(1) } else { x }
 }
 
-fn normal(d: V) -> (V, i128) {
+pub(crate) fn normal(d: V) -> (V, i128) {
     // Scale short differences up before the square root. For extreme
     // opposite corners, scale down so both squares fit in i128.
     let m = high(magnitude(d.0), magnitude(d.1));
@@ -113,5 +113,5 @@ pub(crate) fn manifold(a: &Rect, b: &Rect, n: V, depth: i128, axis: i32) -> Mani
         }
     }
     let direction = (raw(n.0.saturating_mul(ONE)), raw(n.1.saturating_mul(ONE)));
-    Manifold { direction, point: first, second, depth: raw(depth), feature }
+    Manifold { direction, point: first, second, depth: raw(depth), feature, second_feature: 0 }
 }

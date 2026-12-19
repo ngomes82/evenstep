@@ -27,7 +27,95 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.6 · Joints, motors and substepping
+## v0.8.7 · Convex and rounded polygons
+
+Drop 15 sharp and rounded polygons into a bin. Select body 1 and enable
+**Hull vertices** and **Face normals** to see how the rounded surface
+extends beyond its four vertices.
+
+```sh
+python3 tools/viewer/serve.py --demo polygon-avalanche
+```
+
+The [eight new viewer demos](tools/viewer/README.md#polygon-demos) also
+cover stacking, rotational impacts, ramps, pinball and jointed mechanisms.
+Each rigid body still has one collider. The hammer, vehicle and claw use
+joints to connect separate bodies.
+
+### Define a polygon
+
+Add the shape after the body and wall rows in a `rigid` or `rigid-final`
+replay. Use Q16.16 for the radius, coordinates and density. The body ID
+and point count are ordinary integers.
+
+```text
+shape ID polygon radius count (x y)...
+[density ID value]
+```
+
+- Supply **3–64 local points** in any order. The [hull builder](engine/src/polygon.rt)
+  removes duplicates, interior points and collinear subdivisions. It orders
+  the remaining **3–16 vertices** counterclockwise, starting at the leftmost
+  vertex and breaking ties by lowest Y. The hull fills any recesses in a
+  concave outline. An entirely collinear point set is invalid.
+- Use radius `0` for sharp edges. A positive radius moves each face outward
+  by that distance and joins adjacent faces with circular arcs. The total
+  width and height in local coordinates, including the radius on both
+  sides, must each fit within 1,024 world units.
+- The body position places the **center of mass** in the world. Evenstep
+  recenters the vertices and derives the half sizes from the finished
+  shape. Keep positive half sizes in the body row for the viewer preview.
+  Subtract the reported local centroid from a point in the original drawing
+  to get its body-local joint anchor.
+- The optional `density` line follows the polygon definition. Supply a
+  positive density to set the initial mass to area × density. The result
+  must fit in a positive Q16.16 value. Omit this line to use the mass in
+  the body row. Area, centroid and inertia include the rounded edges and
+  corners. A later `at T material` edit sets mass directly.
+
+### Measure the gap between two bodies
+
+This example places a rounded square at the origin and a unit disk at
+(4, 5). The square's core extends from −1 to +1 on each axis. Its radius
+adds half a unit to every side.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid 0 0 2 \
+  0 0 0 0 98304 98304 65536 0 0 0 \
+  262144 327680 0 0 65536 65536 65536 0 0 0 \
+  shape 0 polygon 32768 4 -65536 -65536 65536 -65536 65536 65536 -65536 65536 \
+  density 0 131072 \
+  shape 1 circle \
+  query 0 distance 0 1
+```
+
+Look for an `A` row beginning with `A,0,0,229376`. The disk center is five
+units from the nearest core vertex at (1, 1). Subtracting the two radii
+leaves **3.5 units** of clearance. The rest of the row gives both surface
+points and a normal pointing from body 1 toward body 0.
+
+### Polygons in Rattle
+
+```rust
+use evenstep::{Collider, Polygon};
+
+fn rounded_part(points: &[(i32, i32)]) -> Option<Collider> {
+    let hull = Polygon::hull(points, 32768)?;
+    let mut part = Collider::polygon(hull);
+    part.set_density(131072)?;
+    Some(part)
+}
+```
+
+Assign the collider to a slot in `colliders.bodies` before calling
+[`World::new_with_colliders`](#rattle-api). Read `world.collider(id)?.geometry()?`
+for the polygon. Its `centroid()` is in the original local coordinates.
+`vertex(i)` returns a centered vertex and `normal(i)` gives the outward
+normal of the edge from that vertex to the next. Use `area()`,
+`mass(density)` and `inertia(mass)` for the shape's mass properties.
+
+## Joints, motors and substepping
 
 Try the robotic arm. Two servos steer the shoulder and elbow while a weld
 holds the payload. Pause at tick 179, select joint 1 and step forward once
@@ -164,8 +252,9 @@ python3 tools/viewer/serve.py --scene tools/viewer/sensor-gate.txt
 ### Shapes and filters
 
 Rigid bodies default to boxes. Add collider definitions after the walls
-and before scheduled edits. Dimensions come from the body's existing
-`half_width` and `half_height` fields.
+and before scheduled edits. Boxes, disks and capsules use the body's
+`half_width` and `half_height` fields. [Polygons](#define-a-polygon)
+derive their dimensions from local points and a radius.
 
 | Definition | Meaning |
 | --- | --- |
@@ -271,7 +360,7 @@ fn clearance(world: &mut World, self_id: usize) -> Option<CastHit> {
 }
 ```
 
-The [world methods](engine/src/scene.rt) take a mutable borrow to reuse
+The [spatial queries](engine/src/scene.rt) below take a mutable borrow to reuse
 index storage. Pass `&QueryFilter` as the last argument. The default
 filter includes sleeping bodies and walls. Set `bodies`, `walls` or
 `sleeping` to `false` to exclude a group, or use `exclude_body` and
@@ -299,7 +388,7 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
   initial center as the point and a zero normal. Starting exactly on a
   face returns a hit with that face's normal.
 - The tree prunes branches along the cast. The narrow phase clips against
-  box axes or searches for first contact on a disk or capsule using
+  box axes or searches for first contact on a disk, capsule or polygon using
   separating planes and 62 fractional time bits. A rotating body
   is sampled at its current angle. Use the simulation's continuous
   collision detection for motion that changes angle during a step.
@@ -357,8 +446,8 @@ sliding state for the next tick.
 
 ### Accelerated continuous collision detection
 
-The `rigid` and `rigid-final` commands search for the first impact
-between moving, rotating boxes and static walls. This box travels four
+The `rigid` and `rigid-final` commands search for the first impact between
+moving bodies or between a body and a static wall. This box travels four
 world units per tick toward a wall only one raw unit thick. Its elastic
 rebound carries it back past the starting point before the tick ends.
 
@@ -454,7 +543,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.6` produces the tag `v0.8.6`. Unchanged versions
+commit. For example, `0.8.7` produces the tag `v0.8.7`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -463,8 +552,9 @@ in `evenstep/toolchain.txt`. The source archive is the Bazel dependency.
 
 ## Rigid bodies
 
-The `rigid` mode simulates boxes, circles and capsules with angular velocity,
-torque and rotational inertia. This example starts two boxes facing each other.
+The `rigid` mode simulates boxes, circles, capsules and convex polygons
+with angular velocity, torque and rotational inertia. This example starts
+two boxes facing each other.
 The first spins under a one-tick torque, then strikes the second off-center.
 
 ```sh
@@ -488,6 +578,8 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
   [shape ID box|circle|capsule]...
+  [shape ID polygon radius count (x y)...]...
+  [density ID value]...
   [filter|wall-filter ID category mask group sensor]...
   [lock ID bits]...
   [joint KIND A B ax ay bx by parameters...]...
@@ -502,7 +594,7 @@ Supply one group per body, then optional axis-aligned static rectangles.
 Ticks, counts and IDs are integers. Physical inputs are signed Q16.16
 integers, so `65536` means one unit.
 
-- Positions are centers, positive Y points up and `ay` is gravity.
+- Positions are centers of mass, positive Y points up and `ay` is gravity.
   Velocities are per second. Half-sizes and mass must be positive.
   Colliding solids can start touching. Their interiors must be disjoint.
   Sensors, filtered pairs and pairs excluded by a joint may start overlapped.
@@ -554,8 +646,8 @@ settings](#motors-servos-and-limits) also accept the `at T` prefix.
 
 ### Replay queries
 
-Append observations after all edits. Use any number of requests with
-the optional filters in the order shown below.
+Append observations after all edits. Use any number of spatial queries
+with the optional filters in the order shown below.
 
 ```text
 query T [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] operation args...
@@ -571,6 +663,12 @@ independently of the pair collision rules. In Rattle, start with
 For example, `query 12 bodies awake skip-body 0 circle 0 0 131072` finds
 awake bodies other than body 0 within two units of the origin at tick 12.
 
+For two distinct live rigid bodies, use [`query T distance A B`](#measure-the-gap-between-two-bodies)
+or `world.shape_distance(a, b)`. This direct lookup ignores collision
+filters and takes no query flags. The returned [`ShapeDistance`](engine/src/convex.rt)
+has fields `distance`, `a`, `b` and `normal`. Touching or overlapping bodies
+report zero distance. For penetration the points can lie on opposing surfaces.
+
 ### Replay records
 
 | Tag | Fields after the tag |
@@ -582,15 +680,24 @@ awake bodies other than body 0 within two units of the origin at tick 12.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
+| `G` | tick, polygon body ID, area, mass, original centroid x and y, radius, hull vertex count |
+| `V` | tick, polygon body ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
 | `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
 | `S` | with `--events`, tick, A, B, B is a wall (0/1) for each current sensor pair |
 | `Y` | with `--events`, tick and unresolved sensor sweep count, omitted when zero |
 | `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
+| `K` | tick, body A, partner B, B is a wall (0/1), first and second contact feature IDs (−1 when the second point is absent) |
 | `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
 | `U` | tick, zero-based query index in input order, result count including zero for a miss |
+| `A` | tick, query index, surface distance, world point A x and y, world point B x and y, normal x and y from B toward A |
 | `O` | tick, query index, wall flag (0/1), ID of overlapping target |
 | `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
+
+Each polygon emits one `G` row and one `V` row per hull vertex in the first
+printed frame. This is tick zero for `rigid` and the final tick for
+`rigid-final`. For contacts involving a polygon, `K` identifies the points
+in the following one or two `P` rows. Feature IDs are local to the pair.
 
 Each live joint emits a `J` row without extra flags. Anchors and axes are
 in world space. The coordinate is length, signed slider travel or unwrapped
@@ -628,11 +735,20 @@ still assumes a box.
 
 For box pairs the [collision detector](engine/src/obb.rt) checks the four
 local face axes and clips the incident edge against the reference face.
-[Rounded bodies](engine/src/rounded.rt) use a point or segment expanded
+[Disks and capsules](engine/src/rounded.rt) use a point or segment expanded
 by a disk. The detector checks face normals and closest vertices, retaining
 two contact points when parallel sides meet. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
 and solves both ends of a face together.
+
+For [polygon contacts](engine/src/convex.rt), the separating axis test
+(SAT) finds the reference face. Edge clipping produces up to two points.
+Feature IDs let the solver reuse the impulse for a point that persists
+when the other point disappears. The Gilbert–Johnson–Keerthi (GJK)
+distance algorithm finds closest points on separated convex cores and
+resolves rounded corner gaps. If GJK stalls or reaches 24 iterations,
+the engine checks vertex and edge pairs directly.
+
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
 between impacts. For sustained sliding without joints it uses the average of initial and
 solved speeds on constrained axes. If an impact shortens a sweep, the
@@ -728,6 +844,8 @@ distance, material mixing, wake behavior and tangential impact response.
 The [joint checks](tests/check_joints.py) cover lock masks, drive limits,
 substep budgets, continuous hinge angles, sliders, ropes, springs and
 sleeping or removing connected bodies.
+The [polygon checks](tests/check_polygons.py) cover hull ordering, mass
+and inertia, corner distances, contact IDs, casts and continuous sweeps.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

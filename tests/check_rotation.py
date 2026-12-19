@@ -106,6 +106,16 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick][tag][row[0]] = row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
+        elif tag == "G":
+            assert len(row) == 7 and row[0] not in frames[tick].get("G", {}), line
+            frames[tick].setdefault("G", {})[row[0]] = row[1:]
+        elif tag == "V":
+            points = frames[tick].setdefault("V", {}).setdefault(row[0], [])
+            assert len(row) == 6 and row[1] == len(points), line
+            points.append(row[2:])
+        elif tag == "K":
+            assert len(row) == 5, line
+            frames[tick].setdefault("K", []).append(row)
         elif tag == "J":
             assert len(row) == 13 and row[0] not in frames[tick].get("J", {}), line
             frames[tick].setdefault("J", {})[row[0]] = row[1:]
@@ -120,8 +130,8 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             assert 0 <= index < len(queries) and queries[index][0] == tick and index not in counts
             counts[index] = count
             frames[tick].setdefault("queries", {})[index] = []
-        elif tag in ("O", "H"):
-            assert len(row) == (3 if tag == "O" else 11), line
+        elif tag in ("O", "H", "A"):
+            assert len(row) == {"O": 3, "H": 11, "A": 8}[tag], line
             frames[tick]["queries"][row[0]].append(row[1:])
         else:
             raise AssertionError(line)

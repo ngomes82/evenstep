@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from replay import frames, scene
-from serve import DEFAULT, Session
+from serve import DEFAULT, DEMOS, Session
 
 
 BOX = "0 65536 0 0 32768 32768 65536 0"
@@ -17,6 +17,41 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_polygon_scenes(self):
+        for name in ("polygon-avalanche", "hexagon-stack", "spinning-blade", "polygon-pinball",
+                     "inclined-ramps", "compound-hammer", "compound-vehicle", "mechanical-claw"):
+            with self.subTest(name=name):
+                meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
+                self.assertIn("polygon", meta["shapes"])
+                self.assertGreater(meta["ticks"], 0)
+        self.assertEqual(len(meta["joints"]), 5)
+
+    def test_polygon_geometry_and_distance(self):
+        meta = scene((f"rigid 0 0 2 {BOX} 0 0 262144 0 0 0 32768 32768 65536 0 0 0 "
+                      "shape 0 polygon 0 3 -32768 -32768 65536 -32768 -32768 65536 "
+                      "density 0 65536 query 0 distance 0 1").split())
+        stream = ("W,0,0\n" + BODY + ROTATION +
+                  "G,0,0,73728,73728,0,0,0,3\n"
+                  "V,0,0,0,-32768,-32768,0,-65536\nV,0,0,1,65536,-32768,46341,46341\n"
+                  "V,0,0,2,-32768,65536,-65536,0\n"
+                  "B,0,1,262144,0,0,0,1,0,0\nR,0,1,0,0,10922\n"
+                  "U,0,0,1\nA,0,0,163840,65536,32768,229376,32768,-65536,0\n")
+        frame, = frames(io.StringIO(stream), meta)
+        self.assertEqual(frame["A"][0][1], 163840)
+        self.assertEqual(len(frame["V"]), 3)
+        with self.assertRaisesRegex(ValueError, "incomplete polygon"):
+            list(frames(io.StringIO(stream.replace("V,0,0,2,-32768,65536,-65536,0\n", "")), meta))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "geometry.csv"
+            path.write_text(stream)
+            session = Session(meta, None, str(path))
+            try:
+                batch = json.loads(session.batch(0))
+                self.assertEqual(batch["geometry"]["V"], frame["V"])
+                self.assertEqual(batch["frames"][0]["A"], frame["A"])
+            finally:
+                session.close()
+
     def test_default_scene(self):
         meta = scene(shlex.split(DEFAULT.read_text(), comments=True))
         self.assertEqual((len(meta["bodies"]), len(meta["walls"])), (14, 3))

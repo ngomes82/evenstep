@@ -91,7 +91,8 @@ fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()
 }
 
 #[unconfined]
-fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_events: bool) {
+fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_events: bool,
+                        geometry: bool) {
     println!("W,{},{}", tick, world.last_active());
     if stats {
         let c = world.ccd_stats();
@@ -117,6 +118,18 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
                      b.velocity.0, b.velocity.1, island, quiet, flag);
             if let Some(spin) = world.spin(id) {
                 println!("R,{},{},{},{},{}", tick, id, spin.angle, spin.omega, rotation::shape_inertia(b, spin));
+                if geometry {
+                    if let Some(p) = spin.polygon() {
+                        let center = p.centroid();
+                        println!("G,{},{},{},{},{},{},{},{}", tick, id, p.area(), b.mass,
+                                 center.0, center.1, p.radius(), p.count());
+                        for i in 0..p.count() {
+                            let v = p.vertex(i).expect("polygon vertex");
+                            let n = p.normal(i).expect("polygon normal");
+                            println!("V,{},{},{},{},{},{},{}", tick, id, i, v.0, v.1, n.0, n.1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -148,6 +161,10 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
     for c in world.contacts().iter() {
         let wall = if c.wall { 1u32 } else { 0u32 };
         if let Some(m) = c.manifold.as_ref() {
+            if m.feature >= 1024 {
+                let second = if m.second.is_some() { m.second_feature } else { -1 };
+                println!("K,{},{},{},{},{},{}", tick, c.a, c.b, wall, m.feature, second);
+            }
             println!("P,{},{},{},{},{},{},{},{},{}", tick, c.a, c.b, wall, m.point.0, m.point.1,
                      m.direction.0, m.direction.1, c.impulse);
             if let Some(p) = m.second {
@@ -174,7 +191,7 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
                           requests: &[queries::Request], euler: bool, final_only: bool,
                           stats: bool, report_events: bool) -> Option<()> {
     if !final_only || ticks == 0 {
-        frame(world, 0, stats, report_events);
+        frame(world, 0, stats, report_events, true);
         queries::observe(world, 0, requests)?;
     }
     for tick in 1..=ticks {
@@ -189,7 +206,7 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
             world.step();
         }
         if !final_only || tick == ticks {
-            frame(world, tick, stats, report_events);
+            frame(world, tick, stats, report_events, final_only);
             queries::observe(world, tick, requests)?;
         }
     }

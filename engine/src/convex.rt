@@ -1,0 +1,355 @@
+//! Convex core + radius. World coordinates are raw units with Q30 guard
+//! bits. Positive separation and normals pointing from B to A match CCD.
+
+use crate::broad_phase::{Bounds, high, low};
+use crate::contacts::Manifold;
+use crate::obb::{Rect, add, dot, magnitude, neg, raw, reverse, scale, sub, tangent};
+use crate::rotation::{ONE, UNIT};
+use crate::rounded::{length, normal};
+
+type V = (i128, i128);
+type Sample = (V, V);
+
+#[derive(Drop)]
+pub struct ShapeDistance {
+    /// Nonnegative distance between surfaces. For overlapping solids the
+    /// witnesses are opposing supports along the minimum translation axis.
+    pub distance: i128,
+    pub a: V,
+    pub b: V,
+    pub normal: V,
+}
+
+fn point(p: V) -> V { (raw(p.0), raw(p.1)) }
+
+fn direction(n: V) -> V {
+    point((n.0.saturating_mul(ONE), n.1.saturating_mul(ONE)))
+}
+
+pub(crate) fn bounds(r: &Rect, guard: i128) -> Bounds {
+    let mut area = (i128::MAX, i128::MAX, i128::MIN, i128::MIN);
+    for edge in r.edges.iter() {
+        let p = edge.0;
+        area = (low(area.0, p.0), low(area.1, p.1), high(area.2, p.0), high(area.3, p.1));
+    }
+    let extra = guard.saturating_add(r.round);
+    (area.0.saturating_sub(extra), area.1.saturating_sub(extra),
+     area.2.saturating_add(extra), area.3.saturating_add(extra))
+}
+
+// Adapt an existing point, segment or box without allocating a second hull.
+fn count(r: &Rect) -> usize {
+    if !r.edges.is_empty() { r.edges.len() }
+    else if r.w > 0 && r.h > 0 { 4 }
+    else if r.w > 0 || r.h > 0 { 2 }
+    else { 1 }
+}
+
+fn next(r: &Rect, i: usize) -> usize {
+    let j = i.saturating_add(1);
+    if j < count(r) { j } else { 0 }
+}
+
+fn vertex(r: &Rect, i: usize) -> V {
+    if let Some(edge) = r.edges.get(i) { return edge.0; }
+    let x = if i == 1 || i == 2 { r.w } else { neg(r.w) };
+    let y = if i >= 2 || (i == 1 && r.w == 0) { r.h } else { neg(r.h) };
+    add(r.center, add(scale(r.u, x), scale(r.v, y)))
+}
+
+fn axis(r: &Rect, i: usize) -> V {
+    if let Some(edge) = r.edges.get(i) { return edge.1; }
+    if r.w == 0 { return if i == 0 { r.u } else { reverse(r.u) }; }
+    if r.h == 0 { return if i == 0 { reverse(r.v) } else { r.v }; }
+    if i == 0 { reverse(r.v) } else if i == 1 { r.u }
+    else if i == 2 { r.v } else { reverse(r.u) }
+}
+
+// Exact comparisons before Q30 rounding give equal projections a stable ID.
+fn product(a: V, b: V) -> i128 {
+    a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1))
+}
+
+fn support(r: &Rect, n: V) -> usize {
+    let mut best = 0usize;
+    let mut value = product(vertex(r, 0), n);
+    for i in 1..count(r) {
+        let projection = product(vertex(r, i), n);
+        if projection > value { value = projection; best = i; }
+    }
+    best
+}
+
+fn minimum(a: &Rect, b: &Rect, n: V) -> Sample {
+    (vertex(a, support(a, reverse(n))), vertex(b, support(b, n)))
+}
+
+fn difference(p: Sample) -> V { sub(p.0, p.1) }
+
+fn same(p: Sample, q: Sample) -> bool {
+    let (a, b) = p;
+    let (c, d) = q;
+    a.0 == c.0 && a.1 == c.1 && b.0 == d.0 && b.1 == d.1
+}
+
+pub(crate) fn gap(a: &Rect, b: &Rect, n: V) -> i128 {
+    dot(difference(minimum(a, b, n)), n).saturating_sub(a.round).saturating_sub(b.round)
+}
+
+#[derive(Drop)]
+struct Plane {
+    n: V,
+    gap: i128,
+    reference_a: bool,
+    edge: usize,
+}
+
+fn faces(a: &Rect, b: &Rect, first: bool, best: &mut Plane) {
+    if count(a) == 1 { return; }
+    for i in 0..count(a) {
+        let out = axis(a, i);
+        let d = sub(vertex(b, support(b, reverse(out))), vertex(a, support(a, out)));
+        let value = dot(d, out);
+        if value > best.gap {
+            best.n = if first { reverse(out) } else { out };
+            best.gap = value;
+            best.edge = i;
+            best.reference_a = first;
+        }
+    }
+}
+
+fn sat(a: &Rect, b: &Rect) -> Plane {
+    let mut plane = Plane { n: (UNIT, 0), gap: i128::MIN, reference_a: true, edge: 0 };
+    faces(a, b, true, &mut plane);
+    faces(b, a, false, &mut plane);
+    if plane.gap == i128::MIN {
+        let (n, d) = normal(sub(a.center, b.center));
+        plane.n = n;
+        plane.gap = d;
+    }
+    plane
+}
+
+fn lerp(p: V, q: V, part: i128, full: i128) -> V {
+    let d = sub(q, p);
+    let x = d.0.saturating_mul(part).checked_div(full).expect("positive edge");
+    let y = d.1.saturating_mul(part).checked_div(full).expect("positive edge");
+    add(p, (x, y))
+}
+
+// Project the origin on a Minkowski segment, retaining barycentric
+// witnesses on each original shape. Bound the final products to 126 bits.
+fn segment(p: Sample, q: Sample) -> Sample {
+    let x = difference(p);
+    let y = difference(q);
+    let mut d = sub(y, x);
+    while high(magnitude(d.0), magnitude(d.1)) > 1152921504606846976 {
+        d = (d.0 / 2, d.1 / 2);
+    }
+    let mut part = neg(product(x, d));
+    if part <= 0 { return p; }
+    let end = product(y, d);
+    if end <= 0 { return q; }
+    let mut full = part.saturating_add(end);
+    while full > 4611686018427387904 {
+        part = part / 2;
+        full = full / 2;
+    }
+    (lerp(p.0, q.0, part, full), lerp(p.1, q.1, part, full))
+}
+
+fn size(p: Sample) -> i128 { normal(difference(p)).1 }
+
+// Exact finite fallback for separated cores. The closest pair contains
+// at least one vertex, including the point/point and segment cases.
+fn exhaustive(a: &Rect, b: &Rect) -> Sample {
+    let mut best = (vertex(a, 0), vertex(b, 0));
+    let mut distance = size(best);
+    for i in 0..count(a) {
+        let x = vertex(a, i);
+        let y = vertex(a, next(a, i));
+        for j in 0..count(b) {
+            let p = vertex(b, j);
+            let q = vertex(b, next(b, j));
+            let first = segment((x, p), (x, q));
+            let second = segment((x, p), (y, p));
+            let d = size(first);
+            if d < distance { distance = d; best = first; }
+            let d = size(second);
+            if d < distance { distance = d; best = second; }
+        }
+    }
+    best
+}
+
+// Distance GJK. SAT establishes that the origin cannot be strictly
+// inside the core difference. Reduce a triangle to its nearest edge.
+// Never rely on an iteration-limit result to reject a collision.
+fn gjk(a: &Rect, b: &Rect, initial: V) -> Sample {
+    let mut p = minimum(a, b, initial);
+    let mut q = p;
+    let mut nearest = p;
+    for _ in 0..24 {
+        let (n, d) = normal(difference(nearest));
+        if d == 0 { return nearest; }
+        let s = minimum(a, b, n);
+        let lower = dot(difference(s), n);
+        if same(s, nearest) || lower >= d.saturating_sub(2) { return nearest; }
+        if same(s, p) || same(s, q) { break; }
+        let left = segment(p, s);
+        let right = segment(q, s);
+        if size(left) <= size(right) {
+            nearest = left;
+        } else {
+            p = q;
+            nearest = right;
+        }
+        if size(nearest) >= d { break; }
+        q = s;
+    }
+    exhaustive(a, b)
+}
+
+pub(crate) fn distance(a: &Rect, b: &Rect) -> ShapeDistance {
+    let face = sat(a, b);
+    // Parallel segments can overlap on their normal yet be disjoint
+    // along their length. Include the zero-gap case in the distance solve.
+    let pair = if face.gap >= 0 { gjk(a, b, face.n) } else { minimum(a, b, face.n) };
+    let (axis, d) = if face.gap >= 0 { normal(difference(pair)) } else { (face.n, 0) };
+    let n = if d == 0 { face.n } else { axis };
+    ShapeDistance {
+        distance: high(0, raw(d.saturating_sub(a.round).saturating_sub(b.round))),
+        a: point(sub(pair.0, scale(n, a.round))), b: point(add(pair.1, scale(n, b.round))),
+        normal: direction(n),
+    }
+}
+
+// For separated cores SAT can miss the diagonal gap between two rounded
+// corners. Refine it with GJK, checking the resulting support plane before
+// using it in a CCD exclusion. Keep ties on the first canonical face.
+fn refine(a: &Rect, b: &Rect, face: &mut Plane) -> Option<Sample> {
+    let radius = a.round.saturating_add(b.round);
+    let core = face.gap;
+    face.gap = core.saturating_sub(radius);
+    if radius == 0 || core <= 0 { return None; }
+    let pair = gjk(a, b, face.n);
+    let (n, d) = normal(difference(pair));
+    let projected = minimum(a, b, n);
+    // Vertex/edge and parallel edge witnesses already have an SAT
+    // axis. Only a mutual vertex pair can add a new separating axis.
+    if same(projected, pair) && d > core.saturating_add(2) {
+        face.gap = d.saturating_sub(radius);
+        face.n = n;
+        return Some(pair);
+    }
+    None
+}
+
+pub(crate) fn separation(a: &Rect, b: &Rect) -> (i128, V) {
+    let mut face = sat(a, b);
+    let _ = refine(a, b, &mut face);
+    (face.gap, face.n)
+}
+
+// A positive-radius region around a point also needs the vertex axes
+// when the target polygon itself has no rounding.
+pub(crate) fn within_disk(probe: &Rect, target: &Rect, radius: i128) -> bool {
+    let face = sat(probe, target);
+    if face.gap <= 0 { return true; }
+    size(gjk(probe, target, face.n)) <= radius.saturating_add(target.round)
+}
+
+pub(crate) fn approaching(a: &Rect, b: &Rect, delta: V, n: V) -> bool {
+    if b.round > 0 {
+        let pair = minimum(a, b, n);
+        let d = difference(pair);
+        let axis = normal(d).0;
+        if axis.0 == n.0 && axis.1 == n.1 { return product(d, delta) < 0; }
+    }
+    product(n, delta) < 0
+}
+
+// Face center and half-length for a translated box cast.
+pub(crate) fn support_face(r: &Rect, n: V) -> (V, i128) {
+    let offset = scale(n, r.round);
+    for i in 0..count(r) {
+        let out = axis(r, i);
+        if out.0 == n.0 && out.1 == n.1 {
+            let p = vertex(r, i);
+            let q = vertex(r, next(r, i));
+            let sum = add(p, q);
+            return (add((sum.0 / 2, sum.1 / 2), offset), length(sub(q, p)) / 2);
+        }
+    }
+    (add(vertex(r, support(r, n)), offset), 0)
+}
+
+// Vertices 0..15 and edges 16..31 have distinct IDs in each collider.
+// Preserve A/B ordering even when the reference face switches.
+fn feature(first: bool, x: usize, y: usize) -> Option<i32> {
+    let (a, b) = if first { (x, y) } else { (y, x) };
+    // Each side occupies five bits. Reject invalid slots before narrowing
+    // so one collider's index cannot alias another cached contact.
+    if a >= 32 || b >= 32 { return None; }
+    Some(1024i32.saturating_add((a as i32).saturating_mul(32)).saturating_add(b as i32))
+}
+
+fn contact(p: V, origin: V, out: V, radius: i128, incident: i128) -> Option<V> {
+    let depth = dot(sub(origin, p), out).saturating_add(radius);
+    if raw(depth) < 0 { return None; }
+    Some(point(add(p, scale(out, (depth / 2).saturating_sub(incident)))))
+}
+
+fn clipped(reference: &Rect, incident: &Rect, face: &Plane) -> Option<Manifold> {
+    let edge = face.edge;
+    let end = next(reference, edge);
+    let origin = vertex(reference, edge);
+    let out = axis(reference, edge);
+    let t = tangent(out);
+    let span = dot(sub(vertex(reference, end), origin), t);
+    let tip = support(incident, reverse(out));
+    let prev = if tip == 0 { count(incident).saturating_sub(1) } else { tip.saturating_sub(1) };
+    let j = if dot(axis(incident, prev), out) < dot(axis(incident, tip), out) { prev } else { tip };
+    let k = next(incident, j);
+    let p = vertex(incident, j);
+    let q = vertex(incident, k);
+    let x = dot(sub(p, origin), t);
+    let y = dot(sub(q, origin), t);
+    let (left, right, lo, hi, l, h) = if x <= y { (p, q, x, y, j, k) } else { (q, p, y, x, k, j) };
+    if lo > span || hi < 0 { return None; }
+    let full = hi.saturating_sub(lo);
+    let (a, first) = if lo < 0 {
+        (lerp(left, right, neg(lo), full), feature(face.reference_a, edge, j.saturating_add(16))?)
+    } else { (left, feature(face.reference_a, edge.saturating_add(16), l)?) };
+    let (b, last) = if hi > span {
+        (lerp(left, right, span.saturating_sub(lo), full), feature(face.reference_a, end, j.saturating_add(16))?)
+    } else { (right, feature(face.reference_a, edge.saturating_add(16), h)?) };
+    let radius = reference.round.saturating_add(incident.round);
+    let f = contact(a, origin, out, radius, incident.round);
+    let g = contact(b, origin, out, radius, incident.round);
+    let (point, id, second) = if let Some(u) = f {
+        if let Some(v) = g {
+            if u.0 != v.0 || u.1 != v.1 { (u, first, Some(v)) } else { (u, first, None) }
+        } else { (u, first, None) }
+    } else { (g?, last, None) };
+    Some(Manifold { point, second, direction: direction(face.n), depth: raw(neg(face.gap)),
+                    feature: id, second_feature: last })
+}
+
+pub(crate) fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
+    let mut face = sat(a, b);
+    let corner = refine(a, b, &mut face);
+    let depth = neg(face.gap);
+    if raw(depth) < 0 { return None; }
+    if corner.is_none() {
+        let result = if face.reference_a { clipped(a, b, &face) } else { clipped(b, a, &face) };
+        if result.is_some() { return result; }
+    }
+    let ia = support(a, reverse(face.n));
+    let ib = support(b, face.n);
+    let p = if let Some(pair) = corner { pair.0 } else { vertex(a, ia) };
+    let center = add(p, scale(face.n, (depth / 2).saturating_sub(a.round)));
+    Some(Manifold { point: point(center), second: None, direction: direction(face.n),
+                    depth: raw(depth), feature: feature(true, ia, ib)?, second_feature: 0 })
+}

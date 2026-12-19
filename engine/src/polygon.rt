@@ -1,0 +1,259 @@
+//! Canonical convex geometry independent of body pose, velocity and material.
+//! Vertices are in raw Q16.16 about the rounded solid's center of mass.
+//! Normals are Q30. Positive radius is a Minkowski sum with a disk.
+
+use crate::broad_phase::{high, low};
+use crate::obb::{add, dot, magnitude, neg, reverse, sub, tangent};
+use crate::rotation::{ONE, UNIT};
+use crate::rounded;
+
+type V = (i128, i128);
+pub const MAX_VERTICES: usize = 16;
+pub const MAX_SAMPLES: usize = 64;
+// Bound fourth moments before accumulating. Translate by a hull vertex
+// first, so this restricts the size of a solid, never its world location.
+const SPAN: i128 = 67108864;
+const GUARD: i128 = 12288;
+const PI: i128 = 3373259426;
+
+#[derive(Drop)]
+pub struct Polygon {
+    vertices: Vec<(V, V)>,
+    radius: i32,
+    center: V,
+    extent: (i32, i32),
+    area: i128,
+    polar: i128,
+}
+
+fn cross(a: V, b: V) -> i128 {
+    a.0.saturating_mul(b.1).saturating_sub(a.1.saturating_mul(b.0))
+}
+
+fn product(a: V, b: V) -> i128 {
+    a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1))
+}
+
+fn push(chain: &mut Vec<V>, p: V) {
+    while chain.len() >= 2 {
+        let a = *chain.get(chain.len().saturating_sub(2)).expect("previous vertex");
+        let b = *chain.get(chain.len().saturating_sub(1)).expect("last vertex");
+        if cross(sub(b, a), sub(p, a)) > 0 { break; }
+        let _ = chain.pop();
+    }
+    chain.push(p);
+}
+
+// Monotone chain with a bounded insertion sort. Input order, interior
+// points, duplicate points and collinear subdivisions do not affect IDs.
+fn boundary(samples: &[(i32, i32)]) -> Option<Vec<V>> {
+    if samples.len() < 3 || samples.len() > MAX_SAMPLES { return None; }
+    let mut sorted = Vec::new();
+    for sample in samples.iter() {
+        let p = (sample.0 as i128, sample.1 as i128);
+        let mut i = sorted.len();
+        sorted.push(p);
+        while i > 0 {
+            let j = i.saturating_sub(1);
+            let q = *sorted.get(j)?;
+            if q.0 < p.0 || (q.0 == p.0 && q.1 <= p.1) { break; }
+            *sorted.get_mut(i)? = q;
+            i = j;
+        }
+        *sorted.get_mut(i)? = p;
+    }
+    let mut unique = Vec::new();
+    let mut prev = (i128::MAX, i128::MAX);
+    for p in sorted.iter() {
+        if p.0 != prev.0 || p.1 != prev.1 { unique.push(*p); }
+        prev = *p;
+    }
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    for p in unique.iter() { push(&mut lower, *p); }
+    while let Some(p) = unique.pop() { push(&mut upper, p); }
+    let _ = lower.pop()?;
+    let _ = upper.pop()?;
+    for p in upper.iter() { lower.push(*p); }
+    if lower.len() < 3 || lower.len() > MAX_VERTICES { return None; }
+    Some(lower)
+}
+
+fn positive_i32(value: i128) -> Option<i32> {
+    if value <= 0 || value > i32::MAX as i128 { return None; }
+    Some(value as i32)
+}
+
+fn ratio(n: i128, d: i128) -> i128 {
+    let q = magnitude(n).saturating_add(d / 2).checked_div(d).expect("positive divisor");
+    if n < 0 { neg(q) } else { q }
+}
+
+// atan on [0,1]. Reduce to |x| <= tan(pi/8) before the alternating series.
+fn atan(x: i128) -> i128 {
+    let reduced = x > 444758426;
+    let t = if reduced { ratio(UNIT.saturating_sub(x).saturating_mul(UNIT), UNIT.saturating_add(x)) }
+            else { x };
+    let z = neg(t.saturating_mul(t) / UNIT);
+    let mut power = t;
+    let mut angle = t;
+    for i in 1i32..13 {
+        power = power.saturating_mul(z) / UNIT;
+        angle = angle.saturating_add(ratio(power, (i as i128).saturating_mul(2).saturating_add(1)));
+    }
+    if reduced { (PI / 4).saturating_sub(angle) } else { angle }
+}
+
+fn turn(a: V, b: V) -> i128 {
+    let x = product(a, b);
+    let y = magnitude(cross(a, b));
+    let m = magnitude(x);
+    let acute = if m >= y { atan(ratio(y.saturating_mul(UNIT), m)) }
+        else { (PI / 2).saturating_sub(atan(ratio(m.saturating_mul(UNIT), y))) };
+    if x < 0 { PI.saturating_sub(acute) } else { acute }
+}
+
+#[derive(Drop)]
+struct Integral {
+    area: i128,
+    first: V,
+    polar: i128,
+}
+
+impl Integral {
+    fn include(&mut self, area: i128, first: V, polar: i128) {
+        self.area = self.area.saturating_add(area);
+        self.first = add(self.first, first);
+        self.polar = self.polar.saturating_add(polar);
+    }
+}
+
+fn times(v: V, k: i128) -> V { (v.0.saturating_mul(k), v.1.saturating_mul(k)) }
+
+fn scaled(v: V, k: i128) -> V {
+    let p = times(v, k);
+    (ratio(p.0, UNIT), ratio(p.1, UNIT))
+}
+
+// Integrate the core triangles, rectangular edge strips and circular
+// sectors separately. The radius contributes to all three moments.
+fn integrate(edges: &[(V, V)], origin: V, r: i128) -> Integral {
+    let mut sum = Integral { area: 0, first: (0, 0), polar: 0 };
+    let mut previous = *edges.get(edges.len().saturating_sub(1)).expect("hull");
+    for current in edges.iter() {
+        let a = sub(previous.0, origin);
+        let b = sub(current.0, origin);
+        let n = previous.1;
+        let pair = add(a, b);
+        let squares = product(a, a).saturating_add(product(b, b)).saturating_add(product(a, b));
+        let core = cross(a, b).saturating_mul(GUARD / 2);
+        sum.include(core, times(pair, core / 3), squares.saturating_mul(core / 6));
+        if r > 0 {
+            let rr = r.saturating_mul(r);
+            let length = rounded::length(times(sub(b, a), UNIT));
+            let strip = ratio(length.saturating_mul(r).saturating_mul(GUARD), UNIT);
+            let first = add(times(pair, strip / 2), scaled(n, strip.saturating_mul(r) / 2));
+            let shift = ratio(product(pair, n).saturating_mul(r), UNIT.saturating_mul(2));
+            let polar = squares.saturating_add(rr).saturating_mul(strip) / 3;
+            sum.include(strip, first, polar.saturating_add(shift.saturating_mul(strip)));
+
+            let theta = turn(n, current.1);
+            let sector = ratio(rr.saturating_mul(GUARD / 2).saturating_mul(theta), UNIT);
+            let offset = scaled(tangent(sub(n, current.1)), rr.saturating_mul(r).saturating_mul(GUARD / 3));
+            let radial = product(b, b).saturating_mul(sector)
+                .saturating_add(rr.saturating_mul(sector) / 2);
+            sum.include(sector, add(times(b, sector), offset), radial.saturating_add(product(b, offset).saturating_mul(2)));
+        }
+        previous = *current;
+    }
+    sum
+}
+
+impl Polygon {
+    /// Supply 3..64 local Q16.16 points in any order. The hull must have
+    /// 3..16 corners, positive area of at least one raw coordinate squared,
+    /// and a span including both margins of at most 1024 units per axis.
+    /// Body.position is the center of mass. centroid() retains the original
+    /// authoring offset for aligning artwork and local joint anchors.
+    pub fn hull(samples: &[(i32, i32)], radius: i32) -> Option<Self> {
+        let points = boundary(samples)?;
+        let r = radius as i128;
+        if r < 0 || r.saturating_mul(2) >= SPAN { return None; }
+        let origin = *points.get(0)?;
+        let mut ymin = origin.1;
+        let mut ymax = origin.1;
+        let mut edges = Vec::new();
+        for (i, a) in points.iter().enumerate() {
+            let next = i.saturating_add(1);
+            let b = *points.get(if next == points.len() { 0 } else { next })?;
+            ymin = low(ymin, a.1);
+            ymax = high(ymax, a.1);
+            let span = high(a.0.saturating_sub(origin.0), ymax.saturating_sub(ymin));
+            if span.saturating_add(r.saturating_mul(2)) > SPAN { return None; }
+            let normal = rounded::normal(reverse(tangent(sub(b, *a)))).0;
+            edges.push((*a, normal));
+        }
+        let sum = integrate(edges.as_slice(), origin, r);
+        if sum.area < GUARD { return None; }
+        let center = add(origin, (ratio(sum.first.0, sum.area), ratio(sum.first.1, sum.area)));
+        let central = integrate(edges.as_slice(), center, r);
+        if central.polar <= 0 { return None; }
+        let mut extent = (1i128, 1i128);
+        for edge in edges.iter_mut() {
+            edge.0 = sub(edge.0, center);
+            let (x, y) = edge.0;
+            extent.0 = high(extent.0, magnitude(x).saturating_add(r));
+            extent.1 = high(extent.1, magnitude(y).saturating_add(r));
+        }
+        let extent = (positive_i32(extent.0)?, positive_i32(extent.1)?);
+        Some(Self { vertices: edges, radius, center, area: sum.area, polar: central.polar, extent })
+    }
+
+    pub fn radius(&self) -> i32 { self.radius }
+    pub fn centroid(&self) -> V { self.center }
+    pub fn half_size(&self) -> (i32, i32) { self.extent }
+    pub fn count(&self) -> usize { self.vertices.len() }
+    pub fn vertex(&self, index: usize) -> Option<V> { Some(self.vertices.get(index)?.0) }
+    pub fn normal(&self, index: usize) -> Option<V> {
+        let n = self.vertices.get(index)?.1;
+        Some((ratio(n.0.saturating_mul(ONE), UNIT), ratio(n.1.saturating_mul(ONE), UNIT)))
+    }
+
+    /// Area, density, mass and returned inertia use Q16.16.
+    pub fn area(&self) -> i128 { ratio(self.area, GUARD.saturating_mul(ONE)) }
+
+    pub fn mass(&self, density: i32) -> Option<i32> {
+        if density <= 0 { return None; }
+        let m = ratio(self.area.saturating_mul(density as i128), GUARD.saturating_mul(ONE).saturating_mul(ONE));
+        positive_i32(m)
+    }
+
+    pub fn inertia(&self, mass: i32) -> Option<i128> {
+        if mass <= 0 { return None; }
+        Some(self.moment(mass) / 12884901888)
+    }
+
+    pub(crate) fn moment(&self, mass: i32) -> i128 {
+        let polar = self.polar.saturating_mul(3);
+        let whole = polar.checked_div(self.area).expect("positive area");
+        let rem = polar.checked_rem(self.area).expect("positive area");
+        high(1, whole.saturating_mul(mass as i128)
+            .saturating_add(ratio(rem.saturating_mul(mass as i128), self.area)))
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        let mut vertices = Vec::new();
+        for vertex in self.vertices.iter() { vertices.push(*vertex); }
+        Self { vertices, radius: self.radius, center: self.center, extent: self.extent,
+               area: self.area, polar: self.polar }
+    }
+
+    pub(crate) fn transform(&self, center: V, u: V, v: V, out: &mut Vec<(V, V)>) {
+        for edge in self.vertices.iter() {
+            let (x, y) = edge.0;
+            let p = add(times(u, x), times(v, y));
+            let n = (dot(edge.1, (u.0, v.0)), dot(edge.1, (u.1, v.1)));
+            out.push((add(center, p), n));
+        }
+    }
+}

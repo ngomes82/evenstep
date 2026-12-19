@@ -1,7 +1,7 @@
 mod queries;
 mod scene_replay;
 
-use evenstep::{Aabb, Body, Collider, Colliders, CollisionFilter, JointDef, Motor,
+use evenstep::{Aabb, Body, Collider, Colliders, CollisionFilter, JointDef, Motor, Polygon,
                collision, integrator, joint, motion, rotation, world};
 
 fn joint_kind(name: &str) -> Option<u8> {
@@ -224,6 +224,7 @@ fn run() -> Option<()> {
             if tick > ticks || (final_only && tick != ticks) { return None; }
             let mut filter = evenstep::QueryFilter::all();
             let mut kind = args.next()?;
+            let distance = rigid && kind.as_str() == "distance";
             if kind.as_str() == "bodies" || kind.as_str() == "walls" {
                 filter.walls = kind.as_str() == "walls";
                 filter.bodies = !filter.walls;
@@ -249,6 +250,7 @@ fn run() -> Option<()> {
                 filter.exclude_wall = Some(args.next()?.parse::<usize>().ok()?);
                 kind = args.next()?;
             }
+            if kind.as_str() == "distance" && !distance { return None; }
             let start = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
             let mut size = (0i32, 0i32);
             let mut angle = 0i32;
@@ -273,8 +275,25 @@ fn run() -> Option<()> {
             let shape = if kind.as_str() == "circle" { Collider::circle() }
                 else if kind.as_str() == "capsule" { Collider::capsule() }
                 else if kind.as_str() == "box" { Collider::rectangle() }
+                else if kind.as_str() == "polygon" {
+                    let radius = args.next()?.parse::<i32>().ok()?;
+                    let count = args.next()?.parse::<usize>().ok()?;
+                    if count > evenstep::polygon::MAX_SAMPLES { return None; }
+                    let mut points = Vec::new();
+                    for _ in 0..count {
+                        let x = args.next()?.parse::<i32>().ok()?;
+                        let y = args.next()?.parse::<i32>().ok()?;
+                        points.push((x, y));
+                    }
+                    Collider::polygon(Polygon::hull(points.as_slice(), radius)?)
+                }
                 else { return None; };
             colliders.bodies.get_mut(id)?.set_shape(shape);
+            continue;
+        }
+        if rigid && last_tick == 0 && left.as_str() == "density" {
+            let id = args.next()?.parse::<usize>().ok()?;
+            colliders.bodies.get_mut(id)?.set_density(args.next()?.parse::<i32>().ok()?)?;
             continue;
         }
         if rigid && last_tick == 0 && (left.as_str() == "filter" || left.as_str() == "wall-filter") {
@@ -430,6 +449,7 @@ fn main() -> u8 {
         eprintln!("       evenstep scene|scene-final [--events] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         eprintln!("       evenstep rigid|rigid-final [--stats] [--events] [--substeps N] [--iterations N] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [shape id box|circle|capsule]... [filter|wall-filter id category mask group sensor]... [lock body bits]... [joint kind A B ax ay bx by args...]... [at tick action args...]");
         eprintln!("       joint kinds: distance L, rope L, spring L Hz damping, revolute, weld, prismatic axisAngle. B = -1 anchors to world. Joint options: limits, motor, servo, drive, collide");
+        eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
         eprintln!("       append [query tick [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");
         return 2;
     }

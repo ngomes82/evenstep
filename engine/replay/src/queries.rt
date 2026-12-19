@@ -58,7 +58,13 @@ pub fn observe<B: BroadPhase>(world: &mut IndexedWorld<B>, tick: u32, requests: 
         if q.tick != tick { continue; }
         let kind = q.kind.as_str();
         let filter = &q.filter;
-        if kind == "point" {
+        if kind == "distance" {
+            if q.start.0 < 0 || q.start.1 < 0 { return None; }
+            let d = world.shape_distance(q.start.0 as usize, q.start.1 as usize)?;
+            begin(tick, index, 1);
+            println!("A,{},{},{},{},{},{},{},{},{}", tick, index, d.distance, d.a.0, d.a.1,
+                     d.b.0, d.b.1, d.normal.0, d.normal.1);
+        } else if kind == "point" {
             targets(tick, index, world.query_point(q.start, filter));
         } else if kind == "aabb" {
             let area = Aabb { x: (q.start.0, q.end.0), y: (q.start.1, q.end.1) };

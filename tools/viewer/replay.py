@@ -12,9 +12,10 @@ EVENT_ARGS = {
     "length": 2, "tune": 3, "remove-joint": 1, "lock": 2,
 }
 JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1, "spring": 3}
-QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4,
+QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
+          "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
 
@@ -99,17 +100,25 @@ def scene(args):
                     joints[index]["collide"] = bool(int(take()))
                 else:
                     joints[index]["motor"] = [token, *numbers(EVENT_ARGS[token] - 1)]
-        elif token in ("shape", "filter", "wall-filter"):
+        elif token in ("shape", "filter", "wall-filter", "density"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place rigid collider definitions before edits and queries")
             target = wall_filters if token == "wall-filter" else filters
             index = int(take())
             if not 0 <= index < len(target):
                 raise ValueError("unknown collider ID")
-            if token == "shape":
+            if token == "density":
+                if shapes[index] != "polygon" or int(take()) <= 0:
+                    raise ValueError("density needs a polygon and a positive value")
+            elif token == "shape":
                 kind = take()
                 w, h = bodies[index][4:6]
-                if kind not in ("box", "circle", "capsule"):
+                if kind == "polygon":
+                    radius, samples = numbers(2)
+                    if radius < 0 or not 3 <= samples <= 64:
+                        raise ValueError("invalid polygon radius or sample count")
+                    numbers(samples * 2)  # G/V records supply the engine's canonical hull.
+                elif kind not in ("box", "circle", "capsule"):
                     raise ValueError("unknown shape " + kind)
                 if (kind == "circle" and w != h) or (kind == "capsule" and w < h):
                     raise ValueError("invalid half sizes for " + kind)
@@ -127,13 +136,18 @@ def scene(args):
             tick, kind = int(take()), take()
             if not 0 <= tick <= ticks:
                 raise ValueError("query tick is outside the replay")
+            distance = kind == "distance" and mode == "rigid"
             while kind in ("bodies", "walls", "awake", "physical", "mask", "skip-body", "skip-wall"):
                 if kind.startswith("skip-") or kind == "mask":
                     take()
                 kind = take()
             if kind not in QUERY_ARGS:
                 raise ValueError("unknown query " + kind)
-            queries.append([tick, kind, *numbers(QUERY_ARGS[kind])])
+            params = numbers(QUERY_ARGS[kind])
+            if kind == "distance" and (not distance or params[0] == params[1]
+                                       or any(i < 0 or i >= count for i in params)):
+                raise ValueError("distance needs two distinct rigid body IDs without filters")
+            queries.append([tick, kind, *params])
         else:
             if events or queries:
                 raise ValueError("place wall bounds before edits and queries")
@@ -179,7 +193,20 @@ def frames(stream, meta):
             raise ValueError(f"missing or inconsistent rotation data at tick {tick}")
         if [q[0] for q in frame["U"]] != queries.get(tick, []):
             raise ValueError(f"missing or inconsistent queries at tick {tick}")
-        hits = Counter(row[0] for tag in ("H", "O") for row in frame[tag])
+        if tick == 0:
+            polygons = {i for i, shape in enumerate(meta["shapes"]) if shape == "polygon"}
+            if [g[0] for g in frame["G"]] != sorted(polygons):
+                raise ValueError("polygon IDs disagree with the scene")
+            expected_vertices = []
+            for body, area, mass, cx, cy, radius, count in frame["G"]:
+                if not 3 <= count <= 16 or radius < 0 or mass <= 0:
+                    raise ValueError("invalid polygon geometry")
+                expected_vertices.extend((body, i) for i in range(count))
+            if [(v[0], v[1]) for v in frame["V"]] != expected_vertices:
+                raise ValueError("incomplete polygon vertices")
+        elif frame["G"] or frame["V"]:
+            raise ValueError("geometry must be emitted at tick zero")
+        hits = Counter(row[0] for tag in ("H", "O", "A") for row in frame[tag])
         if any(hits[index] != count for index, count in frame["U"]):
             raise ValueError(f"incomplete query result at tick {tick}")
 
@@ -197,6 +224,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [], "J": [],
+                     "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
             expected += 1
@@ -208,10 +236,13 @@ def frames(stream, meta):
             if not 0 <= values[0] < len(meta["bodies"]) or values[0] in ids:
                 raise ValueError(f"unknown or duplicate {tag} ID on line {line}")
             ids.add(values[0])
-        if tag in ("U", "H", "O"):
+        if tag in ("U", "H", "O", "A"):
             if not 0 <= values[0] < len(meta["queries"]) or meta["queries"][values[0]][0] != tick:
                 raise ValueError(f"query on line {line} does not match scene arguments")
-            if tag != "U":
+            distance = meta["queries"][values[0]][1] == "distance"
+            if (tag == "U" and distance and values[1] != 1) or (tag != "U" and (tag == "A") != distance):
+                raise ValueError(f"inconsistent distance query on line {line}")
+            if tag in ("H", "O"):
                 targets = meta["walls"] if values[1] else meta["bodies"]
                 if not 0 <= values[2] < len(targets):
                     raise ValueError(f"unknown query target on line {line}")

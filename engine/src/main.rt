@@ -4,6 +4,10 @@ pub mod contacts;
 mod dynamics;
 pub mod integrator;
 pub mod motion;
+mod obb;
+mod rigid;
+mod rigid_solver;
+pub mod rotation;
 mod scene;
 mod scene_replay;
 pub mod world;
@@ -97,8 +101,9 @@ fn run() -> Option<()> {
         first_replay();
         return Some(());
     };
-    let final_only = first.as_str() == "scene-final";
-    let persistent = final_only || first.as_str() == "scene";
+    let rigid = first.as_str() == "rigid" || first.as_str() == "rigid-final";
+    let final_only = first.as_str() == "scene-final" || first.as_str() == "rigid-final";
+    let persistent = rigid || final_only || first.as_str() == "scene";
     let simulate = persistent || first.as_str() == "simulate";
     let multi = simulate || first.as_str() == "world";
     if !multi && first.as_str() != "gravity" {
@@ -131,6 +136,7 @@ fn run() -> Option<()> {
         (1, None)
     };
     let mut bodies = Vec::new();
+    let mut spins = Vec::new();
     for _ in 0..count {
         let x = args.next()?.parse::<i32>().ok()?;
         let y = args.next()?.parse::<i32>().ok()?;
@@ -144,6 +150,11 @@ fn run() -> Option<()> {
             (65536, if multi { 65536 } else { 0 })
         };
         bodies.push(Body { position: (x, y), velocity: (vx, vy), half_size: (w, h), mass, restitution });
+        if rigid {
+            let angle = args.next()?.parse::<i32>().ok()?;
+            let omega = args.next()?.parse::<i32>().ok()?;
+            spins.push(rotation::Spin::new(angle, omega));
+        }
     }
     let (gravity, ticks) = if let Some(settings) = header {
         settings
@@ -167,13 +178,19 @@ fn run() -> Option<()> {
                 let id = args.next()?.parse::<usize>().ok()?;
                 if action.as_str() == "wake" || action.as_str() == "remove" || action.as_str() == "remove-solid" {
                     (id, 0, 0)
-                } else if action.as_str() == "impulse" || action.as_str() == "move" || action.as_str() == "material" {
+                } else if rigid && action.as_str() == "torque" {
+                    (id, args.next()?.parse::<i32>().ok()?, 0)
+                } else if action.as_str() == "impulse" || action.as_str() == "move" || action.as_str() == "material"
+                    || (rigid && (action.as_str() == "kick" || action.as_str() == "spin")) {
                     (id, args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
                 } else {
                     return None;
                 }
             };
-            events.push(scene_replay::Event { tick, action, id, x, y });
+            let offset = if action.as_str() == "kick" {
+                (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
+            } else { (0, 0) };
+            events.push(scene_replay::Event { tick, action, id, x, y, offset });
             continue;
         }
         if last_tick != 0 {
@@ -186,7 +203,11 @@ fn run() -> Option<()> {
         solids.push(Aabb { x: (left, right), y: (bottom, top) });
     }
     if persistent {
-        let mut scene = world::World::new(bodies, solids, gravity)?;
+        let mut scene = if rigid {
+            world::World::new_rigid(bodies, spins, solids, gravity)?
+        } else {
+            world::World::new(bodies, solids, gravity)?
+        };
         return scene_replay::run(&mut scene, ticks, events.as_slice(), euler, final_only);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
@@ -208,6 +229,7 @@ fn main() -> u8 {
         eprintln!("       evenstep world ay ticks count (x y vx vy half_width half_height)... [left bottom right top]...");
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
+        eprintln!("       evenstep rigid|rigid-final [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [at tick action args...]");
         return 2;
     }
     0

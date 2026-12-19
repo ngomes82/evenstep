@@ -46,10 +46,15 @@ pub fn valid_scene(body: &Body, solids: &[Aabb]) -> bool {
     valid_replacement(body, solids)
 }
 
+pub(crate) fn valid_body(body: &Body) -> bool {
+    let (w, h) = body.half_size;
+    w > 0 && h > 0 && body.mass > 0 && body.restitution >= 0 && body.restitution <= 65536
+}
+
 /// Persistent worlds retain empty slots for deleted solids.
 pub(crate) fn valid_replacement(body: &Body, solids: &[Aabb]) -> bool {
     let (w, h) = body.half_size;
-    if w <= 0 || h <= 0 || body.mass <= 0 || body.restitution < 0 || body.restitution > 65536 {
+    if !valid_body(body) {
         return false;
     }
     for solid in solids.iter() {

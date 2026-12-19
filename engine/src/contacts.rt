@@ -1,8 +1,19 @@
-//! One face constraint per touching AABB pair. The normal points toward a.
+//! One cached contact per pair. The normal points toward a.
 
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
 use crate::world::{overlap, span};
+
+/// Clipped oriented-box face in world coordinates. Both points use the
+/// same Q16.16 unit normal. The feature identifies faces and endpoint(s).
+#[derive(Drop)]
+pub struct Manifold {
+    pub direction: (i128, i128),
+    pub point: (i128, i128),
+    pub second: Option<(i128, i128)>,
+    pub depth: i128,
+    pub feature: i32,
+}
 
 #[derive(Drop)]
 pub struct Contact {
@@ -13,6 +24,15 @@ pub struct Contact {
     pub normal: i32,
     // Momentum in raw mass * raw velocity. Keep the extra fractional bits.
     pub impulse: i128,
+    pub impulse2: i128,
+    pub manifold: Option<Manifold>,
+}
+
+impl Contact {
+    pub(crate) fn clear(&mut self) {
+        self.impulse = 0;
+        self.impulse2 = 0;
+    }
 }
 
 fn face(a: (i64, i64), b: (i64, i64)) -> i32 {
@@ -26,7 +46,7 @@ fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, body: &Body,
     let vertical = overlap(ax, x);
     let normal = if vertical { face(ay, y) } else if overlap(ay, y) { face(ax, x) } else { 0 };
     if normal != 0 {
-        out.push(Contact { a, b, wall, vertical, normal, impulse: 0 });
+        out.push(Contact { a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None });
     }
 }
 
@@ -63,6 +83,20 @@ pub(crate) fn refresh(bodies: &[Body], solids: &[Aabb], states: &mut [Control],
             }
         }
     }
+    cache(states, old, next)
+}
+
+fn same_face(p: &Contact, c: &Contact) -> bool {
+    if let Some(old) = p.manifold.as_ref() {
+        if let Some(new) = c.manifold.as_ref() {
+            return old.feature == new.feature;
+        }
+        return false;
+    }
+    c.manifold.is_none() && p.vertical == c.vertical && p.normal == c.normal
+}
+
+pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Contact>) -> Vec<Contact> {
     let mut previous = old.iter();
     let mut pending = previous.next();
     for c in next.iter_mut() {
@@ -74,8 +108,9 @@ pub(crate) fn refresh(bodies: &[Body], solids: &[Aabb], states: &mut [Control],
             pending = previous.next();
         }
         if let Some(p) = pending {
-            if !earlier(c, p) && p.vertical == c.vertical && p.normal == c.normal {
+            if !earlier(c, p) && same_face(p, c) {
                 c.impulse = p.impulse;
+                c.impulse2 = p.impulse2;
                 pending = previous.next();
                 continue;
             }

@@ -4,6 +4,8 @@ import unittest
 from fractions import Fraction
 from pathlib import Path
 
+from world_reference import world_trace
+
 MAX_U32 = (1 << 32) - 1
 MIN_I32 = -(1 << 31)
 MAX_I32 = (1 << 31) - 1
@@ -77,6 +79,40 @@ def gravity_trace(x, y, vx, vy, w, h, gravity, ticks, *bounds) -> bytes:
         y, vy, ny = sweep(y, vy, h, x, w, vertical)
         rows.append(f"{tick},{x},{y},{vx},{vy},{nx},{ny}\n")
     return "".join(rows).encode("ascii")
+
+
+class WorldTests(unittest.TestCase):
+    def test_fractional_hit_keeps_tangential_motion(self):
+        rows = world_trace(0, 1, 2, -4, 0, 300, 60, 1, 1, 4, 0, -300, -60, 1, 1)
+        self.assertEqual(rows.splitlines()[-2:], [
+            b"1,0,-3,1,-300,60,-1,0",
+            b"1,1,3,-1,300,-60,1,0",
+        ])
+
+    def test_chain_transfers_remaining_motion_twice(self):
+        rows = world_trace(0, 1, 3, 0, 0, 600, 0, 1, 1,
+                           4, 0, 0, 0, 1, 1, 8, 0, 0, 0, 1, 1)
+        self.assertEqual(rows.splitlines()[-3:], [
+            b"1,0,2,0,0,0,-1,0",
+            b"1,1,6,0,0,0,-1,0",
+            b"1,2,14,0,600,0,1,0",
+        ])
+
+    def test_stack_settles_against_floor(self):
+        rows = world_trace(-3600, 60, 2, 0, 1, 0, 0, 1, 1,
+                           0, 3, 0, 0, 1, 1, -10, -1, 10, 0)
+        self.assertEqual(rows.splitlines()[-2:], [
+            b"60,0,0,1,0,0,0,1",
+            b"60,1,0,3,0,0,0,1",
+        ])
+
+    def test_wall_prevents_later_pair_hit(self):
+        rows = world_trace(0, 1, 2, 0, 0, 600, 0, 1, 1,
+                           8, 0, 0, 0, 1, 1, 4, -2, 5, 2)
+        self.assertEqual(rows.splitlines()[-2:], [
+            b"1,0,3,0,0,0,-1,0",
+            b"1,1,8,0,0,0,0,0",
+        ])
 
 
 class GravityTests(unittest.TestCase):

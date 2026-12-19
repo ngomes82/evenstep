@@ -8,6 +8,34 @@ an AI agent can make the simulation faster while preserving the exact state
 at every tick. The long-term test is to compare a scalar CPU implementation
 with SIMD, parallel CPU and GPU versions against the same specification.
 
+## v0.4 · Moving boxes
+
+The [world solver](engine/src/world.rt) handles collisions between moving
+boxes under shared gravity. In this three-box example the first box transfers
+its motion to the second, which hits the third during the same tick.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep:evenstep -- world 0 2 3 \
+  0 0 600 0 1 1   4 0 0 0 1 1   8 0 0 0 1 1
+```
+
+Pass `world ay ticks count`, then one `x y vx vy half_width half_height`
+group per body, then any static rectangles as `left bottom right top`.
+Use raw signed Q16.16 values except for ticks and count. Supply at least one
+body. Boxes can start touching, but their interiors must be disjoint.
+
+Each tick applies gravity and sweeps all bodies along X, then Y. On each
+axis the solver resolves the earliest hit and continues through the rest of
+the tick. Equal-mass bodies exchange velocity along the impact axis and
+keep their tangential velocity. Static faces and the signed 32-bit limits
+of the center coordinate stop motion into them. Simultaneous hits resolve
+walls first by body ID, then pairs by larger ID followed by smaller ID.
+
+CSV rows are `tick,id,x,y,vx,vy,nx,ny`. IDs start at zero in input order.
+Each normal component records the last hit on that axis during the tick,
+or zero for no hit. The [reference](tests/world_reference.py) uses exact
+fractions to check the integer solver's results.
+
 ## v0.3 · Gravity and collisions
 
 The [collision module](engine/src/collision.rt) moves one axis-aligned box

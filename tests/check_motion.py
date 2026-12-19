@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 from test_replay import MAX_I32, MIN_I32, fixed_trace, gravity_trace
+from world_reference import world_trace
 
 
 def compare(launcher, prefix, cases, reference):
@@ -13,6 +14,15 @@ def compare(launcher, prefix, cases, reference):
             actual = subprocess.check_output(["bash", launcher, *prefix, *map(str, case)])
             if actual != expected:
                 raise SystemExit(f"Replay mismatch for {prefix} {case} on run {run}")
+
+
+def reject(launcher, mode, cases):
+    for case in cases:
+        result = subprocess.run(
+            ["bash", launcher, mode, *map(str, case)], capture_output=True
+        )
+        if result.returncode != 2 or result.stdout:
+            raise SystemExit(f"Expected a usage error before tick zero for {mode} {case}")
 
 
 def check(launcher: str) -> None:
@@ -43,21 +53,42 @@ def check(launcher: str) -> None:
         (0, 0, 0, MIN_I32, 1, 1, MIN_I32, 2, -10, -5, 10, -4),
         (MAX_I32, MIN_I32, 0, MAX_I32, 5, 5, MAX_I32, 2),
     ]
+    worlds = [
+        # Tick zero, contact while separating, and touching only at a corner.
+        (0, 0, 2, -1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1),
+        (0, 2, 2, 0, 0, -60, 0, 1, 1, 2, 0, 60, 0, 1, 1),
+        (0, 2, 2, 0, 0, 600, 0, 1, 1, 2, 2, -600, 0, 1, 1),
+        # Fractional hit times, a faster follower and a vertical impact.
+        (0, 3, 2, -4, 0, 300, 60, 1, 1, 4, 0, -300, -60, 1, 1),
+        (0, 4, 2, 8, 0, 120, 0, 2, 1, 0, 0, 540, 0, 1, 1),
+        (-3600, 4, 2, 0, -5, 0, 480, 1, 1, 0, 5, 0, -240, 1, 2),
+        # A chain, simultaneous impacts, a stack, and a wall before a pair.
+        (0, 2, 3, 0, 0, 600, 0, 1, 1, 4, 0, 0, 0, 1, 1, 8, 0, 0, 0, 1, 1),
+        (0, 3, 3, 0, 0, 0, 0, 1, 1, 4, 0, -240, 0, 1, 1, -4, 0, 240, 0, 1, 1),
+        (-3600, 60, 2, 0, 1, 0, 0, 1, 1, 0, 3, 0, 0, 1, 1, *floor),
+        (0, 2, 2, 0, 0, 600, 0, 1, 1, 8, 0, 0, 0, 1, 1, 4, -2, 5, 2),
+        # Closing speeds below one raw unit per tick and full-range velocities.
+        (0, 2, 2, 0, 0, 59, 0, 1, 1, 2, 0, -59, 0, 1, 1),
+        (0, 2, 2, -5, 0, MAX_I32, 0, 1, 1, 5, 0, MIN_I32, 0, 1, 1),
+    ]
     compare(launcher, [], signed, fixed_trace)
     compare(launcher, ["gravity"], gravity, gravity_trace)
+    compare(launcher, ["world"], worlds, world_trace)
 
-    for case in [
+    reject(launcher, "gravity", [
         (0, 0, 0, 0, 0, 1, 0, 1),                  # zero half-width
         (0, 0, 0, 0, 1, 1, 0, 1, *floor),          # initial overlap
         (0, 0, 0, 0, 1, 1, 0, 1, 5, 5, 4, 6),      # reversed bounds
         (0, 0, 0, 0, 1, 1, 0, 1, 5, 5, 6),         # incomplete solid
-    ]:
-        result = subprocess.run(
-            ["bash", launcher, "gravity", *map(str, case)], capture_output=True
-        )
-        if result.returncode != 2 or result.stdout:
-            raise SystemExit(f"Expected a usage error before tick zero for {case}")
-    print(f"Both runs of all {len(signed) + len(gravity)} motion replays match the reference.")
+    ])
+    reject(launcher, "world", [
+        (0, 1, 0),
+        (0, 1, 2, 0, 0, 0, 0, 1, 1),
+        (0, 1, 2, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1),
+        (0, 1, 2, 0, 4, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, *floor),
+    ])
+    total = len(signed) + len(gravity) + len(worlds)
+    print(f"Both runs of all {total} motion replays match the reference.")
 
 
 if __name__ == "__main__":

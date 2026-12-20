@@ -25,7 +25,8 @@ The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three stat
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
 To switch scenes, stop the server, start it with a different `--demo` name
-and reload the page. Try the [terrain and runtime demos](#terrain-and-runtime-demos),
+and reload the page. Try the [outline demos](#outline-demos),
+[terrain and runtime demos](#terrain-and-runtime-demos),
 [compound demos](#compound-demos),
 [polygon demos](#polygon-demos) or [joint demos](#joint-demos).
 Use `--help` to list all available names.
@@ -47,6 +48,32 @@ act. Applying it 0.75 units above the center of mass also adds clockwise spin.
 To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
+
+## Outline demos
+
+```sh
+python3 tools/viewer/serve.py --demo concave-catcher
+```
+
+Each scene uses the engine's [ordered outline command](../../README.md#define-an-outline).
+The server reads the partition from the replay. While the launcher starts,
+the preview uses the supplied half-sizes. Tick zero replaces those boxes
+with the actual shapes.
+
+| Demo | What to watch |
+| --- | --- |
+| [`concave-catcher`](scenes/concave-catcher.txt) | Disks, a box and a capsule drop through the opening of a locked U. Scripted impulses lift two disks at ticks 220 and 310. |
+| [`spinning-stars`](scenes/spinning-stars.txt) | Three five-point stars spin freely and exchange momentum at their tips and recesses. Select different pieces to see the shared body ID and angular velocity. |
+| [`puzzle-lock`](scenes/puzzle-lock.txt) | A flared tab fits inside a matching socket. The two bodies can slide only along X. Opposing impulses pull them together and apart at ticks 100, 200 and 300. |
+| [`concave-gears`](scenes/concave-gears.txt) | Only the left hinge has a motor. The right gear turns through tooth contacts. The motor reverses at tick 210. |
+| [`outline-seams`](scenes/outline-seams.txt) | A disk slides along the top of an inverted U and receives a reverse impulse at tick 168. At ticks 0, 90, 180, 270 and 360, a ray crosses the entire beam. Look for one entry on the outside. |
+
+Turn **Decomposition** on to color the individual pieces and trace their
+shared edges with dashed amber lines. Turn it off to see the exterior
+silhouette. **Face normals** skips shared edges. **Hull vertices** labels
+each piece in its own local order. Click inside a piece to inspect its
+area and centroid, or click inside a recess to pick an object behind it.
+Sleeping and CCD warning colors take precedence over piece colors.
 
 ## Terrain and runtime demos
 
@@ -234,6 +261,7 @@ for the scene syntax.
 | Click an anchor or select a joint ID | Inspect endpoints, position, limits, drive and loads |
 | Joints and anchors / Limits and motors | Toggle joint geometry and drive overlays in Display layers |
 | Terrain normals and IDs | Show the solid side, shared vertices and wall IDs of chain segments |
+| Decomposition | Show individual convex pieces and dashed internal edges of filled outlines |
 | Target icon | Follow the selected body |
 | Drag, scroll, F | Pan, zoom or fit the current scene |
 | Panel icon | Show or hide the inspector and display layers |
@@ -273,12 +301,14 @@ query shapes. A jointed replay needs one `J` row per live joint in each
 frame, including tick zero. Evenstep emits these rows automatically.
 
 Keep the `N` rows for terrain edges. For runtime edits keep the `Z`
-markers and the accompanying `M`, `I`, `G`, `V` and `N` rows. Each snapshot
+markers and the accompanying `M`, `I`, `X`, `G`, `V` and `N` rows. Each snapshot
 replaces the previous geometry. The server retains the applicable snapshot
 for a browser that connects after the first frame has left the buffer.
 
 For compound recordings, keep the tick-zero `I` rows for every collider.
 They map the replay IDs to body IDs and supply the centered transforms.
+For outlines, keep every `X` row, including tick zero and zero masks. These
+identify generated colliders, their owners and which edges are internal.
 For polygon recordings, keep the tick-zero `G` and `V` rows. They carry
 the mass properties, centered vertices and normals used for drawing and
 picking. The viewer reads contact IDs from `K` rows and distance results

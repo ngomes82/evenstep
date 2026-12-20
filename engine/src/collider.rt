@@ -5,6 +5,7 @@ use crate::collision::{Aabb, Body};
 use crate::terrain::{Chain, Edge};
 use crate::friction::Friction;
 use crate::polygon::Polygon;
+use crate::outline::{self, Outline};
 use crate::rotation;
 
 #[derive(Drop)]
@@ -24,6 +25,11 @@ impl CollisionFilter {
         Self { category: self.category, mask: self.mask, group: self.group, sensor: self.sensor }
     }
 
+    fn same(&self, other: &Self) -> bool {
+        self.category == other.category && self.mask == other.mask
+            && self.group == other.group && self.sensor == other.sensor
+    }
+
     pub fn allows(&self, other: &Self) -> bool {
         if self.group != 0 && self.group == other.group { return self.group > 0; }
         (self.category & other.mask) != 0 && (other.category & self.mask) != 0
@@ -41,6 +47,7 @@ pub struct Collider {
     pub filter: CollisionFilter,
     pub(crate) kind: u8,
     polygon: Option<Polygon>,
+    generated: bool,
     pub(crate) density: Option<i32>,
     pub(crate) owner: usize,
     pub(crate) live: bool,
@@ -56,7 +63,7 @@ pub struct Collider {
 
 impl Collider {
     fn shape(kind: u8, polygon: Option<Polygon>) -> Self {
-        Self { filter: CollisionFilter::standard(), kind, polygon, density: None, excluded: Vec::new(),
+        Self { filter: CollisionFilter::standard(), kind, polygon, generated: false, density: None, excluded: Vec::new(),
                owner: 0, live: true, offset: (0, 0), angle: 0, size: (0, 0), mass: 0, children: Vec::new(),
                surface: None, bounce: None }
     }
@@ -66,6 +73,7 @@ impl Collider {
     pub fn capsule() -> Self { Self::shape(2, None) }
     pub fn polygon(poly: Polygon) -> Self { Self::shape(3, Some(poly)) }
     pub fn geometry(&self) -> Option<&Polygon> { self.polygon.as_ref() }
+    pub fn is_outline_piece(&self) -> bool { self.generated }
 
     /// After construction the offset is relative to the aggregate center of mass.
     pub fn local_center(&self) -> (i32, i32) { self.offset }
@@ -125,6 +133,7 @@ pub struct Colliders {
     pub bodies: Vec<Collider>,
     pub walls: Vec<CollisionFilter>,
     parts: Vec<Collider>,
+    outlines: Vec<(usize, Outline)>,
     // A retired primary still holds its body's membership and joint exclusions.
     roots: Vec<usize>,
     pub(crate) edges: Vec<Option<Edge>>,
@@ -152,11 +161,107 @@ fn centroid(sum: i128, mass: i128) -> Option<i32> {
 
 impl Colliders {
     pub fn new(bodies: usize, walls: usize) -> Self {
-        let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new(),
+        let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new(), outlines: Vec::new(),
                                 roots: Vec::new(), edges: Vec::new(), rigid: false };
         for _ in 0..bodies { result.bodies.push(Collider::rectangle()); }
         for _ in 0..walls { result.walls.push(CollisionFilter::standard()); }
         result
+    }
+
+    /// Replace a primary box with a filled boundary at bind time. The body
+    /// supplies total mass and COM pose. Allocate extras after explicit parts,
+    /// in declaration order, so no previously returned slot changes meaning.
+    pub fn set_outline(&mut self, body: usize, outline: Outline) -> Option<()> {
+        if self.rigid || self.bodies.get(body)?.kind != 0 { return None; }
+        for entry in self.outlines.iter() {
+            if entry.0 == body { return None; }
+        }
+        self.outlines.push((body, outline));
+        Some(())
+    }
+
+    fn expand_outlines(&mut self, bodies: &mut [Body]) -> Option<()> {
+        for entry in self.outlines.iter() {
+            let id = entry.0;
+            let outline = &entry.1;
+            let b = bodies.get_mut(id)?;
+            let root = self.bodies.get_mut(id)?;
+            if root.kind != 0 || b.mass <= 0 { return None; }
+            let total = b.mass as i128;
+            let center = outline.centroid();
+            let mut sum = 0i128;
+            let mut previous = 0i128;
+            for i in 0..outline.piece_count() {
+                let p = outline.piece(i)?;
+                let local = p.centroid();
+                sum = sum.saturating_add(p.weight());
+                let share = centroid(sum.saturating_mul(total), outline.properties.weight)? as i128;
+                let mut piece = Collider::polygon(p.duplicate());
+                piece.generated = true;
+                piece.owner = id;
+                piece.size = p.half_size();
+                piece.offset = (narrow(local.0.saturating_sub(center.0))?,
+                                narrow(local.1.saturating_sub(center.1))?);
+                piece.mass = narrow(share.saturating_sub(previous))?;
+                previous = share;
+                piece.filter = root.filter.duplicate();
+                piece.bounce = root.bounce;
+                if let Some(f) = root.surface.as_ref() { piece.surface = Some(f.duplicate()); }
+                if i == 0 {
+                    b.mass = piece.mass;
+                    b.half_size = piece.size;
+                    *root = piece;
+                } else { self.parts.push(piece); }
+            }
+        }
+        Some(())
+    }
+
+    fn adjacent(&self, slot: usize, edge: usize) -> Option<(usize, usize)> {
+        let c = self.get(slot)?;
+        for i in 0..self.count(c.owner) {
+            let other = self.part(c.owner, i)?;
+            let peer = self.get(other)?;
+            if other == slot || !peer.generated || !c.filter.same(&peer.filter) { continue; }
+            if let Some(j) = outline::opposite(c.geometry()?, edge, peer.geometry()?) {
+                return Some((other, j));
+            }
+        }
+        None
+    }
+
+    // Follow the fan at a split corner to its incoming exterior normal.
+    // Rebuild only on construction or edits, never during SAT or a sweep.
+    pub(crate) fn rebuild_seams(&mut self, body: usize) -> Option<()> {
+        let n = self.count(body);
+        for i in 0..n {
+            let slot = self.part(body, i)?;
+            if !self.get(slot)?.generated { continue; }
+            let mut seams = Vec::new();
+            let count = self.get(slot)?.geometry()?.count();
+            for edge in 0..count {
+                if let Some((peer, j)) = self.adjacent(slot, edge) {
+                    let mut at = peer;
+                    let mut index = j;
+                    for _ in 0..n {
+                        let p = self.get(at)?.geometry()?;
+                        let prev = if index == 0 { p.count().saturating_sub(1) }
+                                   else { index.saturating_sub(1) };
+                        if let Some((other, k)) = self.adjacent(at, prev) {
+                            at = other;
+                            index = k;
+                        } else {
+                            seams.push((edge, peer, p.outward(prev)?));
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut polygon = self.get(slot)?.geometry()?.duplicate();
+            polygon.seams = seams;
+            self.get_mut(slot)?.polygon = Some(polygon);
+        }
+        Some(())
     }
 
     /// Supply a part's centroid in the primary collider's local frame.
@@ -236,11 +341,12 @@ impl Colliders {
     pub(crate) fn bind(&mut self, bodies: &mut [Body], spins: &mut [rotation::Spin]) -> Option<()> {
         self.rigid = true;
         self.fill_walls();
+        self.expand_outlines(bodies)?;
         for (id, primary) in self.bodies.iter_mut().enumerate() {
             self.roots.push(id);
             let b = bodies.get(id)?;
             primary.owner = id;
-            primary.offset = (0, 0);
+            if !primary.generated { primary.offset = (0, 0); }
             primary.angle = 0;
             primary.size = b.half_size;
             primary.mass = b.mass;
@@ -255,6 +361,7 @@ impl Colliders {
         }
         for (id, body) in bodies.iter_mut().enumerate() {
             let spin = spins.get_mut(id)?;
+            if self.bodies.get(id)?.generated { self.rebuild_seams(id)?; }
             let root = self.bodies.get(id)?;
             body.half_size = root.size;
             body.mass = root.mass;
@@ -268,6 +375,7 @@ impl Colliders {
             spin.compound = (layout.mass as i128, layout.inertia);
             self.commit_layout(id, &layout);
         }
+        self.outlines.clear();
         Some(())
     }
 
@@ -307,22 +415,43 @@ impl Colliders {
         let mut total = 0i128;
         let mut x = 0i128;
         let mut y = 0i128;
+        // At bind time the outline is centered at the authoring origin.
+        // Integrate it once even if manual parts contribute additional mass.
+        // After an edit, individual surviving parts define the distribution.
+        let original = current == 0 && self.get(self.root(id))?.generated;
+        let mut boundary_mass = 0i128;
         for entry in parts.iter() {
             let m = entry.2 as i128;
             total = total.saturating_add(m);
             if total > i32::MAX as i128 { return None; }
+            if original && self.get(entry.0)?.generated {
+                boundary_mass = boundary_mass.saturating_add(m);
+                continue;
+            }
             x = x.saturating_add(m.saturating_mul(entry.1.0 as i128));
             y = y.saturating_add(m.saturating_mul(entry.1.1 as i128));
         }
         let center = if total > 0 && changed_mass { (centroid(x, total)?, centroid(y, total)?) }
                      else { (0, 0) };
         let mut inertia = 0i128;
+        if original {
+            let dx = center.0 as i128;
+            let dy = center.1 as i128;
+            let r2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            for entry in self.outlines.iter() {
+                if entry.0 == id {
+                    let own = entry.1.properties.moment(narrow(boundary_mass)?);
+                    inertia = own.saturating_add(r2.saturating_mul(boundary_mass).saturating_mul(3));
+                    break;
+                }
+            }
+        }
         for entry in parts.iter_mut() {
             let c = if entry.0 == self.slots() { add? } else { self.get(entry.0)? };
             let dx = (entry.1.0 as i128).saturating_sub(center.0 as i128);
             let dy = (entry.1.1 as i128).saturating_sub(center.1 as i128);
             entry.1 = (narrow(dx)?, narrow(dy)?);
-            if entry.2 == 0 { continue; }
+            if entry.2 == 0 || (original && c.generated) { continue; }
             let local = Body { position: (0, 0), velocity: (0, 0), half_size: c.size,
                                mass: entry.2, restitution: 0 };
             let own = rotation::local_moment(&local, c.is_circle() || c.is_capsule(), c.geometry());

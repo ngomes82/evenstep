@@ -16,16 +16,17 @@ JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
-          "N": 7, "Z": 0, "M": 2, "I": 8, "G": 7, "V": 6, "K": 5, "A": 8,
+          "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
                   "add-solid", "add-trigger", "add-chain", "remove-chain"}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
 
 
-def scene(args):
+def scene(args, piece_counts=None):
     """Recover immutable geometry and scheduled edits omitted from B/R rows."""
-    tokens = iter(args)
+    source_args = tuple(args)
+    tokens = iter(source_args)
 
     def take():
         token = next(tokens, None)
@@ -83,6 +84,8 @@ def scene(args):
     body_birth = [0] * count
     primary = list(range(count))
     part_birth, part_end = [0] * count, [ticks + 1] * count
+    outlines, generated = [], []
+    expanded = False
     edges, wall_birth, wall_end = [], [], []
 
     def add_wall(bounds, tick, edge=None, sensor=False):
@@ -120,7 +123,24 @@ def scene(args):
         part_birth.append(tick)
         part_end.append(ticks + 1)
 
+    def expand():
+        # The engine appends generated pieces after authored colliders and
+        # before runtime slots. Wait for X rows instead of partitioning twice.
+        nonlocal expanded
+        if expanded or piece_counts is None:
+            return
+        expanded = True
+        for owner in outlines:
+            generated.append(owner)
+            for _ in range(piece_counts[owner] - 1):
+                generated.append(len(parts))
+                add_part([owner, 0, 0, 0, 1, 1, 0], "polygon", 0)
+                filters[-1] = filters[owner]
+                surfaces[-1] = surfaces[owner]
+
     for token in tokens:
+        if token in ("at", "query"):
+            expand()
         if token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place joint definitions before edits and queries in rigid scenes")
@@ -149,6 +169,20 @@ def scene(args):
                     joints[index]["collide"] = bool(int(take()))
                 else:
                     joints[index]["motor"] = [token, *numbers(EVENT_ARGS[token] - 1)]
+        elif token == "outline":
+            owner, size = int(take()), take()
+            if size == "simplify":
+                tolerance, n = numbers(2)
+                if tolerance < 0:
+                    raise ValueError("negative outline tolerance")
+            else:
+                n = int(size)
+            if (mode != "rigid" or events or queries or not 0 <= owner < count
+                    or shapes[owner] != "box" or not 3 <= n <= 64 or bodies[owner][6] <= 0):
+                raise ValueError("outline needs an unused rigid primary, positive mass and 3..64 points")
+            numbers(n * 2)
+            outlines.append(owner)
+            shapes[owner] = "polygon"
         elif token in ("chain", "part"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place rigid geometry before edits and queries")
@@ -163,6 +197,8 @@ def scene(args):
             index = int(take())
             if not 0 <= index < len(target):
                 raise ValueError("unknown collider ID")
+            if token in ("density", "shape") and index in outlines:
+                raise ValueError("outline uses the body's total mass and replaces its primary shape")
             if token == "surface":
                 bounce, static, dynamic = numbers(3)
                 if not 0 <= bounce <= 65536 or not 0 <= dynamic <= static:
@@ -228,9 +264,10 @@ def scene(args):
             args = numbers(EVENT_ARGS[action])
             slot = args[0]
             if action in ("remove-collider", "remove-sensor"):
-                if not 0 <= slot < len(parts) or part_end[slot] <= tick:
-                    raise ValueError("unknown or removed collider")
-                part_end[slot] = tick
+                if not outlines or piece_counts is not None:
+                    if not 0 <= slot < len(parts) or part_end[slot] <= tick:
+                        raise ValueError("unknown or removed collider")
+                    part_end[slot] = tick
             elif action == "remove-chain":
                 if not 0 <= slot < len(edges) or not edges[slot] or edges[slot][0] != slot:
                     raise ValueError("remove-chain needs the first wall ID")
@@ -259,7 +296,10 @@ def scene(args):
             if events or queries:
                 raise ValueError("place wall bounds before edits and queries")
             add_wall([int(token), *numbers(3)], 0)
+    expand()
     return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies,
+                outlines=outlines, generated=generated,
+                outlineArgs=source_args if outlines and piece_counts is None else None,
                 walls=walls, events=events, queries=queries, shapes=shapes, report=report,
                 initialCount=count, bodyBirth=body_birth, primary=primary, edges=edges,
                 wallBirth=wall_birth, wallEnd=wall_end, partBirth=part_birth, partEnd=part_end,
@@ -291,7 +331,19 @@ def frames(stream, meta):
         queries[query[0]].append(index)
 
     def validate():
+        nonlocal meta
         tick = frame["tick"]
+        if tick == 0 and meta["outlineArgs"]:
+            counts = Counter(owner for _, owner, _ in frame["X"])
+            if set(counts) != set(meta["outlines"]) or max(counts.values(), default=0) > 62:
+                raise ValueError("outline pieces disagree with the scene")
+            meta = scene(meta["outlineArgs"], counts)
+            # Only these fields depend on the number of generated slots.
+            keys = ("parts", "partBirth", "partEnd", "filters", "surfaces", "primary",
+                    "shapes", "events", "generated")
+            frame["resolved"] = {key: meta[key] for key in keys}
+            edits.update(t for t, action, slot, *_ in meta["events"]
+                         if action == "filter" and slot in meta["generated"])
         live.update(births.get(tick, ()))
         live.difference_update(removals.get(tick, ()))
         if body_ids != live:
@@ -328,6 +380,13 @@ def frames(stream, meta):
             polygons = {i for i in active if meta["shapes"][i] == "polygon"}
             if [g[0] for g in frame["G"]] != sorted(polygons):
                 raise ValueError("polygon IDs disagree with the scene")
+            generated = set(meta["generated"])
+            expected = [(i, parts[i][0]) for i in active if i in generated]
+            if [(i, owner) for i, owner, _ in frame["X"]] != expected:
+                raise ValueError("outline collider IDs disagree with the scene")
+            sizes = {row[0]: row[-1] for row in frame["G"]}
+            if any(mask < 0 or mask.bit_length() > sizes[i] for i, _, mask in frame["X"]):
+                raise ValueError("invalid outline seam mask")
             expected_vertices = []
             for body, area, mass, cx, cy, radius, count in frame["G"]:
                 if not 3 <= count <= 16 or radius < 0 or mass < 0:
@@ -335,8 +394,12 @@ def frames(stream, meta):
                 expected_vertices.extend((body, i) for i in range(count))
             if [(v[0], v[1]) for v in frame["V"]] != expected_vertices:
                 raise ValueError("incomplete polygon vertices")
-        elif any(frame[k] for k in ("G", "V", "I", "N", "M")):
+        elif any(frame[k] for k in ("G", "V", "I", "N", "M", "X")):
             raise ValueError("unexpected geometry outside an edit frame")
+        for row in frame["H"] + frame["O"]:
+            targets = meta["walls"] if row[1] else meta["parts"]
+            if not 0 <= row[2] < len(targets):
+                raise ValueError(f"unknown query target at tick {tick}")
         hits = Counter(row[0] for tag in ("H", "O", "A") for row in frame[tag])
         if any(hits[index] != count for index, count in frame["U"]):
             raise ValueError(f"incomplete query result at tick {tick}")
@@ -355,7 +418,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [], "J": [],
-                     "N": [], "M": [], "I": [], "G": [], "V": [], "K": [], "A": [],
+                     "N": [], "M": [], "I": [], "X": [], "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
             expected += 1
@@ -373,10 +436,6 @@ def frames(stream, meta):
             distance = meta["queries"][values[0]][1] == "distance"
             if (tag == "U" and distance and values[1] != 1) or (tag != "U" and (tag == "A") != distance):
                 raise ValueError(f"inconsistent distance query on line {line}")
-            if tag in ("H", "O"):
-                targets = meta["walls"] if values[1] else meta["parts"]
-                if not 0 <= values[2] < len(targets):
-                    raise ValueError(f"unknown query target on line {line}")
         if tag in ("D", "Q"):
             frame[tag] = values
         elif tag == "Y":

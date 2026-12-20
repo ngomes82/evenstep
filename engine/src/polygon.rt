@@ -12,13 +12,16 @@ pub const MAX_VERTICES: usize = 16;
 pub const MAX_SAMPLES: usize = 64;
 // Bound fourth moments before accumulating. Translate by a hull vertex
 // first, so this restricts the size of a solid, never its world location.
-const SPAN: i128 = 67108864;
+pub(crate) const SPAN: i128 = 67108864;
 const GUARD: i128 = 12288;
 const PI: i128 = 3373259426;
 
 #[derive(Drop)]
 pub struct Polygon {
     vertices: Vec<(V, V)>,
+    // Directed shared edges, adjacent collider slots and incoming boundary
+    // normals at the far endpoint. Empty on standalone convex shapes.
+    pub(crate) seams: Vec<(usize, usize, V)>,
     radius: i32,
     center: V,
     extent: (i32, i32),
@@ -206,7 +209,8 @@ impl Polygon {
             extent.1 = high(extent.1, magnitude(y).saturating_add(r));
         }
         let extent = (positive_i32(extent.0)?, positive_i32(extent.1)?);
-        Some(Self { vertices: edges, radius, center, area: sum.area, polar: central.polar, extent })
+        Some(Self { vertices: edges, radius, center, area: sum.area, polar: central.polar, extent,
+                    seams: Vec::new() })
     }
 
     pub fn radius(&self) -> i32 { self.radius }
@@ -214,6 +218,15 @@ impl Polygon {
     pub fn half_size(&self) -> (i32, i32) { self.extent }
     pub fn count(&self) -> usize { self.vertices.len() }
     pub fn vertex(&self, index: usize) -> Option<V> { Some(self.vertices.get(index)?.0) }
+    pub fn neighbor(&self, edge: usize) -> Option<usize> {
+        for link in self.seams.iter() {
+            if link.0 == edge { return Some(link.1); }
+        }
+        None
+    }
+
+    pub(crate) fn outward(&self, edge: usize) -> Option<V> { Some(self.vertices.get(edge)?.1) }
+    pub(crate) fn weight(&self) -> i128 { self.area }
     pub fn normal(&self, index: usize) -> Option<V> {
         let n = self.vertices.get(index)?.1;
         Some((ratio(n.0.saturating_mul(ONE), UNIT), ratio(n.1.saturating_mul(ONE), UNIT)))
@@ -234,17 +247,15 @@ impl Polygon {
     }
 
     pub(crate) fn moment(&self, mass: i32) -> i128 {
-        let polar = self.polar.saturating_mul(3);
-        let whole = polar.checked_div(self.area).expect("positive area");
-        let rem = polar.checked_rem(self.area).expect("positive area");
-        high(1, whole.saturating_mul(mass as i128)
-            .saturating_add(ratio(rem.saturating_mul(mass as i128), self.area)))
+        moment(self.area, self.polar, mass)
     }
 
     pub(crate) fn duplicate(&self) -> Self {
         let mut vertices = Vec::new();
         for vertex in self.vertices.iter() { vertices.push(*vertex); }
-        Self { vertices, radius: self.radius, center: self.center, extent: self.extent,
+        let mut seams = Vec::new();
+        for link in self.seams.iter() { seams.push(*link); }
+        Self { vertices, seams, radius: self.radius, center: self.center, extent: self.extent,
                area: self.area, polar: self.polar }
     }
 
@@ -256,4 +267,43 @@ impl Polygon {
             out.push((add(center, p), n));
         }
     }
+}
+
+fn moment(area: i128, polar: i128, mass: i32) -> i128 {
+    let triple = polar.saturating_mul(3);
+    let whole = triple.checked_div(area).expect("positive area");
+    let rem = triple.checked_rem(area).expect("positive area");
+    high(1, whole.saturating_mul(mass as i128)
+        .saturating_add(ratio(rem.saturating_mul(mass as i128), area)))
+}
+
+// Signed triangles integrate a simple CCW boundary even when the origin is
+// outside the solid. Never sum separately rounded part inertias or centroids.
+#[derive(Drop)]
+pub(crate) struct Properties {
+    pub center: V,
+    pub weight: i128,
+    polar: i128,
+}
+
+impl Properties {
+    pub(crate) fn boundary(points: &[(i32, i32)]) -> Option<Self> {
+        let mut edges = Vec::new();
+        for p in points.iter() { edges.push(((p.0 as i128, p.1 as i128), (0i128, 0i128))); }
+        let sum = integrate(edges.as_slice(), edges.get(0)?.0, 0);
+        if sum.area < GUARD { return None; }
+        let origin = edges.get(0)?.0;
+        let center = add(origin, (ratio(sum.first.0, sum.area), ratio(sum.first.1, sum.area)));
+        let polar = integrate(edges.as_slice(), center, 0).polar;
+        if polar <= 0 { return None; }
+        Some(Self { center, weight: sum.area, polar })
+    }
+
+    pub(crate) fn area(&self) -> i128 { ratio(self.weight, GUARD.saturating_mul(ONE)) }
+    pub(crate) fn mass(&self, density: i32) -> Option<i32> {
+        if density <= 0 { return None; }
+        positive_i32(ratio(self.weight.saturating_mul(density as i128),
+                           GUARD.saturating_mul(ONE).saturating_mul(ONE)))
+    }
+    pub(crate) fn moment(&self, mass: i32) -> i128 { moment(self.weight, self.polar, mass) }
 }

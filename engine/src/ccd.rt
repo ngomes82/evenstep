@@ -429,6 +429,9 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
             }
             let entering = initial > UNIT / 2 && right < left && right <= UNIT / 2;
             if (right <= contact_limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
+                // Filter confirmed hits only. An unresolved interval still
+                // needs the precision stop, even if its final face is hidden.
+                if !crate::convex::exterior_pair(&a1, &b1, m) { return; }
                 record(best, pair, hi, IMPACT);
             } else if right > limit && left > margin.saturating_sub(UNIT / 4)
                 && end_gap > margin.saturating_sub(UNIT / 4)

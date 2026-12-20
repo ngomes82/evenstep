@@ -80,6 +80,41 @@ fn support(r: &Rect, n: V) -> usize {
     best
 }
 
+fn incoming(r: &Rect, edge: usize) -> Option<V> {
+    for link in r.seams.iter() {
+        if link.0 == edge { return Some(link.1); }
+    }
+    None
+}
+
+fn parallel(a: V, b: V) -> bool {
+    dot(a, b) > 0 && magnitude(dot(tangent(a), b)) <= 4
+}
+
+// Keep *every* axis for separation. Only the final contact normal needs
+// a real boundary feature. At a shared vertex the piece with the outgoing
+// exterior edge owns the open convex cone. Reentrant corners have no cone.
+pub(crate) fn exposed(r: &Rect, out: V) -> bool {
+    if r.seams.is_empty() { return true; }
+    let i = support(r, out);
+    let prev = if i == 0 { count(r).saturating_sub(1) } else { i.saturating_sub(1) };
+    let before = incoming(r, prev);
+    let after = incoming(r, i);
+    let n = axis(r, i);
+    if parallel(out, n) { return after.is_none(); }
+    if parallel(out, axis(r, prev)) { return before.is_none(); }
+    if after.is_some() { return false; }
+    if let Some(start) = before {
+        return dot(tangent(start), n) > 0 && dot(tangent(start), out) > 4
+            && dot(tangent(out), n) > 4;
+    }
+    true
+}
+
+pub(crate) fn exterior_pair(a: &Rect, b: &Rect, n: V) -> bool {
+    exposed(a, reverse(n)) && exposed(b, n)
+}
+
 fn minimum(a: &Rect, b: &Rect, n: V) -> Sample {
     (vertex(a, support(a, reverse(n))), vertex(b, support(b, n)))
 }
@@ -311,6 +346,18 @@ fn clipped(reference: &Rect, incident: &Rect, face: &Plane) -> Option<Manifold> 
     let tip = support(incident, reverse(out));
     let prev = if tip == 0 { count(incident).saturating_sub(1) } else { tip.saturating_sub(1) };
     let j = if dot(axis(incident, prev), out) < dot(axis(incident, tip), out) { prev } else { tip };
+    // A valid split vertex may touch the other face, but its internal
+    // incident segment must never contribute a second solver point.
+    if incoming(incident, j).is_some() {
+        let v = vertex(incident, tip);
+        let along = dot(sub(v, origin), t);
+        if along < 0 || along > span { return None; }
+        let radius = reference.round.saturating_add(incident.round);
+        let p = contact(v, origin, out, radius, incident.round)?;
+        return Some(Manifold { point: p, second: None, direction: direction(face.n),
+            depth: raw(neg(face.gap)), feature: feature(face.reference_a, edge.saturating_add(16), tip)?,
+            second_feature: 0 });
+    }
     let k = next(incident, j);
     let p = vertex(incident, j);
     let q = vertex(incident, k);
@@ -341,7 +388,7 @@ pub(crate) fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
     let mut face = sat(a, b);
     let corner = refine(a, b, &mut face);
     let depth = neg(face.gap);
-    if raw(depth) < 0 { return None; }
+    if raw(depth) < 0 || !exterior_pair(a, b, face.n) { return None; }
     if corner.is_none() {
         let result = if face.reference_a { clipped(a, b, &face) } else { clipped(b, a, &face) };
         if result.is_some() { return result; }

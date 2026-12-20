@@ -41,7 +41,7 @@ function hullOverlay(ctx, poly, scale) {
   ctx.textAlign = 'left';
   for (let i = 0; i < vertices.length; ++i) {
     const p = vertices[i], q = vertices[(i + 1) % vertices.length];
-    if (normals) {
+    if (normals && !(poly.seams & (1 << i))) {
       const x = (p.x + q.x) / 2 + poly.radius * p.nx;
       const y = (p.y + q.y) / 2 + poly.radius * p.ny;
       arrow(ctx, x * scale, -y * scale, p.nx * 19, -p.ny * 19, '#78e6e1');
@@ -54,9 +54,33 @@ function hullOverlay(ctx, poly, scale) {
   }
 }
 
+function outlineEdges(ctx, poly, scale, split) {
+  const vertices = poly.vertices;
+  for (let i = 0; i < vertices.length; ++i) {
+    const p = vertices[i], q = vertices[(i + 1) % vertices.length];
+    const seam = poly.seams & (1 << i);
+    if (seam && !split) continue;
+    ctx.save();
+    if (seam) {
+      ctx.strokeStyle = '#ffd78e';
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.25;
+    }
+    // Draw a diagonal once, always in the same local direction.
+    if (!seam || p.x < q.x || (p.x === q.x && p.y < q.y)) {
+      line(ctx, p.x * scale, -p.y * scale, q.x * scale, -q.y * scale);
+    }
+    ctx.restore();
+  }
+}
+
 export function color(b) {
   if (b.frozen) return '#fb8177';
   if (b.sleep) return '#8999b3';
+  if (b.poly?.seams != null) {
+    const id = on('pieces') ? b.id : b.owner;
+    return ['#ffab65', '#bc9cff', '#6ddcc8', '#70bfff', '#f4cf70'][id % 5];
+  }
   if (b.w > 2 * b.h) return '#63dec5';
   if (b.h > 1.2 * b.w) return '#79abff';
   return ['#ffab65', '#bc9cff', '#6ddcc8', '#70bfff', '#f4cf70'][b.id % 5];
@@ -300,6 +324,8 @@ export class Viewport {
     const x = this.X(b.x), y = this.Y(b.y);
     const w = Math.max(.6, b.w * this.scale), h = Math.max(.6, b.h * this.scale);
     if (x < -w-h || x > this.width+w+h || y < -w-h || y > this.height+w+h) return;
+    const outline = b.poly?.seams != null;
+    const split = outline && on('pieces');
     const ink = color(b);
     ctx.save();
     ctx.translate(x, y);
@@ -324,14 +350,15 @@ export class Viewport {
     else if (b.shape === 'capsule') ctx.roundRect(-w, -h, w * 2, h * 2, h);
     else ctx.rect(-w, -h, w * 2, h * 2);
     ctx.fill();
-    ctx.stroke();
+    if (outline) outlineEdges(ctx, b.poly, this.scale, split);
+    else ctx.stroke();
     ctx.setLineDash([]);
     if (b.poly) hullOverlay(ctx, b.poly, this.scale);
     else if (b.shape !== 'polygon' && Math.min(w, h) > 5) {
       ctx.lineWidth = 2.5;
       line(ctx, -Math.min(6, w / 2), -h + 3, Math.min(6, w / 2), -h + 3);
     }
-    if (selected) {
+    if (selected && (!outline || split)) {
       ctx.strokeStyle = '#eff5ff';
       ctx.lineWidth = 1.7;
       const d = Math.min(10, w + 3, h + 3);
@@ -622,7 +649,9 @@ export class Viewport {
       }
     }
     for (const part of frame.colliders) {
-      this.body(part, part.id === selectedCollider, marked.has(part.id), bodies.has(part.id));
+      const whole = part.poly?.seams != null && !on('pieces');
+      const highlight = whole ? part.owner === selected : part.id === selectedCollider;
+      this.body(part, highlight, marked.has(part.id), bodies.has(part.id));
     }
     for (const body of frame.bodies) this.motion(body);
     if (on('normals') || on('features')) this.contacts(frame);

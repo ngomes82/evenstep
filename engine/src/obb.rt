@@ -52,6 +52,7 @@ pub(crate) struct Rect {
     // Empty for the specialized box, disk and capsule paths. Otherwise
     // each entry is a world vertex and the outward normal of its next edge.
     pub edges: Vec<(V, V)>,
+    pub seams: Vec<(usize, V)>,
 }
 
 impl Rect {
@@ -59,13 +60,18 @@ impl Rect {
         if let Some(p) = polygon {
             self.round = wide(p.radius());
             p.transform(self.center, self.u, self.v, &mut self.edges);
+            self.seams.clear();
+            for link in p.seams.iter() {
+                let n = (dot(link.2, (self.u.0, self.v.0)), dot(link.2, (self.u.1, self.v.1)));
+                self.seams.push((link.0, n));
+            }
         }
     }
 }
 
 pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
     let u = rotation::axis_at(angle);
-    Rect { center, u, v: tangent(u), w, h, round: 0, edges: Vec::new() }
+    Rect { center, u, v: tangent(u), w, h, round: 0, edges: Vec::new(), seams: Vec::new() }
 }
 
 pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
@@ -74,7 +80,7 @@ pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
     let mut r = Rect {
         center: (wide(body.position.0), wide(body.position.1)),
         u, v: tangent(u), w: wide(body.half_size.0).saturating_sub(round),
-        h: wide(body.half_size.1).saturating_sub(round), round, edges: Vec::new(),
+        h: wide(body.half_size.1).saturating_sub(round), round, edges: Vec::new(), seams: Vec::new(),
     };
     r.attach(spin.polygon());
     r
@@ -85,7 +91,7 @@ pub(crate) fn fixed(s: &Aabb) -> Rect {
     let h = wide(s.y.1).saturating_sub(wide(s.y.0)) / 2;
     Rect {
         center: (wide(s.x.0).saturating_add(w), wide(s.y.0).saturating_add(h)),
-        u: (UNIT, 0), v: (0, UNIT), w, h, round: 0, edges: Vec::new(),
+        u: (UNIT, 0), v: (0, UNIT), w, h, round: 0, edges: Vec::new(), seams: Vec::new(),
     }
 }
 

@@ -27,7 +27,98 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.9 · Static terrain and runtime editing
+## v0.8.10 · Automatic convex decomposition
+
+Draw a single ordered outline to make a **filled concave rigid body**.
+Evenstep partitions it into convex colliders that share one pose, mass,
+inertia and sleep state. A disk can fall into a U-shaped catcher through
+its open mouth. The same points passed to `Polygon::hull` would close it.
+
+```sh
+python3 tools/viewer/serve.py --demo concave-catcher
+```
+
+Toggle **Decomposition** to see the pieces and their shared edges.
+Try [all five outline demos](tools/viewer/README.md#outline-demos), including
+interlocking sliders and two gears driven through tooth contacts.
+
+### Define an outline
+
+```text
+outline BODY [simplify tolerance] count (x y)...
+```
+
+Use this command once per initial rigid body. Supply 3–64 ordered local
+Q16.16 points in either direction, spanning at most 1,024 units on each
+axis. The final edge closes automatically. Each outline describes one
+simple boundary with sharp edges. Holes, disconnected regions, crossings,
+backtracking and nonadjacent touches are unsupported. Each resulting
+piece must meet the [polygon limits](#define-a-polygon).
+
+This U has area 12 and its local centroid is at (0, −0.5). With mass 12
+its center inertia is 73. The point query misses in the opening. The ray
+enters the solid base once, even though it crosses several pieces.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid 0 0 1 \
+  0 0 0 0 196608 163840 786432 0 0 0 \
+  outline 0 8 -196608 -131072 196608 -131072 196608 131072 131072 131072 \
+    131072 -65536 -131072 -65536 -131072 131072 -196608 131072 \
+  query 0 point 0 65536 \
+  query 0 ray-all -262144 -65536 262144 -65536
+```
+
+- **Cleanup.** Consecutive repeats, a closing duplicate and collinear
+  subdivisions disappear automatically. Optional `simplify 64` allows up
+  to 64 raw units of perpendicular error per shortcut. Errors can accumulate.
+  The engine revalidates the boundary after each accepted shortcut.
+- **Partition.** [Outline construction](engine/src/outline.rt) chooses a
+  canonical start and winding, clips ears, then greedily merges neighbors
+  into strictly convex pieces of at most 16 vertices. Reversing or cycling
+  the same input gives the same piece order. The partition runs once at
+  creation and makes no claim of a minimum piece count.
+- **Mass.** Use the body row's total mass and world center of mass. Its
+  positive half-sizes are placeholders. The outline supplies the real sizes.
+  Evenstep integrates the full boundary for the centroid and inertia and
+  allocates mass by area with cumulative rounding. Explicit extra parts
+  contribute their own mass under the [compound rules](#attach-a-collider).
+- **Identity.** The first piece uses the primary collider ID. Extra pieces
+  follow all explicit `part` slots in outline declaration order, before
+  runtime spawns. Set the initial primary filter and surface to apply them
+  to all pieces. Use the [replay records](#replay-records) for per-piece IDs.
+- **Shared edges.** SAT keeps all separating axes. Contact generation, CCD
+  and cast entry normals reject hidden edges and use the original boundary
+  at split corners. Overlaps and sensor events still identify individual
+  parts. Removing a piece or assigning different filters to neighbors
+  exposes their shared edge. Matching the filters again restores the seam.
+
+### Geometry tools in Rattle
+
+```rust
+use evenstep::{Colliders, Outline};
+
+fn prepare(shapes: &mut Colliders, id: usize, points: &[(i32, i32)],
+           density: i32) -> Option<i32> {
+    let outline = Outline::new(points)?;
+    let mass = outline.mass(density)?;
+    shapes.set_outline(id, outline)?;
+    Some(mass)
+}
+```
+
+Assign the returned mass to the body before constructing the world.
+`Outline::with_tolerance(points, tolerance)` enables optional simplification.
+For geometry processing alone, use `outline::simplify` or
+`outline::simplify_with_tolerance`. Inspect the boundary with `count` and
+`vertex`, the triangulation with `triangle_count` and `triangle`, and the
+partition with `piece_count`, `piece` and `neighbor(piece, edge)`.
+`area()`, `centroid()`, `mass(density)` and `inertia(mass)` refer to the
+whole outline. In a bound world, `collider.is_outline_piece()` identifies
+generated pieces and `collider.geometry()?.neighbor(edge)` gives the
+adjacent collider ID on an internal edge.
+
+## Static terrain and runtime editing
 
 Use directed edge chains for ramps, platforms and boundaries. A rigid
 world can now start empty. Between steps you can spawn bodies, fit or
@@ -746,7 +837,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.9` produces the tag `v0.8.9`. Unchanged versions
+commit. For example, `0.8.10` produces the tag `v0.8.10`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -782,6 +873,7 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [left bottom right top]...
   [chain open|loop count (x y)...]...
   [part BODY x y angle half_width half_height mass]...
+  [outline BODY [simplify tolerance] count (x y)...]...
   [shape ID box|circle|capsule]...
   [shape ID polygon radius count (x y)...]...
   [density ID value]...
@@ -894,6 +986,7 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `Z` | tick with a replacement geometry snapshot |
 | `M` | tick, body ID, total body mass at the snapshot |
 | `I` | tick, collider ID, body ID, COM-relative local x and y, local angle, half-width, half-height, part mass |
+| `X` | tick, generated collider ID, body ID, internal edge mask. Bit i marks the edge from vertex i to the next vertex |
 | `G` | tick, polygon collider ID, area, mass, original centroid x and y, radius, hull vertex count |
 | `V` | tick, polygon collider ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
@@ -910,8 +1003,9 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 
 The first frame includes `N` for each chain segment and, for compounds,
 `I` for each collider. A spawn, collider edit or static geometry addition
-or chain removal emits a `Z` snapshot after that tick's edits. Replace
-the previous geometry with all live `I`, `G`, `V` and `N` records from the
+or chain removal emits a `Z` snapshot after that tick's edits. A filter edit
+on an outline piece also refreshes the snapshot. Replace
+the previous geometry with all live `I`, `X`, `G`, `V` and `N` records from the
 frame, even when a list is empty. `M` gives the mass of each live body,
 including those with no shapes. Ordinary body and rectangle removals
 remain visible through the original scene commands and live body rows.
@@ -1077,6 +1171,8 @@ queries and rotating attachments.
 The [terrain checks](tests/check_terrain.py) cover seams, peaks, back-face
 passage and casts. The [runtime checks](tests/check_runtime.py) cover
 ID stability, mass changes, joint anchors, sensor events and static edits.
+The [outline checks](tests/check_outlines.py) cover deterministic partitions,
+mass integrals, hidden edges, casts through recesses, CCD and edited seams.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

@@ -48,13 +48,17 @@ class Session:
         self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // size)))
 
     def read(self, stream):
+        resolved = None
         for frame in frames(stream, self.meta):
             if frame.get("snapshot") or (frame["tick"] == 0 and (frame["G"] or frame["I"] or frame["N"])):
                 # Share the applicable geometry across buffered frames. A late
                 # reader must get the snapshot for its first returned tick.
-                self.geometry = {key: frame[key] for key in ("I", "G", "V", "N", "M", "tick")}
+                resolved = frame.pop("resolved", resolved)
+                self.geometry = {key: frame[key] for key in ("I", "G", "V", "N", "M", "X", "tick")}
+                if resolved:
+                    self.geometry["resolved"] = resolved
                 if frame["tick"] == 0:
-                    for key in ("I", "G", "V", "N", "M"):
+                    for key in ("I", "G", "V", "N", "M", "X"):
                         frame.pop(key)
             data = encode(frame)
             with self.changed:
@@ -151,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
             name, mime = ASSETS[url.path]
             data = (HERE / name).read_bytes()
         elif url.path == "/scene":
-            data = encode(session.meta)
+            data = encode({key: value for key, value in session.meta.items() if key != "outlineArgs"})
         elif url.path == "/frames":
             try:
                 start = int(parse_qs(url.query)["start"][0])

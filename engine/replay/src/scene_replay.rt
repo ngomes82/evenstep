@@ -151,6 +151,15 @@ fn emit_collider<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, id: usize, s
         }
         if let Some(p) = c.geometry() {
             let center = p.centroid();
+            if c.is_outline_piece() {
+                let mut mask = 0u32;
+                let mut bit = 1u32;
+                for i in 0..p.count() {
+                    if p.neighbor(i).is_some() { mask = mask.saturating_add(bit); }
+                    bit = bit.saturating_mul(2);
+                }
+                println!("X,{},{},{},{}", tick, id, owner, mask);
+            }
             println!("G,{},{},{},{},{},{},{},{}", tick, id, p.area(), mass,
                      center.0, center.1, p.radius(), p.count());
             for i in 0..p.count() {
@@ -275,6 +284,9 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
             if event.tick == tick {
                 apply(world, event)?;
                 if geometry_edit(event) { changed = true; }
+                if event.action.as_str() == "filter" && world.collider(event.id)?.is_outline_piece() {
+                    changed = true;
+                }
             }
         }
         if euler {

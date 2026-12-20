@@ -87,7 +87,7 @@ impl Edge {
         edges.push((a, reverse(self.n)));
         edges.push((b, self.n));
         Rect { center: (sum.0 / 2, sum.1 / 2), u: self.u, v: self.n,
-               w: self.half, h: 0, round: 0, edges }
+               w: self.half, h: 0, round: 0, edges, seams: Vec::new() }
     }
 
     pub(crate) fn front(&self, center: V) -> bool {

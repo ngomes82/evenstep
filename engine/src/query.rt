@@ -203,7 +203,7 @@ fn curved(probe: &Rect, delta: V, target: &Rect) -> Option<Interval> {
     let mut lo = 1i128;
     let mut hi = full;
     let mut r = Rect { center: probe.center, u: probe.u, v: probe.v,
-                       w: probe.w, h: probe.h, round: 0, edges: Vec::new() };
+                       w: probe.w, h: probe.h, round: 0, edges: Vec::new(), seams: Vec::new() };
     while lo <= hi {
         let mid = lo.saturating_add(hi) / 2;
         let time = (mid, full);
@@ -327,12 +327,21 @@ impl Query {
         }
         let result = if let Some(e) = edge { intersect_edge(&self.probe, self.delta, r, e, self.casting) }
                      else { intersect(&self.probe, self.delta, r) };
-        if let Some(interval) = result {
+        if let Some(value) = result {
+            let mut interval = value;
             if !self.casting {
                 self.targets.push(target);
                 return;
             }
             let time = interval.enter;
+            // A cast beginning on a shared diagonal is already in the solid.
+            // Preserve per-collider overlap results, but never report a
+            // diagonal as an entry surface later along the cast.
+            if !interval.inside && !convex::exposed(r, interval.normal) {
+                if time.0 != 0 { return; }
+                interval.inside = true;
+                interval.normal = (0, 0);
+            }
             if self.closest {
                 if let Some(best) = self.entries.get(0) {
                     if !earlier(time, best.time) { return; }

@@ -1,0 +1,13 @@
+# Slide a disk across the top of an inverted U. Rays through the beam cross hidden diagonals.
+rigid --stats --events --substeps 4 rk4 -642908 360 2
+0 0 0 0 262144 196608 524288 0 0 0
+-196608 196608 137626 0 27525 27525 65536 0 0 0
+outline 0 8 -262144 131072 262144 131072 262144 -131072 219546 -131072 219546 81920 -219546 81920 -219546 -131072 -262144 -131072
+lock 0 7
+shape 1 circle
+at 168 impulse 1 -275251 0
+query 0 bodies skip-body 1 ray-all -327680 49152 327680 49152
+query 90 bodies skip-body 1 ray-all -327680 49152 327680 49152
+query 180 bodies skip-body 1 ray-all -327680 49152 327680 49152
+query 270 bodies skip-body 1 ray-all -327680 49152 327680 49152
+query 360 bodies skip-body 1 ray-all -327680 49152 327680 49152

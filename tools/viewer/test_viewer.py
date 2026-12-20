@@ -17,6 +17,42 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_outline_demos(self):
+        for name, owners in (("concave-catcher", [0]), ("spinning-stars", [0, 1, 2]),
+                             ("puzzle-lock", [0, 1]), ("concave-gears", [0, 1]),
+                             ("outline-seams", [0])):
+            with self.subTest(name=name):
+                args = shlex.split(DEMOS[name].read_text(), comments=True)
+                meta = scene(args)
+                self.assertEqual(meta["outlines"], owners)
+                self.assertEqual(meta["outlineArgs"], tuple(args))
+
+    def test_outline_slots_and_snapshots(self):
+        # Two generated triangles, then a spawned body's primary. The viewer
+        # learns the extra slot from the replay before applying spawn IDs.
+        args = (f"rigid 0 1 1 {BOX} 0 0 outline 0 4 0 0 6 0 2 2 0 6 "
+                "filter 0 2 7 0 1 at 1 spawn box 262144 0 0 0 1024 1024 65536 0 0 0").split()
+        meta = scene(args)
+
+        def pieces(t):
+            return (f"I,{t},0,0,1,-1,0,4,2,32768\nX,{t},0,0,4\n"
+                    f"G,{t},0,0,32768,3,1,0,3\nV,{t},0,0,-3,-1,0,-65536\n"
+                    f"V,{t},0,1,3,-1,29309,58617\nV,{t},0,2,-1,1,-46341,46341\n"
+                    f"I,{t},1,0,-1,1,0,2,4,32768\nX,{t},1,0,1\n"
+                    f"G,{t},1,0,32768,1,3,0,3\nV,{t},1,0,-1,-3,46341,-46341\n"
+                    f"V,{t},1,1,1,-1,58617,29309\nV,{t},1,2,-1,3,-65536,0\n")
+
+        stream = ("W,0,0\n" + BODY + ROTATION + pieces(0) +
+                  "W,1,2\nZ,1\nB,1,0,0,65536,0,0,0,0,0\nR,1,0,0,0,1\nM,1,0,65536\n"
+                  "B,1,1,262144,0,0,0,1,0,0\nR,1,1,0,0,1\nM,1,1,65536\n" + pieces(1) +
+                  "I,1,2,1,0,0,0,1024,1024,65536\n")
+        first, second = frames(io.StringIO(stream), meta)
+        self.assertEqual(first["resolved"]["primary"], [0, 2])
+        self.assertEqual(first["resolved"]["filters"][1], [2, 7, 0, 1])
+        self.assertEqual(second["X"], [[0, 0, 4], [1, 0, 1]])
+        with self.assertRaisesRegex(ValueError, "seam mask"):
+            list(frames(io.StringIO(stream.replace("X,0,0,0,4", "X,0,0,0,8")), meta))
+
     def test_terrain_and_runtime_scenes(self):
         def demo(name):
             return scene(shlex.split(DEMOS[name].read_text(), comments=True))

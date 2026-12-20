@@ -405,6 +405,15 @@ impl<B: BroadPhase> IndexedWorld<B> {
         } else { Some(&self.collider(id)?.filter) }
     }
 
+    // The primary CCD path takes its geometry from Spin. Keep its topology
+    // synchronized with the live collider used by contacts and queries.
+    fn refresh_outline(&mut self, id: usize) {
+        self.colliders.rebuild_seams(id).expect("bound outline");
+        let root = self.colliders.get(self.colliders.root(id)).expect("primary");
+        let p = root.geometry().expect("outline primary");
+        self.spins.get_mut(id).expect("body spin").polygon = Some(p.duplicate());
+    }
+
     /// Reject changes that would turn an existing penetration into a solid contact.
     pub fn set_filter(&mut self, wall: bool, id: usize, filter: CollisionFilter) -> Option<()> {
         self.filter(wall, id)?;
@@ -432,7 +441,13 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
         }
         if wall { *self.colliders.walls.get_mut(id)? = filter; }
-        else { self.colliders.get_mut(id)?.filter = filter; }
+        else {
+            self.colliders.get_mut(id)?.filter = filter;
+            if self.colliders.get(id)?.is_outline_piece() {
+                let owner = self.colliders.owner(id);
+                self.refresh_outline(owner);
+            }
+        }
         self.tracker.edit();
         self.refresh();
         Some(())
@@ -871,6 +886,11 @@ impl<B: BroadPhase> IndexedWorld<B> {
             self.colliders.get_mut(slot).expect("validated collider").live = false;
         }
         self.colliders.commit_layout(id, &layout);
+        if let Some(slot) = remove {
+            if self.colliders.get(slot).expect("retired collider").is_outline_piece() {
+                self.refresh_outline(id);
+            }
+        }
         for entry in anchors.iter() {
             let j = self.joints.get_mut(entry.0).expect("attached joint");
             if entry.1 { j.def.anchor_b = entry.2; } else { j.def.anchor_a = entry.2; }

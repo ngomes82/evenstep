@@ -269,6 +269,27 @@ fn run() -> Option<()> {
             continue;
         }
         if !requests.is_empty() { return None; }
+        if rigid && last_tick == 0 && left.as_str() == "outline" {
+            let body = args.next()?.parse::<usize>().ok()?;
+            let mut size = args.next()?;
+            let mut tolerance = 0i32;
+            if size.as_str() == "simplify" {
+                tolerance = args.next()?.parse::<i32>().ok()?;
+                size = args.next()?;
+            }
+            let n = size.parse::<usize>().ok()?;
+            if n < 3 || n > evenstep::polygon::MAX_SAMPLES { return None; }
+            let mut points = Vec::new();
+            for _ in 0..n {
+                points.push((args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?));
+            }
+            let Some(outline) = evenstep::Outline::with_tolerance(points.as_slice(), tolerance) else {
+                eprintln!("invalid outline for body {}. Check winding path, self-intersections, span and degenerate edges.", body);
+                return None;
+            };
+            colliders.set_outline(body, outline)?;
+            continue;
+        }
         if rigid && last_tick == 0 && left.as_str() == "chain" {
             let mode = args.next()?;
             if mode.as_str() != "open" && mode.as_str() != "loop" { return None; }
@@ -528,6 +549,7 @@ fn main() -> u8 {
         eprintln!("       at tick remove-collider|remove-sensor id | add-solid|add-trigger left bottom right top");
         eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
+        eprintln!("       outline body [simplify tolerance] count (x y)...  Ordered simple boundary, 3..64 local points. Body mass applies to the whole outline.");
         eprintln!("       append [query tick [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");
         return 2;
     }

@@ -12,7 +12,11 @@ let selectedJoint = 0, selectedCollider = 0;
 const polygons = new Map();
 let massTick = -1, massSnapshot = new Map();
 
-function geometry({G, V, I, M, tick}) {
+function geometry({G, V, I, M, X, tick, resolved}) {
+  if (resolved) {
+    Object.assign(meta, resolved);
+    capacity = bufferCapacity();
+  }
   polygons.clear();
   massTick = tick;
   massSnapshot = new Map(M);
@@ -28,6 +32,7 @@ function geometry({G, V, I, M, tick}) {
     p.w = Math.max(p.w, Math.abs(x / ONE) + p.radius);
     p.h = Math.max(p.h, Math.abs(y / ONE) + p.radius);
   }
+  for (const [id, , mask] of X) polygons.get(id).seams = mask;
 }
 let tick = 0, newest = -1, oldest = 0, done = false, failure = null;
 let playing = true, dirty = true, pendingStep = false, previousTime = 0, carry = 0;
@@ -209,7 +214,8 @@ function updateInspector(frame) {
   text('mass', body ? body.mass.toFixed(3) : '—');
   text('inertia', body?.inertia == null ? '—' : body.inertia.toFixed(4));
   const poly = part?.poly;
-  const shape = poly ? (poly.radius ? 'Rounded ' : '') + poly.vertices.length + '-gon' : part?.shape;
+  const shape = poly ? (poly.seams != null ? 'Piece · ' : poly.radius ? 'Rounded ' : '')
+    + poly.vertices.length + '-gon' : part?.shape;
   text('shape', part ? shape + (part.filter[3] ? ' · sensor' : '') : '—');
   text('offset', part ? pair(part.ox, part.oy) : '—');
   text('localAngle', part ? (part.localAngle * 180 / Math.PI).toFixed(1) + '°' : '—');
@@ -435,6 +441,10 @@ function controls() {
   }).observe(canvas);
 }
 
+function bufferCapacity() {
+  return Math.max(12, Math.min(1801, Math.floor(150000 / Math.max(1, meta.parts.length + meta.joints.length))));
+}
+
 async function main() {
   meta = await get('/scene');
   document.title = meta.title + ' · Evenstep';
@@ -442,7 +452,7 @@ async function main() {
   text('source', meta.source);
   text('total', '/ ' + meta.ticks.toLocaleString('en-US'));
   text('duration', time(meta.ticks));
-  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / Math.max(1, meta.parts.length + meta.joints.length))));
+  capacity = bufferCapacity();
   // Approximate the preview from the supplied masses until I rows arrive.
   // Density and rounding are resolved exclusively by the engine.
   const sums = meta.bodies.map(() => [0, 0, 0]);

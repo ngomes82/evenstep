@@ -1,0 +1,15 @@
+# Two parallel sliders compare a ramped drive with a speed-capped servo.
+rigid --stats --events --substeps 4 --iterations 8 rk4 0 480 2
+-196608 65536 0 0 32768 32768 65536 0 0 0
+-196608 -65536 0 0 32768 32768 65536 0 0 0
+joint prismatic 0 -1 0 0 0 65536 0
+joint prismatic 1 -1 0 0 0 -65536 0
+limits 0 -196608 196608
+limits 1 -196608 196608
+ramp 0 196608 1310720 131072
+limited-servo 1 196608 1310720 196608 65536 131072
+at 120 brake 0 393216
+at 210 ramp 0 -196608 1310720 196608
+at 210 limited-servo 1 -196608 1310720 196608 65536 196608
+at 290 stop 0
+at 320 brake 0 393216

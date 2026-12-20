@@ -11,6 +11,8 @@ fn joint_kind(name: &str) -> Option<u8> {
     else if name == "weld" { Some(joint::WELD) }
     else if name == "spring" { Some(joint::SPRING) }
     else if name == "rope" { Some(joint::ROPE) }
+    else if name == "wheel" { Some(joint::WHEEL) }
+    else if name == "gear" { Some(joint::GEAR) }
     else { None }
 }
 
@@ -409,8 +411,15 @@ fn run() -> Option<()> {
                     def.hertz = args.next()?.parse::<i32>().ok()?;
                     def.damping = args.next()?.parse::<i32>().ok()?;
                 }
-            } else if kind == joint::PRISMATIC {
+            } else if kind == joint::GEAR {
+                def.gear_ratio = args.next()?.parse::<i32>().ok()?;
+            } else if kind == joint::PRISMATIC || kind == joint::WHEEL {
                 def.axis_angle = args.next()?.parse::<i32>().ok()?;
+                if kind == joint::WHEEL {
+                    def.length = args.next()?.parse::<i32>().ok()?;
+                    def.hertz = args.next()?.parse::<i32>().ok()?;
+                    def.damping = args.next()?.parse::<i32>().ok()?;
+                }
             }
             joints.push(def);
             continue;
@@ -434,6 +443,8 @@ fn run() -> Option<()> {
             continue;
         }
         if rigid && last_tick == 0 && (left.as_str() == "limits" || left.as_str() == "collide"
+            || left.as_str() == "break" || left.as_str() == "brake" || left.as_str() == "ramp"
+            || left.as_str() == "limited-servo"
             || left.as_str() == "motor" || left.as_str() == "servo" || left.as_str() == "drive") {
             let id = args.next()?.parse::<usize>().ok()?;
             let def = joints.get_mut(id)?;
@@ -441,16 +452,21 @@ fn run() -> Option<()> {
             if left.as_str() == "collide" {
                 if x != 0 && x != 1 { return None; }
                 def.collide_connected = x == 1;
+            } else if left.as_str() == "brake" {
+                def.motor = Motor::brake(x);
             } else if left.as_str() == "drive" {
                 def.motor = Motor::drive(x);
             } else {
                 let y = args.next()?.parse::<i32>().ok()?;
                 if left.as_str() == "limits" { def.limits = Some((x, y)); }
+                else if left.as_str() == "break" { def.break_force = x; def.break_torque = y; }
+                else if left.as_str() == "ramp" { def.motor = Motor::ramp(x, y, args.next()?.parse::<i32>().ok()?); }
                 else if left.as_str() == "motor" { def.motor = Motor::speed(x, y); }
                 else {
                     let hz = args.next()?.parse::<i32>().ok()?;
                     let damping = args.next()?.parse::<i32>().ok()?;
-                    def.motor = Motor::servo(x, y, hz, damping);
+                    let cap = if left.as_str() == "limited-servo" { args.next()?.parse::<i32>().ok()? } else { 0 };
+                    def.motor = Motor::limited_servo(x, y, hz, damping, cap);
                 }
             }
             continue;
@@ -570,6 +586,7 @@ fn run() -> Option<()> {
                     motion_kind = body_kind(args.next()?.as_str())?;
                     (id, 0, 0)
                 } else if rigid && (action.as_str() == "torque" || action.as_str() == "drive"
+                    || action.as_str() == "brake" || action.as_str() == "ratio"
                     || action.as_str() == "gravity-scale"
                     || action.as_str() == "length" || action.as_str() == "lock") {
                     (id, args.next()?.parse::<i32>().ok()?, 0)
@@ -579,6 +596,7 @@ fn run() -> Option<()> {
                         || action.as_str() == "velocity" || action.as_str() == "target"
                         || action.as_str() == "damping"
                         || action.as_str() == "motor" || action.as_str() == "servo"
+                        || action.as_str() == "limited-servo" || action.as_str() == "ramp" || action.as_str() == "break"
                         || action.as_str() == "limits" || action.as_str() == "tune"
                         || action.as_str() == "surface" || action.as_str() == "friction"
                         || action.as_str() == "solid-friction")) {
@@ -588,11 +606,13 @@ fn run() -> Option<()> {
                 }
             };
             let offset = if action.as_str() == "surface" || action.as_str() == "velocity"
-                || action.as_str() == "target" {
+                || action.as_str() == "target" || action.as_str() == "ramp" {
                 (args.next()?.parse::<i32>().ok()?, 0)
-            } else if action.as_str() == "kick" || action.as_str() == "servo" || action.as_str() == "force-at" {
+            } else if action.as_str() == "kick" || action.as_str() == "servo"
+                || action.as_str() == "limited-servo" || action.as_str() == "force-at" {
                 (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
             } else { (0, 0) };
+            if action.as_str() == "limited-servo" { values.push(args.next()?.parse::<i32>().ok()?); }
             events.push(scene_replay::Event { tick, action, id, motion_kind, x, y, values, points, offset, filter: None, rule: None });
             continue;
         }
@@ -669,7 +689,8 @@ fn main() -> u8 {
         eprintln!("       evenstep simulate [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]...");
         eprintln!("       evenstep scene|scene-final [--events] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         eprintln!("       evenstep rigid|rigid-final [--stats] [--events] [--substeps N] [--iterations N] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [shape id box|circle|capsule]... [filter|wall-filter id category mask group sensor]... [lock body bits]... [joint kind A B ax ay bx by args...]... [at tick action args...]");
-        eprintln!("       joint kinds: distance L, rope L, spring L Hz damping, revolute, weld, prismatic axisAngle. B = -1 anchors to world. Joint options: limits, motor, servo, drive, collide");
+        eprintln!("       joint kinds: distance L, rope L, spring L Hz damping, revolute, weld, prismatic axisAngle, wheel axisAngle rest Hz damping, gear ratio. B = -1 anchors to world except gears.");
+        eprintln!("       joint options: limits, motor, servo, drive, collide, break J force torque, brake J max, ramp J speed max accel, limited-servo J target max Hz damping speed. Change gears with at T ratio J ratio.");
         eprintln!("       chain open|loop count (x y)... | at tick add-chain open|loop count (x y)... | at tick remove-chain first_wall");
         eprintln!("       [at tick] type body dynamic|static|kinematic | damping body linear angular | gravity-scale body scale");
         eprintln!("       at tick velocity body vx vy omega | target body x y angle | force body fx fy | force-at body fx fy rx ry");

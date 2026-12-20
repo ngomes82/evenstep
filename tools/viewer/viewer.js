@@ -90,6 +90,7 @@ function decode(frame) {
     return {...meta.joints[id], id, ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort};
   });
   const joints = new Map(frame.joints.map(j => [j.id, j]));
+  for (const [id, speed] of frame.JM) joints.get(id).rampSpeed = speed / ONE;
   delete frame.J;
   frame.gravity = meta.gravity / ONE;
   frame.wallFilters = meta.wallFilters;
@@ -104,6 +105,10 @@ function decode(frame) {
   }
   for (const spec of meta.rules) rule(...spec);
   frame.activity = [];
+  for (const [id, step, fx, fy, torque] of frame.JB) {
+    frame.activity.push('Joint ' + id + ' broke · step ' + step + ' · F '
+      + (Math.hypot(fx, fy) / ONE).toFixed(2) + ' · τ ' + (torque / ONE).toFixed(2));
+  }
   for (const [a, b, wall, , , , , speed, impulse] of frame.IM) {
     frame.activity.push('Hit C' + a + ' / ' + (wall ? 'wall ' : 'C') + b + ' · '
       + (speed / ONE).toFixed(2) + ' u/s · J ' + (Number(impulse) / ONE / ONE).toFixed(2));
@@ -116,12 +121,17 @@ function decode(frame) {
     if (action === 'lock' && frame.byId.has(id)) frame.byId.get(id).locks = args[0];
     const j = joints.get(id);
     if (j) {
-      if (['servo', 'motor', 'drive'].includes(action)) j.motor = [action, ...args];
+      if (['servo', 'motor', 'drive', 'brake', 'ramp', 'limited-servo'].includes(action)) j.motor = [action, ...args];
+      if (action === 'break') j.thresholds = args;
+      if (action === 'ratio') j.params = args;
       if (action === 'stop') j.motor = null;
       if (action === 'limits') j.limits = args;
       if (action === 'unlimit') j.limits = null;
-      if (action === 'length') j.params = [args[0], ...j.params.slice(1)];
-      if (action === 'tune') j.params = [j.params[0], ...args];
+      if (action === 'length' || action === 'tune') {
+        j.params = [...j.params];
+        const index = (j.kind === 'wheel' ? 1 : 0) + (action === 'tune' ? 1 : 0);
+        j.params.splice(index, args.length, ...args);
+      }
     }
     const body = frame.byId.get(id), part = frame.byCollider.get(id);
     if (body && action === 'type' && body.commandKind !== args[0]) {
@@ -178,7 +188,7 @@ function syncOptions(menu, items, selectedId, label) {
 
 function inspectJoint(frame) {
   const list = frame.joints;
-  const steps = meta.substeps ?? (list.length || (frame === preview && meta.joints.length) ? 4 : 1);
+  const steps = meta.substeps ?? (list.length || frame.JB.length || (frame === preview && meta.joints.length) ? 4 : 1);
   text('description', [meta.mode.toUpperCase(), meta.method.toUpperCase(), '60 Hz',
     ...(steps > 1 ? [steps + ' substeps'] : [])].join(' · '));
   el('jointPanel').hidden = !list.length;
@@ -187,18 +197,33 @@ function inspectJoint(frame) {
   const j = list.find(item => item.id === selectedJoint) || list[0];
   selectedJoint = j.id;
   syncOptions(menu, list, j.id, item => 'Joint ' + item.id + ' · ' + item.kind);
-  const angular = j.kind === 'revolute' || j.kind === 'weld';
+  const angular = ['revolute', 'weld', 'gear'].includes(j.kind);
   const measure = n => angular ? (n * 180 / Math.PI).toFixed(1) + '°' : n.toFixed(3) + ' u';
   text('ends', j.a + ' ↔ ' + (j.b < 0 ? 'World' : j.b));
-  text('coordinateLabel', angular ? 'Angle' : j.kind === 'prismatic' ? 'Travel' : 'Length');
+  text('coordinateLabel', j.kind === 'gear' ? 'Phase error' : angular ? 'Angle' :
+    ['prismatic', 'wheel'].includes(j.kind) ? 'Travel' : 'Length');
   text('coordinate', measure(j.q));
   text('limits', j.limits ? j.limits.map(v => measure(v / ONE)).join(' … ') :
     ['rope', 'spring', 'distance'].includes(j.kind) ? measure(j.params[0] / ONE) : '—');
+  el('couplingLabel').hidden = el('coupling').hidden = !['wheel', 'gear'].includes(j.kind);
+  text('couplingLabel', j.kind === 'gear' ? 'Ratio' : 'Rest / spring');
+  text('coupling', j.kind === 'gear' ? (j.params[0] / ONE).toFixed(3) :
+    j.kind === 'wheel' ? measure(j.params[1] / ONE) + ' / ' + (j.params[2] / ONE).toFixed(2) + ' Hz' : '—');
+  text('thresholds', (j.thresholds || [0, 0]).map(x => x ? (x / ONE).toFixed(2) : '—').join(' / '));
   let drive = j.kind === 'spring' ? (j.params[1] / ONE).toFixed(2) + ' Hz' : 'Off';
   if (j.motor) {
     const [mode, value] = j.motor;
-    drive = mode === 'drive' ? 'Effort ' + (value / ONE).toFixed(2) :
-      (mode === 'servo' ? 'Servo ' : 'Speed ') + measure(value / ONE) + (mode === 'motor' ? '/s' : '');
+    const unit = j.kind === 'prismatic' ? ' u' : ' rad';
+    const target = (value / ONE).toFixed(2);
+    if (mode === 'drive') drive = 'Effort ' + target;
+    else if (mode === 'brake') drive = 'Brake ≤ ' + target;
+    else if (mode === 'ramp') drive = 'Ramp ' + (j.rampSpeed?.toFixed(2) ?? '—') + ' → ' + target + unit + '/s';
+    else if (mode === 'motor') drive = 'Speed ' + target + unit + '/s';
+    else {
+      const position = j.kind === 'prismatic' ? measure(value / ONE) :
+        (value / ONE * 180 / Math.PI).toFixed(1) + '°';
+      drive = 'Servo ' + position + (j.motor[5] ? ' ≤ ' + (j.motor[5] / ONE).toFixed(2) + unit + '/s' : '');
+    }
   }
   text('drive', drive);
   text('effort', j.motor ? j.effort.toFixed(3) : '—');
@@ -533,7 +558,7 @@ async function main() {
   }
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
-  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [], IM: [], RM: [],
+  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], JB: [], JM: [], K: [], A: [], IM: [], RM: [],
     B: meta.bodies.slice(0, meta.initialCount).map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
     R: meta.bodies.slice(0, meta.initialCount).map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);

@@ -12,6 +12,8 @@ pub const PRISMATIC: u8 = 3;
 pub const WELD: u8 = 4;
 pub const SPRING: u8 = 5;
 pub const ROPE: u8 = 6;
+pub const WHEEL: u8 = 7;
+pub const GEAR: u8 = 8;
 
 #[derive(Drop)]
 pub struct MotionLocks {
@@ -30,8 +32,8 @@ impl MotionLocks {
     }
 }
 
-/// Q16.16 speed, position, force or torque. Modes 0..3 are off, speed,
-/// position servo and signed effort. Angular targets are in radians.
+/// Modes 0..4 are off, speed (including brake), position servo, signed
+/// effort and ramped speed. Angular targets use Q16.16 radians.
 #[derive(Drop)]
 pub struct Motor {
     pub mode: u8,
@@ -39,23 +41,33 @@ pub struct Motor {
     pub maximum: i32,
     pub hertz: i32,
     pub damping: i32,
+    /// Servo speed cap (zero disables), or ramp acceleration.
+    pub rate: i32,
 }
 
 impl Motor {
-    pub fn off() -> Self { Self { mode: 0, target: 0, maximum: 0, hertz: 0, damping: 0 } }
+    pub fn off() -> Self { Self { mode: 0, target: 0, maximum: 0, hertz: 0, damping: 0, rate: 0 } }
     pub fn speed(target: i32, maximum: i32) -> Self {
-        Self { mode: 1, target, maximum, hertz: 0, damping: 0 }
+        Self { mode: 1, target, maximum, hertz: 0, damping: 0, rate: 0 }
+    }
+    pub fn brake(maximum: i32) -> Self { Self::speed(0, maximum) }
+    pub fn ramp(target: i32, maximum: i32, acceleration: i32) -> Self {
+        Self { mode: 4, target, maximum, hertz: 0, damping: 0, rate: acceleration }
     }
     pub fn servo(target: i32, maximum: i32, hertz: i32, damping: i32) -> Self {
-        Self { mode: 2, target, maximum, hertz, damping }
+        Self::limited_servo(target, maximum, hertz, damping, 0)
+    }
+    pub fn limited_servo(target: i32, maximum: i32, hertz: i32, damping: i32, speed: i32) -> Self {
+        Self { mode: 2, target, maximum, hertz, damping, rate: speed }
     }
     pub fn drive(effort: i32) -> Self {
-        Self { mode: 3, target: effort, maximum: 0, hertz: 0, damping: 0 }
+        Self { mode: 3, target: effort, maximum: 0, hertz: 0, damping: 0, rate: 0 }
     }
 
     pub(crate) fn valid(&self, kind: u8) -> bool {
         if self.mode == 0 { return true; }
-        (kind == REVOLUTE || kind == PRISMATIC) && self.mode <= 3 && self.maximum >= 0
+        (kind == REVOLUTE || kind == PRISMATIC || kind == WHEEL) && self.mode <= 4
+            && self.maximum >= 0 && self.rate >= 0 && (self.mode != 4 || self.rate > 0)
             && (self.mode != 2 || (self.hertz > 0 && self.damping >= 0))
     }
 }
@@ -74,21 +86,75 @@ pub struct JointDef {
     pub limits: Option<(i32, i32)>,
     pub motor: Motor,
     pub collide_connected: bool,
+    pub gear_ratio: i32,
+    /// A-side thresholds in Q16.16. Zero disables each check independently.
+    pub break_force: i32,
+    pub break_torque: i32,
 }
 
 impl JointDef {
     pub fn new(kind: u8, a: usize, b: Option<usize>, anchor_a: (i32, i32),
                anchor_b: (i32, i32)) -> Self {
         Self { kind, a, b, anchor_a, anchor_b, axis_angle: 0, length: 0, hertz: 0,
-               damping: 65536, limits: None, motor: Motor::off(), collide_connected: false }
+               damping: 65536, limits: None, motor: Motor::off(), collide_connected: false,
+               gear_ratio: 65536, break_force: 0, break_torque: 0 }
+    }
+
+    pub fn wheel(a: usize, b: Option<usize>, anchor_a: (i32, i32), anchor_b: (i32, i32),
+                 axis_angle: i32, rest: i32, hertz: i32, damping: i32) -> Self {
+        let mut d = Self::new(WHEEL, a, b, anchor_a, anchor_b);
+        d.axis_angle = axis_angle;
+        d.length = rest;
+        d.hertz = hertz;
+        d.damping = damping;
+        d
+    }
+
+    /// Enforce phase A + ratio * phase B = constant. Centers are unconstrained.
+    pub fn gear(a: usize, b: usize, ratio: i32) -> Self {
+        let mut d = Self::new(GEAR, a, Some(b), (0, 0), (0, 0));
+        d.gear_ratio = ratio;
+        d
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        if self.kind < DISTANCE || self.kind > GEAR || !self.motor.valid(self.kind)
+            || !self.valid_limits(self.limits) || self.break_force < 0 || self.break_torque < 0 {
+            return false;
+        }
+        if let Some(b) = self.b {
+            if b == self.a { return false; }
+        }
+        if self.kind == GEAR { return self.b.is_some() && self.gear_ratio != 0; }
+        if self.kind == WHEEL { return self.hertz >= 0 && self.damping >= 0; }
+        if self.kind == SPRING && (self.hertz <= 0 || self.damping < 0) { return false; }
+        self.length > 0 || (self.kind != DISTANCE && self.kind != SPRING && self.kind != ROPE)
     }
 
     pub(crate) fn valid_limits(&self, limits: Option<(i32, i32)>) -> bool {
         if let Some((lo, hi)) = limits {
-            return (self.kind == REVOLUTE || self.kind == PRISMATIC) && lo <= hi;
+            return (self.kind == REVOLUTE || self.kind == PRISMATIC || self.kind == WHEEL) && lo <= hi;
         }
         true
     }
+}
+
+/// Substep-average A-side loads. Substeps are numbered from one.
+#[derive(Drop)]
+pub struct JointBreak {
+    pub id: usize,
+    pub substep: u32,
+    pub force: (i128, i128),
+    pub torque: i128,
+}
+
+pub(crate) fn gear_offset(phase: i128, ratio: i32) -> i128 {
+    phase.saturating_mul(ratio as i128) / ONE
+}
+
+fn load(impulse: i128, duration: i64) -> i128 {
+    impulse.saturating_mul(60).saturating_mul(crate::integrator::TICK as i128)
+        .checked_div(duration as i128).expect("fixed substep") / ONE
 }
 
 #[derive(Drop)]
@@ -100,6 +166,8 @@ pub struct Joint {
     pub(crate) linear: (i128, i128),
     pub(crate) angular: i128,
     pub(crate) motor_impulse: i128,
+    // Speed times 60*TICK retains fractional increments across substeps.
+    pub(crate) ramp: Option<i128>,
 }
 
 impl Joint {
@@ -111,20 +179,17 @@ impl Joint {
     }
 
     pub(crate) fn bind(def: JointDef, spins: &[Spin]) -> Option<Self> {
-        if def.kind < DISTANCE || def.kind > ROPE || !def.motor.valid(def.kind)
-            || !def.valid_limits(def.limits) { return None; }
-        if (def.kind == DISTANCE || def.kind == SPRING || def.kind == ROPE) && def.length <= 0 {
-            return None;
-        }
-        if def.kind == SPRING && (def.hertz <= 0 || def.damping < 0) { return None; }
+        if !def.valid() { return None; }
         let mut reference = spins.get(def.a)?.phase;
         if let Some(b) = def.b {
-            if def.a == b { return None; }
-            reference = reference.saturating_sub(spins.get(b)?.phase);
+            let phase = spins.get(b)?.phase;
+            reference = if def.kind == GEAR { reference.saturating_add(gear_offset(phase, def.gear_ratio)) }
+                else { reference.saturating_sub(phase) };
         }
         let mut cache = Vec::new();
         for _ in 0..5 { cache.push(0i128); }
-        Some(Self { def, live: true, reference, cache, linear: (0, 0), angular: 0, motor_impulse: 0 })
+        Some(Self { def, live: true, reference, cache, linear: (0, 0), angular: 0,
+                    motor_impulse: 0, ramp: None })
     }
 
     pub(crate) fn reset(&mut self) {
@@ -136,6 +201,36 @@ impl Joint {
     pub(crate) fn clear(&mut self) {
         for impulse in self.cache.iter_mut() { *impulse = 0; }
         self.reset();
+    }
+
+    /// Q16.16 speed command after ramp engagement, before effort limiting.
+    pub fn ramp_speed(&self) -> Option<i128> {
+        Some(self.ramp? / (crate::integrator::TICK as i128) / 60)
+    }
+
+    pub(crate) fn driving(&self) -> bool {
+        let motor = &self.def.motor;
+        if motor.mode == 3 { return motor.target != 0; }
+        if motor.maximum == 0 { return false; }
+        if motor.mode == 4 {
+            if let Some(speed) = self.ramp { return speed != 0 || motor.target != 0; }
+            return true;
+        }
+        motor.mode == 1 && motor.target != 0
+    }
+
+    pub(crate) fn failure(&self, id: usize, substep: u32, duration: i64,
+                          linear: (i128, i128), angular: i128) -> Option<JointBreak> {
+        let x = load(self.linear.0.saturating_sub(linear.0), duration);
+        let y = load(self.linear.1.saturating_sub(linear.1), duration);
+        let torque = load(self.angular.saturating_sub(angular), duration);
+        let f = self.def.break_force as i128;
+        let t = self.def.break_torque as i128;
+        if (f > 0 && x.saturating_mul(x).saturating_add(y.saturating_mul(y)) > f.saturating_mul(f))
+            || (t > 0 && (torque > t || torque < 0i128.saturating_sub(t))) {
+            return Some(JointBreak { id, substep, force: (x, y), torque });
+        }
+        None
     }
 
     /// Average world force on A, direct torque and signed motor effort
@@ -199,7 +294,7 @@ pub(crate) fn support(joints: &[Joint], spins: &[Spin], states: &mut [Control],
             }
         }
         for j in joints.iter() {
-            if !j.live { continue; }
+            if !j.live || j.def.kind == GEAR { continue; }
             let a = j.def.a;
             let first = states.get(a).expect("joint A").supported;
             let second = if let Some(b) = j.def.b { states.get(b).expect("joint B").supported }

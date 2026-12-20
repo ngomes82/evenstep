@@ -136,6 +136,9 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
         elif tag == "K":
             assert len(row) == 5, line
             frames[tick].setdefault("K", []).append(row)
+        elif tag in ("JB", "JM"):
+            assert len(row) == (5 if tag == "JB" else 2), line
+            frames[tick].setdefault(tag, []).append(row)
         elif tag == "J":
             assert len(row) == 13 and row[0] not in frames[tick].get("J", {}), line
             frames[tick].setdefault("J", {})[row[0]] = row[1:]

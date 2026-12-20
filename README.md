@@ -27,7 +27,26 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.13 · Snapshots and rollback
+## v0.8.14 · Advanced constraints
+
+Build a sprung axle, couple two shafts or release a load when its joint
+fails. The new [joint settings](#motors-servos-and-limits) include brakes,
+acceleration ramps and speed-limited servos. All use the same fixed-point
+solver and substep clock as contacts.
+
+```sh
+python3 tools/viewer/serve.py --demo wheel-suspension
+```
+
+Select a wheel joint and watch **Travel** as the car crosses the ramp.
+The [joint demos](tools/viewer/README.md#joint-demos) also include
+`gear-train`, `breakaway` and `motor-controls`.
+
+Snapshots now use [EVSN format 2](tools/SNAPSHOTS.md). The engine and
+inspector read format 1 files. Rebuild hash baselines after upgrading
+because the version and new fields participate in the state hash.
+
+## Snapshots and rollback
 
 Save a decision point once and try different actions from it. For AI
 rollouts, use `fork()` in the same process and send a binary `.evs` snapshot
@@ -703,8 +722,8 @@ to see the elbow target change.
 python3 tools/viewer/serve.py --demo robotic-arm
 ```
 
-The [seven joint demos](tools/viewer/README.md#joint-demos) also include
-two pendulums, a chain, a suspension bridge, a wheel and a piston.
+The [joint demos](tools/viewer/README.md#joint-demos) also include
+pendulums, a chain, a suspension bridge, wheels, gears and a piston.
 
 ### Unified constraint solver
 
@@ -754,11 +773,37 @@ definition order and stay stable after removals.
 | `revolute` | None | Keeps the anchors together and allows relative rotation. |
 | `prismatic` | `axis_angle` | Slides along an axis in B's frame while preserving the initial relative angle. Zero selects B's positive X axis. |
 | `weld` | None | Holds the anchors together and preserves the initial relative angle. |
+| `wheel` | `axis_angle rest hertz damping` | Guides the axle along B's local axis with optional suspension and travel stops. Relative rotation is free unless driven. |
+| `gear` | `ratio` | Couples two bodies' unwrapped angles. Requires a body for B and a signed nonzero ratio. |
 
 Connected bodies skip collision with each other by default. Add
 `collide J 1` after the definition to allow normal collision filtering.
 If several joints connect the same pair, each must allow collision.
 Removing a body also removes all its joints.
+
+### Wheel suspension and gears
+
+For a wheel, use A for the wheel and B for the chassis. The spring seeks
+the signed projection of anchor A minus anchor B along the suspension
+axis. Zero frequency disables the spring. The side guide and optional
+travel stops still work. `limits` controls translation, while the motor
+controls axle rotation relative to B. The following axle rests one unit
+below the chassis anchor and can move half a unit either way.
+
+```text
+joint wheel 1 0 0 0 -81920 0 102944 -65536 196608 45875
+limits 0 -98304 -32768
+ramp 0 -393216 983040 524288
+at 165 brake 0 983040
+```
+
+A gear preserves `angle_A + ratio × angle_B` at its value when connected.
+For example, `joint gear 0 1 0 0 0 0 131072` makes B turn opposite to A
+at half speed. Negative ratios give the same direction. Anchor offsets
+only position the overlay. Use hinges or X/Y locks to locate the shafts
+and a separate hinge motor to drive one. `at T ratio J ratio` captures
+the current phase as the new reference before enforcing the new speed
+relation. The gear's reported coordinate is the signed phase error.
 
 ### Motors, servos and limits
 
@@ -774,15 +819,39 @@ slider. Speeds are per second.
 | `motor J speed maximum` | Track a speed up to the effort cap. A zero speed applies a brake. |
 | `servo J target maximum hertz damping` | Track an angle or travel target up to the effort cap. |
 | `drive J effort` | Apply a constant signed torque or force. |
+| `brake J maximum` | Oppose relative speed up to the effort cap. Equivalent to a zero-speed motor. |
+| `ramp J speed maximum acceleration` | Move the speed setpoint toward the target at a positive rate per second. |
+| `limited-servo J target maximum hertz damping speed` | Cap the magnitude of the servo's requested speed. A zero cap restores ordinary servo behavior. |
+| `break J force torque` | Set independent failure thresholds. Zero disables that check. |
 
 Place settings after joint `J` or prefix them with `at T` to change them
 during a replay. The latest drive replaces the previous mode. Use
 `at T stop J` to switch the drive off and let the joint coast.
 
+Ramps start at measured relative speed. Retargeting a running ramp preserves
+its current setpoint, including fractional increments. The effort cap and
+external loads determine how closely the body follows the command. A servo
+speed cap limits the command, so an impact can still move the body faster.
+
 Physical values use Q16.16, including frequency and damping ratio.
-Lengths and frequencies must be positive. Effort caps and damping ratios
-must be nonnegative. The example above uses a torque cap of 10, a frequency
-of 2 Hz and a damping ratio of 1.
+Distance, rope and spring lengths must be positive. Wheel rest travel can
+be signed. Servos and distance springs need positive frequencies. Effort
+caps, speed caps, damping ratios and break thresholds must be nonnegative.
+
+### Breakable joints
+
+Every joint can break. After each fixed substep the solver sums that
+substep's impulses, including impact passes, and divides by its duration.
+The joint breaks when the magnitude of the resulting force on A or the
+absolute direct torque on A **exceeds** its enabled threshold. Torque
+includes angular motor effort and excludes the moment of an anchor force.
+For a gear the threshold applies to shaft A. A shorter substep can give
+a larger average load for the same sudden impulse.
+
+Simultaneous failures retire in joint ID order. Both sides wake, islands
+and collision exclusions update before the next substep, and the ID stays
+retired. `world.joint_breaks()` holds the current tick's `JointBreak`
+records until the next step. Explicit removal produces no break event.
 
 ### Lock individual axes
 
@@ -811,10 +880,27 @@ fn pin_beam(world: &mut World) -> Option<usize> {
 Use [`World::rigid_with_joints`](engine/src/scene.rt) to supply joints
 before initial collision validation, for example when connected parts
 overlap. At runtime, use `set_motor`, `set_joint_limits`, `set_joint_length`,
-`set_spring` or `remove_joint`. Set a body's locks with
+`set_spring`, `set_gear_ratio`, `set_break_limits` or `remove_joint`.
+Set a body's locks with
 `world.set_locks(id, MotionLocks::new(false, true, true))`.
 Read `world.joint_geometry(id)` for the current anchors and coordinate,
 and `world.joint(id)?.reaction()` for the last tick's average load.
+
+```rust
+fn mount_wheel(world: &mut World) -> Option<usize> {
+    let mut axle = JointDef::wheel(1, Some(0), (0, 0), (-81920, 0),
+                                   102944, -65536, 196608, 45875);
+    axle.limits = Some((-98304, -32768));
+    axle.motor = Motor::ramp(-393216, 983040, 524288);
+    axle.break_force = 6553600;
+    world.add_joint(axle)
+}
+```
+
+Use `JointDef::gear(a, b, ratio)` for a shaft pair. `Motor::brake(maximum)`
+and `Motor::limited_servo(target, maximum, hertz, damping, speed)` take
+the same arguments as their replay equivalents. `Joint::ramp_speed()`
+returns the current Q16.16 setpoint after the ramp has started.
 
 ## Collision filters, sensors, contact events and rounded bodies
 
@@ -1127,7 +1213,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.13` produces the tag `v0.8.13`. Unchanged versions
+commit. For example, `0.8.14` produces the tag `v0.8.14`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -1180,7 +1266,10 @@ rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [joint KIND A B ax ay bx by parameters...]...
   [collide J 0|1]...
   [limits J low high]...
+  [break J force torque]...
   [motor J speed maximum | servo J target maximum hertz damping | drive J effort]...
+  [brake J maximum | ramp J speed maximum acceleration]...
+  [limited-servo J target maximum hertz damping speed]...
   [at T action args...]...
   [query T filters... operation args...]...
 
@@ -1251,9 +1340,10 @@ settings](#motors-servos-and-limits) also accept the `at T` prefix.
 | Command | Effect |
 | --- | --- |
 | `at T stop J` | Disable the motor, servo or constant drive |
-| `at T unlimit J` | Clear both hinge or slider stops |
-| `at T length J L` | Set a distance, rope maximum or spring rest length |
-| `at T tune J hertz damping` | Change a spring's frequency and damping ratio |
+| `at T unlimit J` | Clear both hinge, slider or wheel stops |
+| `at T length J L` | Set a distance, rope maximum, spring length or signed suspension rest travel |
+| `at T tune J hertz damping` | Change a spring or suspension's frequency and damping ratio |
+| `at T ratio J ratio` | Change the signed gear ratio and bind at the current phase |
 | `at T remove-joint J` | Disconnect the joint and retain both bodies |
 
 ### Replay queries
@@ -1305,6 +1395,8 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `G` | tick, polygon collider ID, area, mass, original centroid x and y, radius, hull vertex count |
 | `V` | tick, polygon collider ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
+| `JM` | tick, joint ID, current ramp speed setpoint, emitted for initialized ramps |
+| `JB` | tick, retired joint ID, one-based substep, force x, force y, direct torque. Emitted even without `--events` |
 | `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
 | `IM` | with `--events`, tick, collider A, collider B, wall flag, point x and y, normal x and y, approach speed (Q16.16), normal impulse (Q32.32) |
 | `RM` | with `--stats` and a nonzero belt speed or rolling length, tick, A, B, wall flag, combined belt speed, rolling length, signed angular impulse on A (48 fractional bits) |
@@ -1341,9 +1433,11 @@ printed frame. This is tick zero for `rigid` and the final tick for
 in the following one or two `P` rows. Feature IDs are local to the pair.
 
 Each live joint emits a `J` row without extra flags. Anchors and axes are
-in world space. The coordinate is length, signed slider travel or unwrapped
-relative angle. For hinges and welds the frame angle is B's current angle
-plus the initial relative angle. The last four fields report the tick's
+in world space. The coordinate is length, signed slider or wheel travel,
+unwrapped relative angle or gear phase error. For hinges, wheels and welds
+the frame angle is B's current angle plus the initial relative angle.
+For gears it is A's expected angle given B's current phase and ratio.
+The last four fields report the tick's
 average force on A, direct torque and signed motor effort in Q16.16.
 
 The `Q` work counters cover both sweeps and contact refreshes. They reset
@@ -1485,6 +1579,8 @@ distance, material mixing, wake behavior and tangential impact response.
 The [joint checks](tests/check_joints.py) cover lock masks, drive limits,
 substep budgets, continuous hinge angles, sliders, ropes, springs and
 sleeping or removing connected bodies.
+The [advanced joint checks](tests/check_advanced_joints.py) exercise wheel
+travel, gear phase and ratio edits, break loads, brakes, ramps and servo caps.
 The [polygon checks](tests/check_polygons.py) cover hull ordering, mass
 and inertia, corner distances, contact IDs, casts and continuous sweeps.
 The [compound checks](tests/check_compounds.py) cover parallel-axis inertia,

@@ -17,6 +17,24 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_advanced_joints(self):
+        for name, kind in (("wheel-suspension", "wheel"), ("gear-train", "gear"),
+                           ("breakaway", "rope"), ("motor-controls", "prismatic")):
+            with self.subTest(name=name):
+                meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
+                self.assertIn(kind, [j["kind"] for j in meta["joints"]])
+        meta = scene((f"rigid 0 1 1 {BOX} 0 0 joint wheel 0 -1 0 0 0 0 0 0 0 0 "
+                      "break 0 10 0 ramp 0 20 30 40").split())
+        stream = ("W,0,0\n" + BODY + ROTATION + "J,0,0," + ",".join(["0"] * 12)
+                  + "\nW,1,1\n" + BODY.replace("B,0,", "B,1,") + ROTATION.replace("R,0,", "R,1,")
+                  + "JB,1,0,2,20,0,0\n")
+        first, last = frames(io.StringIO(stream), meta)
+        self.assertEqual(len(first["J"]), 1)
+        self.assertEqual(last["J"], [])
+        self.assertEqual(last["JB"], [[0, 2, 20, 0, 0]])
+        with self.assertRaisesRegex(ValueError, "invalid joint break"):
+            list(frames(io.StringIO(stream.replace("JB,1,0,2", "JB,1,0,5")), meta))
+
     def test_state_hash(self):
         meta = scene(f"rigid --hashes 0 0 1 {BOX} 0 0".split())
         stream = "W,0,0\nHS,0,0,18446744073709551615\n" + BODY + ROTATION

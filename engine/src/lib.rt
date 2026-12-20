@@ -41,7 +41,7 @@ pub use terrain::{Chain, Edge};
 pub use ccd::{CcdLimits, CcdStats};
 pub use friction::Friction;
 pub use material::{ContactMaterial, ImpactEvent, PreSolve};
-pub use joint::{Joint, JointDef, MotionLocks, Motor};
+pub use joint::{Joint, JointBreak, JointDef, MotionLocks, Motor};
 pub use joint_solver::Geometry as JointGeometry;
 pub use query::{CastHit, QueryBox, QueryFilter, QueryTarget};
 pub use polygon::Polygon;

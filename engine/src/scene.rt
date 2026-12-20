@@ -12,7 +12,7 @@ use crate::contacts::{self, Contact};
 use crate::dynamics::{self, Control};
 use crate::friction::Friction;
 use crate::integrator::{Integrator, Rk4, TICK};
-use crate::joint::{self, Joint, JointDef, MotionLocks, Motor};
+use crate::joint::{self, Joint, JointBreak, JointDef, MotionLocks, Motor};
 use crate::joint_solver;
 use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
 use crate::obb;
@@ -55,6 +55,7 @@ pub struct IndexedWorld<B: BroadPhase> {
     pub(crate) contacts: Vec<Contact>,
     pub(crate) colliders: Colliders,
     pub(crate) joints: Vec<Joint>,
+    pub(crate) breaks: Vec<JointBreak>,
     pub(crate) substeps: u32,
     pub(crate) tracker: Tracker,
     pub(crate) gravity: i32,
@@ -157,7 +158,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             tick: 0, index, bodies, spins, solids, body_friction, solid_friction, states,
             default_friction: Friction::zero(),
             colliders, tracker: Tracker::new(),
-            joints, substeps: 0,
+            joints, breaks: Vec::new(), substeps: 0,
             contacts: Vec::new(), gravity, settings,
             awake: true, last_active: 0, ccd_limits: CcdLimits::standard(), ccd_stats: CcdStats::empty(),
         };
@@ -308,6 +309,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn joint_slots(&self) -> usize { self.joints.len() }
 
+    /// Automatic failures during the last tick, in (substep, joint ID) order.
+    pub fn joint_breaks(&self) -> &[JointBreak] { self.breaks.as_slice() }
+
     pub fn joint(&self, id: usize) -> Option<&Joint> {
         let j = self.joints.get(id)?;
         if j.live { Some(j) } else { None }
@@ -377,8 +381,33 @@ impl<B: BroadPhase> IndexedWorld<B> {
         let a = j.def.a;
         self.wake(a)?;
         let joint = self.joints.get_mut(id)?;
+        if motor.mode != 4 { joint.ramp = None; }
         joint.def.motor = motor;
         *joint.cache.get_mut(2)? = 0;
+        Some(())
+    }
+
+    pub fn set_break_limits(&mut self, id: usize, force: i32, torque: i32) -> Option<()> {
+        if force < 0 || torque < 0 { return None; }
+        let a = self.joint(id)?.def.a;
+        self.wake(a)?;
+        let d = &mut self.joints.get_mut(id)?.def;
+        d.break_force = force;
+        d.break_torque = torque;
+        Some(())
+    }
+
+    /// Change the transmission ratio without introducing a phase discontinuity.
+    pub fn set_gear_ratio(&mut self, id: usize, ratio: i32) -> Option<()> {
+        let d = &self.joint(id)?.def;
+        if d.kind != joint::GEAR || ratio == 0 { return None; }
+        let a = d.a;
+        let b = d.b?;
+        let phase = self.spins.get(a)?.phase.saturating_add(joint::gear_offset(self.spins.get(b)?.phase, ratio));
+        self.invalidate(a)?;
+        let j = self.joints.get_mut(id)?;
+        j.def.gear_ratio = ratio;
+        j.reference = phase;
         Some(())
     }
 
@@ -393,8 +422,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn set_joint_length(&mut self, id: usize, length: i32) -> Option<()> {
         let j = self.joint(id)?;
-        if length <= 0 || (j.def.kind != joint::DISTANCE && j.def.kind != joint::ROPE
-            && j.def.kind != joint::SPRING) { return None; }
+        if j.def.kind != joint::WHEEL && (length <= 0 || (j.def.kind != joint::DISTANCE
+            && j.def.kind != joint::ROPE && j.def.kind != joint::SPRING)) { return None; }
         let a = j.def.a;
         self.invalidate(a)?;
         self.joints.get_mut(id)?.def.length = length;
@@ -403,7 +432,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn set_spring(&mut self, id: usize, hertz: i32, damping: i32) -> Option<()> {
         let j = self.joint(id)?;
-        if j.def.kind != joint::SPRING || hertz <= 0 || damping < 0 { return None; }
+        if damping < 0 || hertz < 0 || (j.def.kind != joint::WHEEL
+            && (j.def.kind != joint::SPRING || hertz == 0)) { return None; }
         let a = j.def.a;
         self.invalidate(a)?;
         let d = &mut self.joints.get_mut(id)?.def;
@@ -1319,6 +1349,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.tick = self.tick.saturating_add(1);
         self.tracker.step();
+        self.breaks.clear();
         for j in self.joints.iter_mut() { j.reset(); }
         self.last_active = 0;
         self.ccd_stats = CcdStats::empty();
@@ -1368,18 +1399,58 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.update_sleep(previous.as_slice());
     }
 
+    // Include every impact pass in the fixed substep's net reaction. Mark
+    // both ends before the single refresh so every detached island wakes,
+    // even if several links in a chain fail together.
+    fn check_breaks(&mut self, watched: &[(usize, (i128, i128), i128)], step: u32, duration: i64) {
+        let before = self.breaks.len();
+        for entry in watched.iter() {
+            let j = self.joints.get_mut(entry.0).expect("watched joint");
+            if let Some(event) = j.failure(entry.0, step, duration, entry.1, entry.2) {
+                self.states.get_mut(j.def.a).expect("joint A").disturbed = true;
+                if let Some(b) = j.def.b {
+                    self.states.get_mut(b).expect("joint B").disturbed = true;
+                }
+                j.live = false;
+                j.clear();
+                self.breaks.push(event);
+            }
+        }
+        if self.breaks.len() != before {
+            joint::link(self.joints.as_slice(), self.spins.as_mut_slice(), &mut self.colliders);
+            self.refresh();
+            ccd::propagate(self.states.as_mut_slice());
+        }
+    }
+
     fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
         let mut flights = rigid::Flights::new();
         for state in self.states.iter_mut() {
             state.frozen = false;
             state.ccd_events = 0;
         }
-        let count = self.substeps() as i64;
+        let count = self.substeps();
+        let mut watched = Vec::new();
         let mut start = 0i64;
         for i in 1..=count {
-            let end = TICK.saturating_mul(i).checked_div(count).expect("positive substeps");
+            let end = TICK.saturating_mul(i as i64).checked_div(count as i64).expect("positive substeps");
+            let duration = end.saturating_sub(start);
+            watched.clear();
+            for (id, j) in self.joints.iter_mut().enumerate() {
+                if !j.live { continue; }
+                if j.def.break_force > 0 || j.def.break_torque > 0 {
+                    watched.push((id, j.linear, j.angular));
+                }
+                if j.def.motor.mode == 4 {
+                    let s = self.states.get(j.participant(self.states.as_slice())).expect("motor body");
+                    if s.dynamic() && !s.sleeping && !s.frozen {
+                        joint_solver::advance_ramp(j, duration, self.bodies.as_slice(), self.spins.as_slice());
+                    }
+                }
+            }
             flights.restart();
-            self.substep(integrator, &mut flights, end.saturating_sub(start), TICK.saturating_sub(end));
+            self.substep(integrator, &mut flights, duration, TICK.saturating_sub(end));
+            self.check_breaks(watched.as_slice(), i, duration);
             start = end;
         }
         for s in self.states.iter() {
@@ -1405,10 +1476,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
         }
         for j in self.joints.iter() {
-            if !j.live { continue; }
-            let motor = &j.def.motor;
-            if (motor.mode == 1 && motor.target != 0 && motor.maximum > 0)
-                || (motor.mode == 3 && motor.target != 0) {
+            if j.live && j.driving() {
                 let id = j.participant(self.states.as_slice());
                 self.states.get_mut(id).expect("motor body").disturbed = true;
             }

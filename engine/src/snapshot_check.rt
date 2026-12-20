@@ -5,7 +5,6 @@ use crate::broad_phase::{self, Bounds, Exhaustive};
 use crate::collider::Colliders;
 use crate::collision;
 use crate::friction::Friction;
-use crate::joint;
 use crate::polygon::{self, Polygon};
 use crate::scene::IndexedWorld;
 use crate::snapshot::SnapshotBackend;
@@ -206,14 +205,26 @@ pub(crate) fn world<B: SnapshotBackend>(w: &IndexedWorld<B>) -> Option<()> {
     if !w.index.backend.check_backend(proxies.as_slice(), fixed.as_slice()) { return None; }
     for j in w.joints.iter() {
         let d = &j.def;
-        if j.cache.len() != 5 || d.kind < joint::DISTANCE || d.kind > joint::ROPE
-            || !d.motor.valid(d.kind) || !d.valid_limits(d.limits) { return None; }
+        if j.cache.len() != 5 || !d.valid() || (j.ramp.is_some() && d.motor.mode != 4) { return None; }
         if j.live && !w.states.get(d.a)?.live { return None; }
         w.spins.get(d.a)?;
         if let Some(b) = d.b {
             if d.a == b || (j.live && !w.states.get(b)?.live) { return None; }
             w.spins.get(b)?;
         }
+    }
+    let mut previous = (0u32, 0usize);
+    let mut broken = Vec::new();
+    if !w.breaks.is_empty() {
+        for _ in w.joints.iter() { broken.push(false); }
+    }
+    for e in w.breaks.iter() {
+        let j = w.joints.get(e.id)?;
+        if j.live || e.substep == 0 || e.substep > 32 || *broken.get(e.id)?
+            || e.substep < previous.0 || (e.substep == previous.0 && e.id <= previous.1)
+            || (j.def.break_force == 0 && j.def.break_torque == 0) { return None; }
+        *broken.get_mut(e.id)? = true;
+        previous = (e.substep, e.id);
     }
     for contact in w.contacts.iter() {
         pair(w, contact.a, contact.b, contact.collider_a, contact.collider_b, contact.wall, true)?;

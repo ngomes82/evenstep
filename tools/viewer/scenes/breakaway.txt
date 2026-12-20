@@ -1,0 +1,13 @@
+# A rope supports the left load. A brake holds the right arm horizontal.
+rigid --stats --events --substeps 4 --iterations 8 rk4 -642908 300 2
+-131072 196608 0 0 49152 49152 65536 6554 0 0
+131072 196608 0 0 98304 19661 65536 6554 0 0
+-327680 -32768 327680 0
+joint rope 0 -1 0 0 -131072 393216 196608
+break 0 1966080 0
+joint revolute 1 -1 -65536 0 65536 196608
+brake 1 5242880
+break 1 0 1966080
+# The first overload is a downward impulse. The second is applied torque.
+at 75 impulse 0 0 -131072
+at 165 torque 1 -3276800

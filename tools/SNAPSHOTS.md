@@ -1,9 +1,22 @@
-# Evenstep snapshot format 1
+# Evenstep snapshot format 2
 
 The simulation writes one **EVSN** file per checkpoint. A file is
 self-contained for a world at a public API boundary. The
 [replay commands](../README.md#save-once-try-two-actions) and the library
 use the same encoding. Both persistent AABB scenes and rigid scenes support it.
+
+Evenstep v0.8.14 writes format 2. It preserves the gear ratio and reference
+phase, suspension and drive settings, fractional ramp setpoint, break limits
+and the ordered `world.breaks` events for the current tick. A live ramp
+stores its Q16.16 speed multiplied by `60 × 2³⁰` so even very small speed
+increments survive rollback.
+
+The engine and inspector can read format 1 from v0.8.13. Fields with a
+default in the codec take that value when reading an older file. Existing
+joints have their break thresholds disabled and no ramp in progress.
+The inspector reports the hash of the original file's simulation prefix.
+After loading, the engine hashes and saves the world in format 2, so the
+hash changes even before the next step. Compare decoded fields across formats.
 
 ## Pick a representation
 

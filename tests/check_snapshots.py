@@ -12,7 +12,7 @@ from check_outlines import U, outline
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
-from snapshot import decode, digest, observations  # noqa: E402
+from snapshot import Reader, decode, digest, observations  # noqa: E402
 
 
 def run(launcher, *args, mode="rigid", save=None, check=False, invalid=False):
@@ -101,6 +101,11 @@ def coverage(launcher, folder):
          "at", 1, "torque", 0, 4 * ONE, "at", 2, "force-at", 0, ONE, ONE, 0, ONE),
         (0, 4, 1, *box(), "joint", "revolute", 0, -1, 0, 0, 0, 0,
          "motor", 0, ONE, 20 * ONE, "at", 3, "remove-joint", 0),
+        (0, 6, 2, *box(), *box(4 * ONE), "joint", "wheel", 0, -1, 0, 0, 0, 0,
+         0, 0, 2 * ONE, ONE, "ramp", 0, 4 * ONE, 20 * ONE, 3 * ONE,
+         "joint", "gear", 0, 1, 0, 0, 0, 0, 2 * ONE, "at", 3, "ratio", 1, -ONE),
+        (0, 3, 1, *box(), "joint", "revolute", 0, -1, 0, 0, 0, 0,
+         "break", 0, ONE, 0, "at", 1, "impulse", 0, ONE, 0),
         (0, 5, 2, *box(), *box(4 * ONE), "type", 0, "kinematic",
          "rule", 0, 1, "surface", ONE, ONE, ONE,
          "at", 1, "target", 0, ONE, 0, 0, "at", 2, "sensor", 0, "circle", 3 * ONE, 0, 0, ONE, ONE,
@@ -131,6 +136,36 @@ def coverage(launcher, folder):
     assert list(physical(rows, 3)) == list(physical(resumed, 0))
 
 
+def migration(launcher, folder):
+    # Strip format-2 additions from a legacy hinge with nonzero warm starts.
+    path = folder / "hinge.evs"
+    run(launcher, 0, 1, 1, *box(), "joint", "revolute", 0, -1, 0, 0, 0, 0,
+        "motor", 0, 2 * ONE, ONE, save=(1, path))
+    current = path.read_bytes()
+    reader = Reader(current)
+    reader.pos = 8
+    old = bytearray(b"EVSN" + struct.pack("<I", 1))
+    for key, kind, _ in reader.records["World"]:
+        start = reader.pos
+        reader.read(kind)
+        if key == "joints":
+            # Count, hinge with world endpoint, no limits, speed motor.
+            # The old record ends after motor_impulse. Keep collide_connected.
+            end_motor = start + 8 + 1 + 8 + 1 + 16 + 16 + 1 + 17
+            old.extend(current[start:end_motor])
+            old.extend(current[end_motor + 4:end_motor + 5])
+            old.extend(current[end_motor + 17:reader.pos - 1])
+        elif key != "breaks":
+            old.extend(current[start:reader.pos])
+    old.extend(current[reader.pos:-8])
+    old.extend(struct.pack("<Q", digest(old)))
+    assert decode(old)["world"] == decode(current)["world"]
+    path.write_bytes(old)
+    upgraded = folder / "upgraded.evs"
+    run(launcher, "--load", path, 0, save=(0, upgraded))
+    assert upgraded.read_bytes() == current
+
+
 def corruption(launcher, folder):
     path = folder / "bad.evs"
     run(launcher, 0, 0, 1, *box(), save=(0, path))
@@ -142,7 +177,7 @@ def corruption(launcher, folder):
 
     # Invalid content with recomputed checksums exercises structural checks.
     cases = (original[:-1], original[:30] + b"\xff" + original[31:],
-             sealed(b"FAIL" + payload[4:]), sealed(payload[:4] + struct.pack("<I", 2) + payload[8:]),
+             sealed(b"FAIL" + payload[4:]), sealed(payload[:4] + struct.pack("<I", 3) + payload[8:]),
              sealed(payload + b"\x00"), sealed(payload[:16] + b"\xff" * 8 + payload[24:]),
              sealed(payload[:48] + b"\x00" * 4 + payload[52:]))
     for data in cases:
@@ -156,6 +191,6 @@ def corruption(launcher, folder):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
-        for check in (resume, coverage, corruption):
+        for check in (resume, coverage, migration, corruption):
             check(sys.argv[1], Path(root))
     print("Snapshots, atomic restore, rollback, branch isolation and state hashes match.")

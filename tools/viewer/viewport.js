@@ -160,7 +160,7 @@ export class Viewport {
       const [x, y] = j.pb.map(v => v / ONE);
       const body = frame.byId.get(j.a);
       if (!body) continue;
-      if (j.kind === 'prismatic' && j.limits) {
+      if ((j.kind === 'prismatic' || j.kind === 'wheel') && j.limits) {
         const angle = j.params[0] / ONE;
         const c = Math.cos(body.a), s = Math.sin(body.a);
         const ax = body.x + (j.pa[0] * c - j.pa[1] * s) / ONE;
@@ -586,7 +586,29 @@ export class Viewport {
     if (b) line(ctx, this.X(b.x), this.Y(b.y), u, v);
     ctx.lineWidth = selected ? 2.5 : 1.7;
     ctx.strokeStyle = ink;
-    if (j.kind === 'spring') {
+    if (j.kind === 'gear') {
+      const ratio = j.params[0] / ONE;
+      const distance = Math.hypot(x - u, y - v);
+      const r = distance / (1 + Math.abs(ratio));
+      ctx.setLineDash([4, 5]);
+      line(ctx, x, y, u, v);
+      ctx.setLineDash([]);
+      for (const [cx, cy, radius, angle] of [[x, y, r, a.a], [u, v, distance - r, b.a]]) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(-angle);
+        ctx.beginPath();
+        ctx.arc(0, 0, radius, 0, 2 * Math.PI);
+        ctx.stroke();
+        const count = Math.max(6, Math.min(48, Math.round(radius * .42)));
+        for (let i = 0; i < count; i++) {
+          line(ctx, radius, 0, radius + 4, 0);
+          ctx.rotate(2 * Math.PI / count);
+        }
+        line(ctx, 0, 0, radius, 0);
+        ctx.restore();
+      }
+    } else if (j.kind === 'spring' || (j.kind === 'wheel' && j.params[2] > 0)) {
       const size = Math.hypot(x - u, y - v);
       ctx.save();
       ctx.translate(u, v);
@@ -607,7 +629,7 @@ export class Viewport {
       line(ctx, u - 9, v + 9, u, v);
       line(ctx, u + 9, v + 9, u, v);
     }
-    if (on('drives')) this.drive(j, x, y, u, v, mint);
+    if (on('drives')) this.drive(j, x, y, u, v, mint, a.a);
     if (j.kind === 'weld') ctx.strokeRect(x - 7, y - 7, 14, 14);
     for (const [px, py] of [[u, v], [x, y]]) {
       ctx.fillStyle = '#121923';
@@ -624,15 +646,17 @@ export class Viewport {
     ctx.restore();
   }
 
-  drive(j, x, y, u, v, mint) {
+  drive(j, x, y, u, v, mint, angle) {
     const ctx = this.ctx;
-    const servo = j.motor?.[0] === 'servo';
-    const target = (j.motor?.[1] ?? 0) / ONE;
-    const sign = Math.sign(servo ? target - j.q : target);
+    const wheel = j.kind === 'wheel';
+    const servo = ['servo', 'limited-servo'].includes(j.motor?.[0]);
+    const target = j.motor?.[0] === 'brake' ? 0 : j.rampSpeed ?? (j.motor?.[1] ?? 0) / ONE;
+    const sign = Math.sign(servo ? (wheel ? j.effort : target - j.q) : target);
     ctx.save();
     ctx.strokeStyle = '#ffbc75';
     ctx.lineWidth = 2;
-    if (j.kind === 'prismatic') {
+    if (j.kind === 'prismatic' || wheel) {
+      ctx.save();
       const stops = j.limits ? j.limits.map(q => q / ONE * this.scale) : [-50, 50];
       ctx.translate(u, v);
       ctx.rotate(Math.atan2(-j.ny, j.nx));
@@ -640,15 +664,21 @@ export class Viewport {
       line(ctx, stops[0], 0, stops[1], 0);
       ctx.setLineDash([]);
       if (j.limits) for (const d of stops) line(ctx, d, -9, d, 9);
-      if (servo) {
+      if (wheel) {
+        const rest = j.params[1] / ONE * this.scale;
+        ctx.strokeStyle = mint;
+        line(ctx, rest, -7, rest, 7);
+      } else if (servo) {
         ctx.strokeStyle = mint;
         line(ctx, target * this.scale, -13, target * this.scale, 13);
       }
-      if (sign) arrow(ctx, j.q * this.scale, -15, sign * 32, 0, mint);
-    } else if (j.kind === 'revolute') {
+      if (sign && !wheel) arrow(ctx, j.q * this.scale, -15, sign * 32, 0, mint);
+      ctx.restore();
+    }
+    if (j.kind === 'revolute' || wheel) {
       ctx.translate(x, y);
       ctx.rotate(-j.reference);
-      if (j.limits) {
+      if (!wheel && j.limits) {
         ctx.beginPath();
         ctx.arc(0, 0, 27, -j.limits[1] / ONE, -j.limits[0] / ONE);
         ctx.stroke();
@@ -658,7 +688,7 @@ export class Viewport {
         }
       }
       if (servo) { ctx.fillStyle = mint; dot(ctx, 27 * Math.cos(target), -27 * Math.sin(target), 4); }
-      ctx.rotate(-j.q);
+      ctx.rotate(wheel ? j.reference - angle : -j.q);
       line(ctx, 6, 0, 22, 0);
       if (sign) {
         ctx.strokeStyle = mint;

@@ -11,7 +11,7 @@ from pathlib import Path
 
 ONE = 65536
 MASK = (1 << 64) - 1
-FORMAT = 1
+FORMAT = 2
 SCHEMA = Path(__file__).resolve().parents[1] / "engine/src/snapshot.rt"
 if not SCHEMA.is_file():  # Compose mounts engine/ as the evenstep crate.
     SCHEMA = Path("/opt/rattle/rattle/evenstep/src/snapshot.rt")
@@ -61,7 +61,15 @@ def parse_fields(source):
     while token is not None:
         key = take()
         take(":")
-        fields.append((key, data_type()))
+        kind = data_type()
+        default = None
+        if token == "=":
+            take("=")
+            parts = []
+            while token != ",":
+                parts.append(take())
+            default = "".join(parts)
+        fields.append((key, kind, default))
         take(",")
     return fields
 
@@ -80,7 +88,8 @@ def schema():
 
 
 class Reader:
-    def __init__(self, data):
+    def __init__(self, data, version=FORMAT):
+        self.version = version
         self.data = memoryview(data)
         self.pos = 0
         self.records = schema()
@@ -114,7 +123,13 @@ class Reader:
             return self.read(("i128",) * 4)
         if kind not in self.records:
             raise ValueError(f"unknown snapshot record {kind}")
-        return {key: self.read(field) for key, field in self.records[kind]}
+        result = {}
+        for key, field, default in self.records[kind]:
+            if self.version == 1 and default is not None:
+                result[key] = [] if default == "Vec::new()" else None if default == "None" else int(default)
+            else:
+                result[key] = self.read(field)
+        return result
 
 
 def decode(data):
@@ -122,13 +137,13 @@ def decode(data):
     if len(data) < 16 or data[:4] != b"EVSN":
         raise ValueError("expected an EVSN snapshot")
     version, = struct.unpack_from("<I", data, 4)
-    if version != FORMAT:
+    if version not in (1, FORMAT):
         raise ValueError(f"unsupported EVSN version {version}")
     payload = memoryview(data)[:-8]
     checksum, = struct.unpack_from("<Q", data, len(data) - 8)
     if digest(payload) != checksum:
         raise ValueError("snapshot checksum mismatch")
-    reader = Reader(payload)
+    reader = Reader(payload, version)
     reader.pos = 8
     world = reader.read("World")
     fingerprint = digest(payload[:reader.pos])
@@ -183,7 +198,7 @@ def summary(snapshot):
     world = snapshot["world"]
     print(f"Tick {world['tick']}   {snapshot['backend']}   state hash {snapshot['state_hash']}")
     print(f"{len(world['contacts'])} contacts   {len(world['tracker']['impacts'])} impacts   "
-          f"{sum(j['live'] for j in world['joints'])} live joints")
+          f"{sum(j['live'] for j in world['joints'])} live joints   {len(world['breaks'])} breaks")
     print("  ID  Kind              X          Y         Vx         Vy      Angle      Omega  Status")
     for i, row in enumerate(observations(snapshot)["bodies"]):
         live, kind, *_, sleeping, island, frozen = row

@@ -1,4 +1,4 @@
-//! EVSN format 1. All integers are little-endian. The field lists below
+//! EVSN format 2. All integers are little-endian. The field lists below
 //! define the binary schema, the in-memory copy and the inspector's layout.
 //! No object addresses, allocator state or platform-width integers on disk.
 
@@ -10,7 +10,7 @@ use crate::collision::{Aabb, Body};
 use crate::contacts::{Contact, Manifold};
 use crate::dynamics::Control;
 use crate::friction::Friction;
-use crate::joint::{Joint, JointDef, MotionLocks, Motor};
+use crate::joint::{Joint, JointBreak, JointDef, MotionLocks, Motor};
 use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
 use crate::polygon::Polygon;
 use crate::rotation::Spin;
@@ -19,7 +19,7 @@ use crate::snapshot_check;
 use crate::terrain::Edge;
 use crate::tree::{DynamicTree, Node, Tree};
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 const MAGIC: u32 = 0x4e535645;
 const BASIS: u64 = 0xcbf29ce484222325;
 
@@ -47,6 +47,7 @@ impl Writer {
 #[derive(Drop)]
 struct Reader<'a> {
     bytes: &'a [u8],
+    version: u32,
 }
 
 impl<'a> Reader<'a> {
@@ -179,14 +180,23 @@ impl<A: Binary, B: Binary, C: Binary, D: Binary> Binary for (A, B, C, D) {
 
 fn field<T: Binary>(input: &mut Reader<'_>) -> Option<T> { T::read(input) }
 
+// A default in the schema marks a field introduced after EVSN 1. Old files
+// have no bytes for these fields, even within a vector of joint records.
+macro_rules! read_field {
+    ($input:expr, $ty:ty) => { field::<$ty>($input)? };
+    ($input:expr, $ty:ty, $old:expr) => {
+        if ($input).version == 1 { $old } else { field::<$ty>($input)? }
+    };
+}
+
 // A field listed after the closing brace is transient scratch. Requiring
 // struct literals on both paths makes a newly added field a compile error.
 macro_rules! record {
-    ($name:ident { $($key:ident: $ty:ty,)* } $($scratch:ident),*) => {
+    ($name:ident { $($key:ident: $ty:ty $(= $old:expr)?,)* } $($scratch:ident),*) => {
         impl Binary for $name {
             fn put(&self, out: &mut Writer) { $(self.$key.put(out);)* }
             fn read(input: &mut Reader<'_>) -> Option<Self> {
-                Some(Self { $($key: field::<$ty>(input)?,)* $($scratch: Vec::new(),)* })
+                Some(Self { $($key: read_field!(input, $ty $(, $old)?),)* $($scratch: Vec::new(),)* })
             }
             fn replica(&self) -> Self {
                 Self { $($key: self.$key.replica(),)* $($scratch: Vec::new(),)* }
@@ -370,6 +380,7 @@ record!(Motor {
     maximum: i32,
     hertz: i32,
     damping: i32,
+    rate: i32 = 0,
 });
 
 record!(JointDef {
@@ -385,6 +396,9 @@ record!(JointDef {
     limits: Option<(i32, i32)>,
     motor: Motor,
     collide_connected: bool,
+    gear_ratio: i32 = 65536,
+    break_force: i32 = 0,
+    break_torque: i32 = 0,
 });
 
 record!(Joint {
@@ -395,6 +409,14 @@ record!(Joint {
     linear: (i128, i128),
     angular: i128,
     motor_impulse: i128,
+    ramp: Option<i128> = None,
+});
+
+record!(JointBreak {
+    id: usize,
+    substep: u32,
+    force: (i128, i128),
+    torque: i128,
 });
 
 record!(ContactMaterial {
@@ -505,7 +527,7 @@ macro_rules! backend {
             }
 
             fn read_backend(bytes: &[u8]) -> Option<Self> {
-                let mut input = Reader { bytes };
+                let mut input = Reader { bytes, version: SNAPSHOT_VERSION };
                 let result = Self::read(&mut input)?;
                 if !input.bytes.is_empty() { return None; }
                 Some(result)
@@ -524,7 +546,7 @@ backend!(DynamicTree, 1, dynamic);
 backend!(Exhaustive, 2, exhaustive);
 
 macro_rules! world_fields {
-    ($($key:ident: $ty:ty,)*) => {
+    ($($key:ident: $ty:ty $(= $old:expr)?,)*) => {
         impl<B: SnapshotBackend> IndexedWorld<B> {
             fn write_state(&self, out: &mut Writer) {
                 MAGIC.put(out);
@@ -551,13 +573,14 @@ macro_rules! world_fields {
             pub fn from_snapshot(bytes: &[u8]) -> Option<Self> {
                 if bytes.len() < 16 { return None; }
                 let (payload, trailer) = bytes.split_at_checked(bytes.len().saturating_sub(8))?;
-                let mut tail = Reader { bytes: trailer };
+                let mut tail = Reader { bytes: trailer, version: SNAPSHOT_VERSION };
                 if u64::read(&mut tail)? != digest(BASIS, payload) { return None; }
-                let mut input = Reader { bytes: payload };
-                if u32::read(&mut input)? != MAGIC || u32::read(&mut input)? != SNAPSHOT_VERSION {
-                    return None;
-                }
-                $(let $key = field::<$ty>(&mut input)?;)*
+                let mut input = Reader { bytes: payload, version: SNAPSHOT_VERSION };
+                if u32::read(&mut input)? != MAGIC { return None; }
+                let version = u32::read(&mut input)?;
+                if version != 1 && version != SNAPSHOT_VERSION { return None; }
+                input.version = version;
+                $(let $key = read_field!(&mut input, $ty $(, $old)?);)*
                 if u32::read(&mut input)? != B::snapshot_tag() { return None; }
                 let ccd_stats = CcdStats::read(&mut input)?;
                 let stats = BroadPhaseStats::read(&mut input)?;
@@ -596,6 +619,7 @@ world_fields!(
     awake: bool,
     last_active: usize,
     ccd_limits: CcdLimits,
+    breaks: Vec<JointBreak> = Vec::new(),
 );
 
 impl<B: SnapshotBackend> IndexedWorld<B> {

@@ -269,12 +269,15 @@ Select **Joint 1 · revolute** in the **Joint inspector**. Pause at tick
 −46° to +80°. Compare it with **Angle** as the arm moves, then select
 joint 2 to see the load on the weld holding the payload.
 
-Each of these scenes runs for 900 ticks, or 15 seconds at normal speed.
 Replace `robotic-arm` with any name below. The links open the editable
 scene files.
 
 | Demo | What to inspect |
 | --- | --- |
+| [`wheel-suspension`](scenes/wheel-suspension.txt) | Select axle 0 or 1. Watch the coil compress over the ramp and compare travel with rest and stops. The brakes engage at tick 165. |
+| [`gear-train`](scenes/gear-train.txt) | Joint 0 drives the input. Inspect ratios and phase errors on joints 1 and 2. The output changes direction at tick 150. |
+| [`breakaway`](scenes/breakaway.txt) | Pause at ticks 75 and 165. A downward impulse overloads the rope, then applied torque overloads the arm's brake. The activity log shows each break load. |
+| [`motor-controls`](scenes/motor-controls.txt) | Compare the upper slider's ramped speed with the lower slider's capped position servo. The upper slider coasts at tick 290 and brakes at 320. |
 | [`pendulum`](scenes/pendulum.txt) | Compare joint 0's measured length with its five-unit target during a swing. |
 | [`double-pendulum`](scenes/double-pendulum.txt) | Compare joint 0's fixed world anchor with joint 1's moving anchor on the first disk. |
 | [`hanging-chain`](scenes/hanging-chain.txt) | Follow body 6 as opposite impulses at ticks 45 and 300 travel through seven hinged links. |
@@ -289,6 +292,13 @@ Click an anchor or choose a joint by ID. The selected joint turns gold.
 A triangle marks a world anchor, a square marks a weld and coils mark a
 spring. Orange arcs and stops show allowed travel. Green arrows show the
 commanded direction and green dots or bars mark servo targets.
+
+On a wheel the green crossbar marks suspension rest travel and the circular
+arrow shows axle drive. Gear rings visualize the ratio using the current
+shaft spacing. The rings are decorative and have no collision geometry.
+**Break F / τ** gives the force and direct torque limits. A dash means the
+corresponding check is off. The activity log reports the failing substep's
+average loads. Broken joints disappear from the inspector at that tick.
 
 The inspector shows the current **Angle**, **Travel** or **Length**.
 **Force on A** gives the world X and Y components of the load on the first
@@ -371,6 +381,8 @@ the **same scene arguments** that produced the stream. The viewer uses
 them for shape kinds, rectangle bounds, joint definitions, lock masks, scheduled edits and
 query shapes. A jointed replay needs one `J` row per live joint in each
 frame, including tick zero. Evenstep emits these rows automatically.
+Keep `JB` rows so the viewer knows which joints broke during a step.
+`JM` rows supply the current speed setpoint of a ramped motor.
 
 Keep `BM` rows for body types, damping and gravity scales. An absent row
 means the default dynamic settings for that frame. Keep the scene's

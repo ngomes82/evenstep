@@ -10,10 +10,12 @@ EVENT_ARGS = {
     "kick": 5, "spin": 3, "impulse": 3, "move": 3, "material": 3,
     "friction": 3, "solid-friction": 3, "surface": 4, "filter": 5, "wall-filter": 5,
     "motor": 3, "servo": 5, "drive": 2, "stop": 1, "limits": 3, "unlimit": 1,
+    "brake": 2, "ramp": 4, "limited-servo": 6, "break": 3, "ratio": 2,
     "remove-collider": 1, "remove-sensor": 1, "remove-chain": 1,
     "length": 2, "tune": 3, "remove-joint": 1, "lock": 2,
 }
-JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1, "spring": 3}
+JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1,
+              "spring": 3, "wheel": 4, "gear": 1}
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 BODY_TYPES = ("dynamic", "static", "kinematic")
@@ -21,7 +23,7 @@ CONTACT_EDITS = {"contact-material", "wall-material", "rule", "wall-rule"}
 FIELDS = {"W": 1, "B": 8, "BM": 5, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1,
-          "IM": 9, "RM": 6, "HS": 2}
+          "IM": 9, "RM": 6, "HS": 2, "JB": 5, "JM": 2}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
                   "add-solid", "add-trigger", "add-chain", "remove-chain"}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
@@ -208,7 +210,8 @@ def scene(args, piece_counts=None):
                 motion[owner][2:] = numbers(2)
                 if min(motion[owner][2:]) < 0:
                     raise ValueError("negative damping")
-        elif token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide"):
+        elif token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide",
+                       "break", "brake", "ramp", "limited-servo"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place joint definitions before edits and queries in rigid scenes")
             if token == "joint":
@@ -219,8 +222,12 @@ def scene(args, piece_counts=None):
                 if not 0 <= a < count or not -1 <= b < count or a == b:
                     raise ValueError("invalid joint endpoints")
                 args = numbers(JOINT_ARGS[kind])
+                if kind == "gear" and (b < 0 or not args[0]):
+                    raise ValueError("gears need two bodies and a nonzero ratio")
+                if kind == "wheel" and min(args[2:]) < 0:
+                    raise ValueError("negative suspension frequency or damping")
                 joints.append(dict(kind=kind, a=a, b=b, pa=[ax, ay], pb=[bx, by],
-                                   params=args, limits=None, motor=None, collide=False))
+                                   params=args, limits=None, motor=None, collide=False, thresholds=None))
             elif token == "lock":
                 body, mask = numbers(2)
                 if not 0 <= body < count or not 0 <= mask <= 7:
@@ -232,6 +239,8 @@ def scene(args, piece_counts=None):
                     raise ValueError("unknown joint ID")
                 if token == "limits":
                     joints[index]["limits"] = numbers(2)
+                elif token == "break":
+                    joints[index]["thresholds"] = numbers(2)
                 elif token == "collide":
                     joints[index]["collide"] = bool(int(take()))
                 else:
@@ -448,6 +457,16 @@ def frames(stream, meta):
             for i, joint in enumerate(meta["joints"]):
                 if joint["a"] not in live or (joint["b"] >= 0 and joint["b"] not in live):
                     linked.discard(i)
+        previous = (0, -1)
+        for joint_id, substep, *_ in frame["JB"]:
+            if (joint_id not in linked or not tick or not 1 <= substep <= (meta["substeps"] or 4)
+                    or (substep, joint_id) <= previous):
+                raise ValueError(f"invalid joint break at tick {tick}")
+            linked.remove(joint_id)
+            previous = (substep, joint_id)
+        ramped = [row[0] for row in frame["JM"]]
+        if ramped != sorted(set(ramped) & linked):
+            raise ValueError(f"invalid ramped motor at tick {tick}")
         if [row[0] for row in frame["J"]] != sorted(linked):
             raise ValueError(f"joint IDs disagree with the scene at tick {tick}")
         if meta["mode"] == "rigid" and body_ids != spin_ids:
@@ -517,7 +536,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "BM": [], "R": [], "P": [], "J": [],
-                     "IM": [], "RM": [],
+                     "IM": [], "RM": [], "JB": [], "JM": [],
                      "N": [], "M": [], "I": [], "X": [], "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()

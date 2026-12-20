@@ -92,6 +92,14 @@ fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()
     if action == "length" { return world.set_joint_length(id, event.x); }
     if action == "tune" { return world.set_spring(id, event.x, event.y); }
     if action == "motor" { return world.set_motor(id, Motor::speed(event.x, event.y)); }
+    if action == "break" { return world.set_break_limits(id, event.x, event.y); }
+    if action == "ratio" { return world.set_gear_ratio(id, event.x); }
+    if action == "brake" { return world.set_motor(id, Motor::brake(event.x)); }
+    if action == "ramp" { return world.set_motor(id, Motor::ramp(event.x, event.y, event.offset.0)); }
+    if action == "limited-servo" {
+        return world.set_motor(id, Motor::limited_servo(event.x, event.y, event.offset.0,
+                                                       event.offset.1, *v.get(0)?));
+    }
     if action == "drive" { return world.set_motor(id, Motor::drive(event.x)); }
     if action == "stop" { return world.set_motor(id, Motor::off()); }
     if action == "servo" {
@@ -248,7 +256,12 @@ fn frame<B: SnapshotBackend>(world: &IndexedWorld<B>, tick: u32, stats: bool, re
             let (fx, fy, torque, motor) = j.reaction();
             println!("J,{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, id, g.a.0, g.a.1,
                      g.b.0, g.b.1, g.axis.0, g.axis.1, g.coordinate, g.frame_angle, fx, fy, torque, motor);
+            if let Some(speed) = j.ramp_speed() { println!("JM,{},{},{}", tick, id, speed); }
         }
+    }
+    for event in world.joint_breaks().iter() {
+        println!("JB,{},{},{},{},{},{}", tick, event.id, event.substep,
+                 event.force.0, event.force.1, event.torque);
     }
     if report_events {
         let unresolved = world.ccd_stats().sensor_limits;

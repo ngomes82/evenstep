@@ -14,6 +14,7 @@ use crate::friction::Friction;
 use crate::integrator::{Integrator, Rk4, TICK};
 use crate::joint::{self, Joint, JointDef, MotionLocks, Motor};
 use crate::joint_solver;
+use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
 use crate::obb;
 use crate::query::{CastHit, Query, QueryBox, QueryFilter, QueryTarget};
 use crate::rigid;
@@ -416,6 +417,15 @@ impl<B: BroadPhase> IndexedWorld<B> {
     /// Construction, then each step including intervening edits.
     pub fn contact_events(&self) -> &[ContactEvent] { self.tracker.events.as_slice() }
 
+    /// Impacts in solver order from the most recent public tick.
+    pub fn impact_events(&self) -> &[ImpactEvent] { self.tracker.impacts.as_slice() }
+
+    pub fn set_impact_threshold(&mut self, speed: i32) -> Option<()> {
+        if !self.colliders.rigid || speed < 0 { return None; }
+        self.tracker.impact_threshold = speed;
+        Some(())
+    }
+
     pub fn collider_slots(&self) -> usize { self.colliders.slots() }
 
     pub fn collider_owner(&self, id: usize) -> Option<usize> {
@@ -464,7 +474,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 if !wall && (*slot == id || self.colliders.excluded(id, *slot)) { continue; }
                 if !dynamic && !self.states.get(self.colliders.owner(*slot))?.dynamic() { continue; }
                 let peer = self.colliders.filter(false, *slot);
-                if !old.blocks(peer) && filter.blocks(peer) {
+                if !old.blocks(peer) && filter.blocks(peer) && !self.colliders.ignored(*slot, wall, id) {
                     let r = obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
                     if wall {
                         if obb::wall_overlap(&r, id, self.solids.as_slice(), &self.colliders) { return None; }
@@ -474,7 +484,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             if dynamic {
                 for slot in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
                     let peer = self.colliders.filter(true, *slot);
-                    if !old.blocks(peer) && filter.blocks(peer)
+                    if !old.blocks(peer) && filter.blocks(peer) && !self.colliders.ignored(id, true, *slot)
                         && obb::wall_overlap(&shape, *slot, self.solids.as_slice(), &self.colliders) { return None; }
                 }
             }
@@ -554,6 +564,10 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 if let Some(value) = second.restitution() { other = value; }
                 if other < e { e = other; }
             }
+            let rule = self.colliders.pre_solve(c.collider_a, c.wall, c.collider_b);
+            if let Some(r) = rule {
+                if let Some(s) = r.material() { e = s.0; }
+            }
             c.restitution = e;
             // A surviving face already carries its mixed material.
             if !edited && c.friction.static_mu > 0 { continue; }
@@ -566,13 +580,97 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 if let Some(f) = second.friction() { f }
                 else { self.body_friction.get(c.b).expect("peer material") }
             };
-            let mixed = a.mixed(b);
-            if !c.friction.same(&mixed) {
+            let mut mixed = a.mixed(b);
+            if let Some(r) = rule {
+                if let Some(s) = r.material() { mixed = s.1.duplicate(); }
+            }
+            let ma = first.contact_material();
+            let mb = self.colliders.material(c.wall, c.collider_b);
+            // Opposing surfaces have opposite outward tangents. Both
+            // speeds therefore add in the relative tangent constraint.
+            let speed = (ma.speed as i128).saturating_add(mb.speed as i128);
+            c.rolling_resistance = if ma.rolling > mb.rolling { ma.rolling } else { mb.rolling };
+            if !c.friction.same(&mixed) || c.belt_speed != speed {
+                c.belt_speed = speed;
                 c.friction = mixed;
                 c.sliding = c.friction.static_mu > 0 && rigid_solver::initial_slide(
                     self.bodies.as_slice(), self.spins.as_slice(), c);
             }
         }
+    }
+
+    pub fn contact_material(&self, wall: bool, id: usize) -> Option<&ContactMaterial> {
+        self.filter(wall, id)?;
+        Some(self.colliders.material(wall, id))
+    }
+
+    fn penetrating(&self, a: usize, wall: bool, b: usize) -> bool {
+        let first = obb::at(a, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
+        if wall { return obb::wall_overlap(&first, b, self.solids.as_slice(), &self.colliders); }
+        obb::overlaps(&first, &obb::at(b, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders))
+    }
+
+    /// Material edits invalidate the affected islands, including sleeping
+    /// riders of a static belt. A two-sided face cannot trap a body inside.
+    pub fn set_contact_material(&mut self, wall: bool, id: usize, material: ContactMaterial) -> Option<()> {
+        let old = self.contact_material(wall, id)?;
+        if old.same(&material) { return Some(()); }
+        let change_side = old.one_way != material.one_way;
+        if old.one_way && !material.one_way {
+            let moving = !wall && self.states.get(self.colliders.owner(id))?.dynamic();
+            for slot in 0..self.collider_slots() {
+                if let Some(c) = self.collider(slot) {
+                    if (moving || self.states.get(c.owner)?.dynamic()) && self.colliders.blocks(slot, wall, id)
+                        && self.penetrating(slot, wall, id) { return None; }
+                }
+            }
+            if moving {
+                for slot in 0..self.solid_slots() {
+                    if self.filter(true, slot).is_some() && self.colliders.blocks(id, true, slot)
+                        && self.penetrating(id, true, slot) { return None; }
+                }
+            }
+        }
+        self.colliders.set_contact_material(wall, id, material)?;
+        let mut riders = Vec::new();
+        for c in self.contacts.iter() {
+            if (!wall && c.collider_a == id) || (c.wall == wall && c.collider_b == id) {
+                riders.push(c.participant(self.states.as_slice()));
+            }
+        }
+        for body in riders.iter() { self.invalidate(*body)?; }
+        if change_side {
+            self.tracker.edit();
+            self.refresh();
+        }
+        self.mix_friction(true);
+        Some(())
+    }
+
+    pub fn pre_solve(&self, a: usize, wall: bool, b: usize) -> Option<&PreSolve> {
+        self.collider(a)?;
+        self.filter(wall, b)?;
+        self.colliders.pre_solve(a, wall, b)
+    }
+
+    pub fn set_pre_solve(&mut self, a: usize, wall: bool, b: usize, rule: PreSolve) -> Option<()> {
+        let owner = self.collider(a)?.owner;
+        let peer = if wall { owner } else { self.collider(b)?.owner };
+        if !wall && owner == peer { return None; }
+        self.filter(wall, b)?;
+        if let Some(old) = self.pre_solve(a, wall, b) {
+            if old.same(&rule) { return Some(()); }
+            if !old.enabled && rule.enabled && self.filter(false, a)?.blocks(self.filter(wall, b)?)
+                && (self.states.get(owner)?.dynamic() || self.states.get(peer)?.dynamic())
+                && self.penetrating(a, wall, b) { return None; }
+        } else if rule.enabled && rule.material().is_none() { return Some(()); }
+        self.colliders.set_pre_solve(a, wall, b, rule)?;
+        self.invalidate(owner)?;
+        if !wall { self.invalidate(peer)?; }
+        self.tracker.edit();
+        self.refresh();
+        self.mix_friction(true);
+        Some(())
     }
 
     /// Override just one collider. Existing loads belong to the old material.
@@ -1293,6 +1391,12 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         joint::support(self.joints.as_slice(), self.spins.as_slice(), self.states.as_mut_slice(),
                        self.contacts.as_slice(), self.gravity);
+        for c in self.contacts.iter() {
+            if c.belt_speed != 0 && c.friction.static_mu > 0 {
+                let id = c.participant(self.states.as_slice());
+                self.states.get_mut(id).expect("belt rider").disturbed = true;
+            }
+        }
         for j in self.joints.iter() {
             if !j.live { continue; }
             let motor = &j.def.motor;
@@ -1326,9 +1430,17 @@ impl<B: BroadPhase> IndexedWorld<B> {
                                            &mut self.index, &self.colliders, &mut self.tracker);
             self.install(next);
             ccd::propagate(self.states.as_mut_slice());
+            let mut impacts = Vec::new();
+            for (i, c) in self.contacts.iter().enumerate() {
+                let incoming = rigid_solver::motion(self.bodies.as_slice(), self.spins.as_slice(), c);
+                if incoming.2 > self.tracker.impact_threshold as i128 {
+                    impacts.push((i, incoming.2, incoming.3));
+                }
+            }
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),
                                 iterations, threshold, false, None, None, self.joints.as_mut_slice(), 0);
+            rigid_solver::report(self.contacts.as_slice(), impacts.as_slice(), &mut self.tracker.impacts);
             ccd::charge(&hit, self.states.as_mut_slice(), remaining.saturating_add(later),
                         &self.ccd_limits, &mut self.ccd_stats);
         }

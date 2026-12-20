@@ -32,6 +32,7 @@ struct SavedImpulse {
     index: usize,
     normal: (i128, i128),
     tangent: i128,
+    rolling: i128,
     sliding: bool,
 }
 
@@ -137,8 +138,9 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     let mut friction = Vec::new();
     let mut resting = Vec::new();
     let mut sliding = Vec::new();
+    let mut impacts = Vec::new();
     for c in contacts.iter() {
-        if c.friction.static_mu > 0 {
+        if c.friction.static_mu > 0 || c.rolling_resistance > 0 {
             for _ in states.iter() {
                 friction.push(false);
                 resting.push(true);
@@ -147,13 +149,15 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             break;
         }
     }
-    for c in contacts.iter() {
-        let (separating, steady) = rigid_solver::motion(bodies, spins, c);
+    for (i, c) in contacts.iter().enumerate() {
+        let (separating, steady, closing, second) = rigid_solver::motion(bodies, spins, c);
+        if closing > tracker.impact_threshold as i128 { impacts.push((i, closing, second)); }
         leaving.push(separating);
         if friction.is_empty() { continue; }
         let owner = states.get(c.participant(states)).expect("owner");
         if !steady { *resting.get_mut(owner.island).expect("island") = false; }
-        if c.friction.static_mu > 0 && !separating && !owner.sleeping && !owner.frozen {
+        if (c.friction.static_mu > 0 || c.rolling_resistance > 0)
+            && !separating && !owner.sleeping && !owner.frozen {
             *friction.get_mut(owner.island).expect("island") = true;
         }
     }
@@ -176,7 +180,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             if *friction.get(island).expect("island") {
                 saved.push(SavedImpulse {
                     index, normal: (c.impulse, c.impulse2),
-                    tangent: c.tangent_impulse, sliding: c.sliding,
+                    tangent: c.tangent_impulse, rolling: c.rolling_impulse, sliding: c.sliding,
                 });
             }
         }
@@ -186,7 +190,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
                         Some(leaving.as_slice()), None, joints, if warm { duration } else { 0 });
     for old in saved.iter() {
         let c = contacts.get(old.index).expect("contact");
-        if c.tangent_impulse != 0 && (old.sliding || c.sliding) {
+        if (c.tangent_impulse != 0 && (old.sliding || c.sliding)) || c.rolling_impulse != 0 {
             let island = states.get(c.participant(states)).expect("owner").island;
             *sliding.get_mut(island).expect("island") = true;
         }
@@ -245,6 +249,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             c.impulse = old.normal.0;
             c.impulse2 = old.normal.1;
             c.tangent_impulse = old.tangent;
+            c.rolling_impulse = old.rolling;
             c.sliding = old.sliding;
         }
         for (id, b) in bodies.iter_mut().enumerate() {
@@ -260,6 +265,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
                             Some(leaving.as_slice()), Some(friction.as_slice()), joints, 0);
     }
+    rigid_solver::report(contacts, impacts.as_slice(), &mut tracker.impacts);
     let mut shapes = Vec::new();
     for path in flights.paths.iter() { shapes.push(path.shape(hit.time)); }
     for (id, b) in bodies.iter_mut().enumerate() {

@@ -6,6 +6,7 @@ use crate::contacts::{Contact, Manifold};
 use crate::dynamics::{Control, velocity};
 use crate::joint::Joint;
 use crate::joint_solver;
+use crate::material::ImpactEvent;
 use crate::rotation::{self, ONE, Spin};
 
 // K maps raw momentum into raw normal speed. Extra bits keep inverse
@@ -37,6 +38,8 @@ struct Row {
     target: Pair,
     load: Pair,
     tangent: Tangent,
+    roll_k: i128,
+    roll: i128,
 }
 
 fn arm(body: &Body, p: Pair, n: Pair) -> i128 {
@@ -72,6 +75,15 @@ fn angular(moment: i128, x: i128, y: i128) -> i128 {
     if moment == 0 { return 0; }
     SCALE.saturating_mul(3).saturating_mul(x).saturating_mul(y)
         .checked_div(moment).expect("positive inertia")
+}
+
+// Angular impulses are raw momentum times raw length. Keep 80 fractional
+// bits in d(omega)/d(angular impulse) so a large shape still has a usable
+// inverse inertia. Round up so the stopping impulse cannot reverse spin.
+fn inverse_inertia(moment: i128) -> i128 {
+    if moment == 0 { return 0; }
+    SCALE.saturating_mul(SCALE).saturating_mul(3).saturating_mul(ONE)
+        .saturating_sub(1).checked_div(moment).expect("positive inertia").saturating_add(1)
 }
 
 // Inverse effective mass contribution 1/m + (r_i x n)(r_j x n)/I.
@@ -124,7 +136,7 @@ fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, ra: Pair, rb: Pair) ->
 
 // A fully separating face can come back under acceleration. Let CCD find
 // that later time instead of reacting to the predicted end speed now.
-pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, bool) {
+pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, bool, i128, bool) {
     let m = c.manifold.as_ref().expect("oriented contact");
     let a = arms(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"), m);
     let b = if c.wall { (0, 0) }
@@ -132,7 +144,24 @@ pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, boo
     let v = relative(bodies, spins, c, a, b);
     let departing = v.0 > 0 && (m.second.is_none() || v.1 > 0);
     let resting = v.0 == 0 && (m.second.is_none() || v.1 == 0);
-    (departing, resting)
+    let second = m.second.is_some() && v.1 < v.0;
+    (departing, resting, 0i128.saturating_sub(if second { v.1 } else { v.0 }), second)
+}
+
+// Measure approach before the acceleration kick and warm start. Publish
+// only the accepted solve, never an abandoned full-duration prediction.
+pub(crate) fn report(contacts: &[Contact], candidates: &[(usize, i128, bool)],
+                     out: &mut Vec<ImpactEvent>) {
+    for item in candidates.iter() {
+        let c = contacts.get(item.0).expect("impact contact");
+        if c.solved_load <= 0 { continue; }
+        let m = c.manifold.as_ref().expect("impact face");
+        let point = if item.2 { *m.second.as_ref().expect("second point") } else { m.point };
+        out.push(ImpactEvent {
+            a: c.a, b: c.b, collider_a: c.collider_a, collider_b: c.collider_b,
+            wall: c.wall, point, normal: m.direction, speed: item.1, impulse: c.solved_load,
+        });
+    }
 }
 
 // A body already sliding on a newly assigned surface uses kinetic
@@ -170,6 +199,7 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         k12: ka.saturating_add(angular(ma, a.0, a.1)),
         k22: ka.saturating_add(angular(ma, a.1, a.1)),
         target: (0, 0),
+        roll_k: 0, roll: 0,
         load: if warm { (c.impulse, c.impulse2) } else { (0, 0) },
         tangent: Tangent {
             axis: tangent(m),
@@ -187,6 +217,10 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         row.k11 = row.k11.saturating_add(kb.saturating_add(angular(mb, b.0, b.0)));
         row.k12 = row.k12.saturating_add(kb.saturating_add(angular(mb, b.0, b.1)));
         row.k22 = row.k22.saturating_add(kb.saturating_add(angular(mb, b.1, b.1)));
+    }
+    if c.rolling_resistance > 0 {
+        row.roll_k = inverse_inertia(ma).saturating_add(inverse_inertia(mb));
+        if warm && row.roll_k > 0 { row.roll = c.rolling_impulse; }
     }
     if c.friction.static_mu > 0 {
         let point = midpoint(m);
@@ -270,10 +304,36 @@ fn normal(row: &Row, x: i128, y: i128, two: bool) -> Pair {
 fn slip(bodies: &[Body], spins: &[Spin], c: &Contact, axis: Pair, ra: i128, rb: i128) -> i128 {
     let a = speeds(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"),
                    axis, (ra, 0));
-    if c.wall { return a.0; }
+    if c.wall { return a.0.saturating_sub(c.belt_speed); }
     let b = speeds(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"),
                    axis, (rb, 0));
-    a.0.saturating_sub(b.0)
+    a.0.saturating_sub(b.0).saturating_sub(c.belt_speed)
+}
+
+fn roll_push(bodies: &[Body], spins: &mut [Spin], c: &Contact, delta: i128) {
+    if delta == 0 { return; }
+    rotation::apply(bodies.get(c.a).expect("owner"), spins.get_mut(c.a).expect("spin"), delta);
+    if !c.wall {
+        rotation::apply(bodies.get(c.b).expect("peer"), spins.get_mut(c.b).expect("spin"),
+                        0i128.saturating_sub(delta));
+    }
+}
+
+// One angular constraint per patch. Project the accumulated impulse so
+// extra iterations cannot spend the rolling budget again. Angular impulse
+// carries one more factor of ONE than the normal momentum.
+fn resist(bodies: &[Body], spins: &mut [Spin], c: &Contact, row: &mut Row) {
+    if row.roll_k == 0 { return; }
+    let a = spins.get(c.a).expect("owner").omega as i128;
+    let b = if c.wall { 0 } else { spins.get(c.b).expect("peer").omega as i128 };
+    let stop = b.saturating_sub(a).saturating_mul(SCALE).saturating_mul(SCALE)
+        .checked_div(row.roll_k).expect("angular mass");
+    let cap = row.load.0.saturating_add(row.load.1).saturating_mul(c.rolling_resistance as i128);
+    let lower = 0i128.saturating_sub(cap);
+    let trial = row.roll.saturating_add(stop);
+    let next = if trial < lower { lower } else if trial > cap { cap } else { trial };
+    roll_push(bodies, spins, c, next.saturating_sub(row.roll));
+    row.roll = next;
 }
 
 fn dot(a: Pair, b: Pair) -> i128 {
@@ -364,6 +424,7 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         if let Some(only) = only_islands {
             if !*only.get(owner.island).expect("island") { continue; }
         }
+        c.solved_load = 0;
         if !owner.sleeping && !states.get(c.a).expect("owner").frozen
             && (c.wall || !states.get(c.b).expect("peer").frozen) {
             if let Some(flags) = leaving {
@@ -378,6 +439,7 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
     for row in rows.iter() {
         apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load,
               row.tangent.load);
+        roll_push(bodies, spins, contacts.get(row.index).expect("contact"), row.roll);
     }
     joint_solver::warm_start(bodies, spins, joint_rows.as_slice());
     for _ in 0..iterations {
@@ -394,6 +456,7 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
             row.load = next;
             row.tangent.load = jt;
             row.tangent.sliding = sliding;
+            resist(bodies, spins, c, row);
         }
     }
     joint_solver::store(joints, joint_rows.as_slice(), duration);
@@ -407,6 +470,8 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         c.impulse = c.impulse.saturating_add(row.load.0);
         c.impulse2 = c.impulse2.saturating_add(row.load.1);
         c.tangent_impulse = c.tangent_impulse.saturating_add(row.tangent.load);
+        c.rolling_impulse = c.rolling_impulse.saturating_add(row.roll);
+        c.solved_load = row.load.0.saturating_add(row.load.1);
         if row.load.0 > 0 || row.load.1 > 0 {
             c.sliding = row.tangent.sliding;
         }

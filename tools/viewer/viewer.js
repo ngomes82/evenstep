@@ -75,6 +75,7 @@ function decode(frame) {
       x: body.x + (ox * c - oy * s) / ONE, y: body.y + (ox * s + oy * c) / ONE,
       a: body.a + angle / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
       poly, shape: meta.shapes[id], filter: meta.filters[id], surface: meta.surfaces[id],
+      material: meta.materials[id],
       mass: mass / ONE, sleep: body.sleep, frozen: body.frozen, kind: body.kind};
     body.mass += part.mass;
     body.parts.push(part);
@@ -92,7 +93,21 @@ function decode(frame) {
   delete frame.J;
   frame.gravity = meta.gravity / ONE;
   frame.wallFilters = meta.wallFilters;
+  frame.wallMaterials = meta.wallMaterials;
+  const rules = new Map();
+  function rule(action, a, b, mode, ...surface) {
+    const wall = action === 'wall-rule';
+    if (!wall && a < b) [a, b] = [b, a];
+    const key = [wall, a, b].join();
+    if (mode === 'default') rules.delete(key);
+    else rules.set(key, {wall, a, b, mode, surface});
+  }
+  for (const spec of meta.rules) rule(...spec);
   frame.activity = [];
+  for (const [a, b, wall, , , , , speed, impulse] of frame.IM) {
+    frame.activity.push('Hit C' + a + ' / ' + (wall ? 'wall ' : 'C') + b + ' · '
+      + (speed / ONE).toFixed(2) + ' u/s · J ' + (Number(impulse) / ONE / ONE).toFixed(2));
+  }
   if (frame.sensorLimits) frame.activity.push('Unresolved sensor sweeps · ' + frame.sensorLimits);
   for (const [t, action, id, ...args] of meta.events) {
     if (t > frame.tick) break;
@@ -126,11 +141,19 @@ function decode(frame) {
     if (action === 'friction' && body) body.friction = args;
     if (action === 'filter' && part) part.filter = args;
     if (action === 'surface' && part) part.surface = args;
+    if (action === 'contact-material' && part) part.material = args;
+    if (action === 'wall-material') {
+      if (frame.wallMaterials === meta.wallMaterials) frame.wallMaterials = meta.wallMaterials.slice();
+      frame.wallMaterials[id] = args;
+    }
+    if (action === 'rule' || action === 'wall-rule') rule(action, id, ...args);
     if (action === 'wall-filter') {
       if (frame.wallFilters === meta.wallFilters) frame.wallFilters = meta.wallFilters.slice();
       frame.wallFilters[id] = args;
     }
   }
+  frame.rules = [...rules.values()].filter(r => frame.byCollider.has(r.a) && (r.wall
+    ? meta.wallEnd[r.b] > frame.tick : frame.byCollider.has(r.b)));
   for (const [a, b, wall, sensor, begin] of frame.E) {
     const name = sensor ? 'Sensor' : 'Contact';
     frame.activity.push(name + (begin ? ' begin' : ' end') + ' · C' + a + ' / ' + (wall ? 'wall ' : 'C') + b);
@@ -192,6 +215,7 @@ function updateInspector(frame) {
   text('gravity', frame.gravity.toFixed(2));
   text('candidates', frame.Q?.[2] ?? '—');
   text('impacts', frame.D?.[2] ?? '—');
+  text('hitCount', meta.report && frame !== preview ? frame.IM.length : '—');
   text('sensorCount', meta.report && frame !== preview ? frame.S.length : '—');
   let message = '';
   for (let t = tick; t >= Math.max(oldest, tick - 44); --t) {
@@ -239,7 +263,23 @@ function updateInspector(frame) {
   const poly = part?.poly;
   const shape = poly ? (poly.seams != null ? 'Piece · ' : poly.radius ? 'Rounded ' : '')
     + poly.vertices.length + '-gon' : part?.shape;
-  text('shape', part ? shape + (part.filter[3] ? ' · sensor' : '') : '—');
+  const [speed, length, oneWay] = part?.material ?? [0, 0, 0];
+  text('shape', part ? shape + (part.filter[3] ? ' · sensor' : oneWay ? ' · one-way' : '') : '—');
+  text('beltSpeed', part ? (speed / ONE).toFixed(2) : '—');
+  text('rollingLength', part ? (length / ONE).toFixed(4) : '—');
+  const rules = frame.rules.filter(r => r.a === part?.id || (!r.wall && r.b === part?.id));
+  text('rules', rules.map(r => (r.wall ? 'W' : 'C') + (r.a === part.id ? r.b : r.a) + ' ' + r.mode)
+    .join(', ') || '—');
+  const patches = frame.RM.filter(([a, b, wall]) => a === part?.id || (!wall && b === part?.id));
+  for (const item of document.querySelectorAll('.patchInfo')) item.hidden = !patches.length;
+  if (patches.length) {
+    text('patchPeer', patches.map(([a, b, wall]) =>
+      (wall ? 'W' : 'C') + (a === part.id ? b : a)).join(', '));
+    text('patchMaterial', patches.map(([, , , belt, roll]) =>
+      (belt / ONE).toFixed(2) + ' / ' + (roll / ONE).toFixed(4)).join(', '));
+    text('patchImpulse', patches.map(([a, , , , , j]) =>
+      ((a === part.id ? 1 : -1) * Number(j) / ONE ** 3).toFixed(5)).join(', '));
+  }
   text('offset', part ? pair(part.ox, part.oy) : '—');
   text('localAngle', part ? (part.localAngle * 180 / Math.PI).toFixed(1) + '°' : '—');
   text('partMass', part ? part.mass.toFixed(3) : '—');
@@ -491,7 +531,7 @@ async function main() {
   }
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
-  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [],
+  preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [], IM: [], RM: [],
     B: meta.bodies.slice(0, meta.initialCount).map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
     R: meta.bodies.slice(0, meta.initialCount).map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);

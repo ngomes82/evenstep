@@ -88,6 +88,7 @@
           <dt>Gravity Y</dt><dd id="gravity">—</dd>
           <dt>Broad-phase candidates</dt><dd id="candidates">—</dd>
           <dt>CCD impacts</dt><dd id="impacts">—</dd>
+          <dt>Impact events</dt><dd id="hitCount">—</dd>
           <dt>Sensor pairs</dt><dd id="sensorCount">—</dd>
         </dl>
       </section>
@@ -140,6 +141,12 @@
           <dt>Category / mask</dt><dd id="filter">—</dd>
           <dt>Restitution</dt><dd id="bounce">—</dd>
           <dt>Static / kinetic μ</dt><dd id="friction">—</dd>
+          <dt>Belt speed</dt><dd id="beltSpeed">—</dd>
+          <dt>Rolling length</dt><dd id="rollingLength">—</dd>
+          <dt>Pair rules</dt><dd id="rules">—</dd>
+          <dt class="patchInfo">Contact with</dt><dd class="patchInfo" id="patchPeer">—</dd>
+          <dt class="patchInfo">Belt / length</dt><dd class="patchInfo" id="patchMaterial">—</dd>
+          <dt class="patchInfo">Rolling impulse</dt><dd class="patchInfo" id="patchImpulse">—</dd>
         </dl>
       </section>
       <section>
@@ -151,6 +158,8 @@
           <label>Body IDs<input type="checkbox" id="ids" checked></label>
           <label>Velocity vectors<input type="checkbox" id="vectors" checked></label>
           <label>Applied forces<input type="checkbox" id="forces" checked></label>
+          <label>Surface marks<input type="checkbox" id="materials" checked></label>
+          <label>Impact rings<input type="checkbox" id="hitRings" checked></label>
           <label>Contact normals<input type="checkbox" id="normals" checked></label>
           <label>Terrain normals and IDs<input type="checkbox" id="terrain" checked></label>
           <label>Hull vertices<input type="checkbox" id="vertices"></label>

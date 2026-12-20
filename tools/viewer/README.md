@@ -25,7 +25,8 @@ The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three stat
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
 To switch scenes, stop the server, start it with a different `--demo` name
-and reload the page. Try the [body motion demos](#body-motion-demos),
+and reload the page. Try the [contact demos](#contact-demos),
+[body motion demos](#body-motion-demos),
 [outline demos](#outline-demos),
 [terrain and runtime demos](#terrain-and-runtime-demos),
 [compound demos](#compound-demos),
@@ -49,6 +50,35 @@ act. Applying it 0.75 units above the center of mass also adds clockwise spin.
 To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
+
+## Contact demos
+
+```sh
+python3 tools/viewer/serve.py --demo conveyor-transfer
+```
+
+| Demo | What to watch |
+| --- | --- |
+| [conveyor-transfer](scenes/conveyor-transfer.txt) | A fixed deck feeds crates onto a lower belt. At tick 300 the floor reverses. At 455 it stops. |
+| [jump-through](scenes/jump-through.txt) | Both boxes jump up through the decks. The right deck moves with its rider. At tick 170 the left box drops through, then jumps again at 245. |
+| [rolling-race](scenes/rolling-race.txt) | Three disks start at equal speed and spin. The lower lanes have progressively more rolling resistance. |
+| [impact-gallery](scenes/impact-gallery.txt) | Three disks share one floor. The left settles, the center rebounds and the right crosses to the lower shelf. |
+
+**Surface marks** show gold belt arrows, mint one-way markers and purple
+rolling resistance on rectangular surfaces. Select a collider to see its
+belt speed, rolling length and active pair rules. With `--stats`, a contact
+with a belt or rolling resistance also shows the other collider or wall,
+the mixed settings and the signed rolling impulse on the selected collider.
+**Impact rings** highlight
+the reported contact point and normal for ten ticks. Pause and step back
+to the first ring for the incoming speed and normal impulse in the activity log.
+
+The inspector counts physical **Impact events** separately from **CCD impacts**.
+The first uses the speed threshold and accepted impulse. The second counts
+sweep work. Set `--impact-threshold 98304` after `--events` to show only
+impacts faster than 1.5 units per second. See the
+[material commands](../../README.md#surface-motion-and-rolling-resistance)
+and [pair rules](../../README.md#pre-solve-rules) for custom scenes.
 
 ## Body motion demos
 
@@ -268,7 +298,7 @@ sensor and hits a capsule. The gate lights up while the disk is inside.
 The inspector shows the selected collider's shape, category and mask.
 Select the capsule to see its angular speed after the off-center hit.
 
-Use `rigid --stats --events` to include contact transitions and sensor
+Use `rigid --stats --events` to include impacts, contact transitions and sensor
 overlaps. The viewer shows the latest tick with events for up to 45 ticks.
 Scheduled edits such as the tower's kick also appear here. Step through
 the timeline to distinguish a begin and end in the same tick from a

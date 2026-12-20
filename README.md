@@ -27,6 +27,102 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
+## v0.8.12 · Advanced contacts and physics materials
+
+Ride a conveyor, jump up through a moving deck, or let just one collider
+fall through a shared floor. The [contact demos](tools/viewer/README.md#contact-demos)
+show all three and a rolling-resistance comparison.
+
+```sh
+python3 tools/viewer/serve.py --demo jump-through
+```
+
+### Surface motion and rolling resistance
+
+In a rigid scene, use `contact-material` for a collider or `wall-material`
+for a static rectangle or chain segment. The three settings are signed belt
+speed, nonnegative rolling resistance length and a one-way flag. All default
+to zero. Set them initially or with an `at T` edit. The existing `surface`
+command still sets restitution and friction independently.
+
+```sh
+docker compose run --rm rattle bazel --batch run //evenstep/replay -- \
+  rigid --stats --events --friction 65536 49152 -642908 180 1 \
+  -196608 32768 0 0 32768 32768 65536 0 0 0 \
+  -524288 -32768 524288 0 \
+  wall-material 0 131072 0 0 at 91 wall-material 0 -131072 0 0
+```
+
+- **Conveyors** drive the contact tangent through the ordinary friction
+  constraint. Positive speed runs clockwise around a shape, toward +X on a
+  horizontal top face. Opposing belt speeds add in the relative slip equation.
+  A zero friction coefficient on either surface gives no traction under normal
+  mixing. A belt edit wakes sleeping riders. Geometry stays in place.
+- **Rolling resistance** opposes relative angular velocity. The solver uses
+  the larger of the two resistance lengths and limits the angular impulse
+  to that length times the sum of both normal impulses. A length of `3277`
+  is about 0.05 world units. There is no rolling drag in free flight.
+- **One-way platforms** use the local +Y face of a box or the top of a
+  rectangular wall. The rider's nearest point must approach from above
+  the face plane, within one raw unit of tolerance. The normal must lie
+  within 45° of the face normal. Sweeps and contact refresh use the same
+  face tests. The platform can move and rotate. A jump that starts below
+  and lands within a single flight uses the apex of the relative path
+  when both orientations are fixed. Use smaller substeps if either shape
+  rotates during such a reversal. Chain segments already
+  have a directed front face. Leave their one-way flag at zero. Start
+  riders clear of the platform's interior.
+
+### Pre-solve rules
+
+Rules are persistent data keyed by **collider IDs**. Use `rule A B` for a
+body pair in either order or `wall-rule A W` for a collider and wall.
+Only the chosen pair changes, even on a compound body. The last rule wins.
+
+| Example | Effect |
+| --- | --- |
+| `wall-rule 1 0 surface 58982 65536 32768` | Override the pair's restitution and static and kinetic friction. |
+| `at 170 rule 2 0 ignore` | Drop through collider 0. Keep overlap transitions and skip physical response. |
+| `at 220 rule 2 0 default` | Remove the rule once clear and resume normal mixing. |
+
+Filters, joint exclusions and sensors take priority. An ignored pair has
+no physical manifold, support, impulse or impact event. It still produces
+`E` transitions, including swept crossings. Restoring response during a
+solid penetration fails. Spatial queries continue to see the full geometry.
+
+### Impact events
+
+After each public step, `world.impact_events()` contains the accepted hits
+in solve order. An [ImpactEvent](engine/src/material.rt) identifies both
+owners and collider slots, a wall flag, the fastest closing point, the
+normal toward A, incoming normal speed and the summed normal impulse for
+that solve. A two-point face produces one event. Separate rebounds can
+produce several events in a tick, even if the bodies finish apart.
+
+Use `--events` for `IM` rows. The solver requires a positive normal impulse
+and a closing speed strictly above `--impact-threshold` (default `65536`,
+one unit per second). This threshold affects reporting only. Gravity on
+a resting contact and cached loads alone do not count as impacts.
+
+For the Rattle API, configure the initial `Colliders` or edit a live
+`World` with the same setters. The boolean selects the wall namespace for
+the material target or the second member of a rule.
+
+```rust
+use evenstep::{ContactMaterial, Friction, PreSolve, World};
+
+fn configure(world: &mut World) -> Option<()> {
+    world.set_all_friction(Friction::new(65536, 49152)?)?;
+    world.set_contact_material(true, 0, ContactMaterial::new(131072, 3277, true)?)?;
+    world.set_pre_solve(1, true, 0, PreSolve::surface(58982, Friction::zero())?)?;
+    world.set_impact_threshold(98304)
+}
+```
+
+Read current settings with `world.contact_material(wall, id)` and
+`world.pre_solve(a, wall, b)`. Use `PreSolve::ignore()` to disable response
+and `PreSolve::standard()` to clear the rule.
+
 ## v0.8.11 · Body types and moving platforms
 
 Give a platform a prescribed velocity and let contact friction carry its
@@ -935,7 +1031,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.11` produces the tag `v0.8.11`. Unchanged versions
+commit. For example, `0.8.12` produces the tag `v0.8.12`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -963,7 +1059,7 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--events] [--substeps N] [--iterations N]
+rigid [--stats] [--events] [--impact-threshold speed] [--substeps N] [--iterations N]
   [--broad-phase tree|exhaustive] [--limits events intervals]
   [--friction static_mu dynamic_mu]
   [rk4|euler] ay ticks count
@@ -976,6 +1072,9 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [shape ID polygon radius count (x y)...]...
   [density ID value]...
   [surface ID restitution static_mu dynamic_mu]...
+  [contact-material|wall-material ID belt_speed rolling_length one_way]...
+  [rule|wall-rule A B ignore|default]...
+  [rule|wall-rule A B surface restitution static_mu dynamic_mu]...
   [filter|wall-filter ID category mask group sensor]...
   [type ID dynamic|static|kinematic]...
   [gravity-scale ID scale]...
@@ -996,7 +1095,7 @@ integers, so `65536` means one unit.
 - Positions are centers of mass, positive Y points up and `ay` is gravity.
   Velocities are per second. Half-sizes and total body mass must be positive.
   Colliding solids can start touching. Their interiors must be disjoint.
-  Siblings, sensors, filtered pairs, pairs excluded by a joint and pairs
+  Siblings, sensors, filtered or ignored pairs, pairs excluded by a joint and pairs
   with no dynamic participant may overlap.
 - Angles increase counterclockwise in radians. A quarter turn is `102944`
   and angles wrap at `411775`. Angular velocity `omega` is in radians per second.
@@ -1034,6 +1133,9 @@ in input order before integration.
 | `at T friction ID static_mu dynamic_mu` | Set the body's friction coefficients |
 | `at T solid-friction ID static_mu dynamic_mu` | Set the wall's friction coefficients |
 | `at T surface ID restitution static_mu dynamic_mu` | Override one collider's surface |
+| `at T contact-material ID speed length one_way` | Change the collider's belt speed, rolling resistance and platform flag |
+| `at T wall-material ID speed length one_way` | Change a wall's contact material |
+| `at T rule A B ...` or `at T wall-rule A W ...` | Apply or clear a [pre-solve rule](#pre-solve-rules) |
 | `at T filter ID category mask group sensor` | Replace one collider's collision filter |
 | `at T wall-filter ID category mask group sensor` | Replace a wall's collision filter |
 | `at T lock ID bits` | Replace the body's [axis locks](#lock-individual-axes) |
@@ -1102,6 +1204,8 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `V` | tick, polygon collider ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
 | `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
+| `IM` | with `--events`, tick, collider A, collider B, wall flag, point x and y, normal x and y, approach speed (Q16.16), normal impulse (Q32.32) |
+| `RM` | with `--stats` and a nonzero belt speed or rolling length, tick, A, B, wall flag, combined belt speed, rolling length, signed angular impulse on A (48 fractional bits) |
 | `S` | with `--events`, tick, A, B, B is a wall (0/1) for each current sensor pair |
 | `Y` | with `--events`, tick and unresolved sensor sweep count, omitted when zero |
 | `P` | tick, collider A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |

@@ -17,9 +17,11 @@ JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 BODY_TYPES = ("dynamic", "static", "kinematic")
+CONTACT_EDITS = {"contact-material", "wall-material", "rule", "wall-rule"}
 FIELDS = {"W": 1, "B": 8, "BM": 5, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
-          "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
+          "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1,
+          "IM": 9, "RM": 6}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
                   "add-solid", "add-trigger", "add-chain", "remove-chain"}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
@@ -50,7 +52,12 @@ def scene(args, piece_counts=None):
         head = take()
     substeps, iterations = None, 8
     friction = [0, 0]
+    impact_threshold = 65536
     if mode == "rigid":
+        if head == "--impact-threshold":
+            impact_threshold, head = int(take()), take()
+            if impact_threshold < 0:
+                raise ValueError("negative impact threshold")
         if head == "--substeps":
             substeps, head = int(take()), take()
             if not 1 <= substeps <= 32:
@@ -82,6 +89,7 @@ def scene(args, piece_counts=None):
     motion = [[0, 65536, 0, 0] for _ in bodies]
     parts = [[i, 0, 0, 0, *b[4:7]] for i, b in enumerate(bodies)]
     surfaces = [None] * count
+    materials, wall_materials, rules = [None] * count, [], []
     filters, wall_filters = [DEFAULT_FILTER] * count, []
     joints, locks = [], [0] * count
     body_birth = [0] * count
@@ -97,6 +105,7 @@ def scene(args, piece_counts=None):
         wall_end.append(ticks + 1)
         wall_filters.append((1, 4294967295, 0, int(sensor)))
         edges.append(edge)
+        wall_materials.append(None)
 
     def add_chain(tick):
         style, n = take(), int(take())
@@ -123,6 +132,7 @@ def scene(args, piece_counts=None):
         shapes.append(kind)
         filters.append((1, 4294967295, 0, int(sensor)))
         surfaces.append(None)
+        materials.append(None)
         part_birth.append(tick)
         part_end.append(ticks + 1)
 
@@ -140,11 +150,48 @@ def scene(args, piece_counts=None):
                 add_part([owner, 0, 0, 0, 1, 1, 0], "polygon", 0)
                 filters[-1] = filters[owner]
                 surfaces[-1] = surfaces[owner]
+                materials[-1] = materials[owner]
+
+    def contact_edit(action, tick):
+        if mode != "rigid" or queries or (not tick and events):
+            raise ValueError("place contact settings in rigid scenes before queries")
+        wall = action.startswith("wall-")
+        target = wall_materials if wall else materials
+        deferred = tick and outlines and piece_counts is None
+        if action.endswith("rule"):
+            a, b = numbers(2)
+            kind = take()
+            if kind not in ("ignore", "default", "surface"):
+                raise ValueError("unknown pre-solve rule")
+            if not deferred and (not 0 <= a < len(parts) or not 0 <= b < len(target)
+                                 or (not wall and parts[a][0] == parts[b][0])):
+                raise ValueError("invalid rule pair")
+            values = [a, b, kind]
+            if kind == "surface":
+                bounce, static, dynamic = numbers(3)
+                if not 0 <= bounce <= 65536 or not 0 <= dynamic <= static:
+                    raise ValueError("invalid rule surface")
+                values.extend((bounce, static, dynamic))
+            if not tick:
+                rules.append([action, *values])
+        else:
+            slot, speed, length, one_way = numbers(4)
+            if length < 0 or one_way not in (0, 1) or (not deferred and not 0 <= slot < len(target)):
+                raise ValueError("invalid contact material")
+            if one_way and not deferred and (edges[slot] if wall else shapes[slot] != "box"):
+                raise ValueError("one-way platforms require a box or rectangular wall")
+            values = [slot, speed, length, one_way]
+            if not tick:
+                target[slot] = values[1:]
+        if tick:
+            events.append([tick, action, *values])
 
     for token in tokens:
         if token in ("at", "query"):
             expand()
-        if token in ("type", "gravity-scale", "damping"):
+        if token in CONTACT_EDITS:
+            contact_edit(token, 0)
+        elif token in ("type", "gravity-scale", "damping"):
             owner = int(take())
             if mode != "rigid" or events or queries or not 0 <= owner < count:
                 raise ValueError("place body settings before edits and queries in rigid scenes")
@@ -243,6 +290,9 @@ def scene(args, piece_counts=None):
                 raise ValueError("schedule edits in tick order before queries")
             if action in GEOMETRY_EDITS and mode != "rigid":
                 raise ValueError("runtime geometry edits require rigid mode")
+            if action in CONTACT_EDITS:
+                contact_edit(action, tick)
+                continue
             if action in ("type", "gravity-scale", "velocity", "target", "force", "force-at", "damping"):
                 if mode != "rigid":
                     raise ValueError("body motion commands require rigid mode")
@@ -335,6 +385,7 @@ def scene(args, piece_counts=None):
                 initialCount=count, bodyBirth=body_birth, primary=primary, edges=edges,
                 wallBirth=wall_birth, wallEnd=wall_end, partBirth=part_birth, partEnd=part_end,
                 parts=parts, surfaces=surfaces, friction=friction,
+                materials=materials, wallMaterials=wall_materials, rules=rules, impactThreshold=impact_threshold,
                 filters=filters, wallFilters=wall_filters, joints=joints, locks=locks,
                 substeps=substeps, iterations=iterations)
 
@@ -370,7 +421,7 @@ def frames(stream, meta):
                 raise ValueError("outline pieces disagree with the scene")
             meta = scene(meta["outlineArgs"], counts)
             # Only these fields depend on the number of generated slots.
-            keys = ("parts", "partBirth", "partEnd", "filters", "surfaces", "primary",
+            keys = ("parts", "partBirth", "partEnd", "filters", "surfaces", "materials", "primary",
                     "shapes", "events", "generated")
             frame["resolved"] = {key: meta[key] for key in keys}
             edits.update(t for t, action, slot, *_ in meta["events"]
@@ -433,6 +484,10 @@ def frames(stream, meta):
                 raise ValueError("incomplete polygon vertices")
         elif any(frame[k] for k in ("G", "V", "I", "N", "M", "X")):
             raise ValueError("unexpected geometry outside an edit frame")
+        for a, b, wall, *_ in frame["IM"] + frame["RM"]:
+            targets = meta["walls"] if wall else meta["parts"]
+            if wall not in (0, 1) or not 0 <= a < len(meta["parts"]) or not 0 <= b < len(targets):
+                raise ValueError(f"unknown material pair at tick {tick}")
         for row in frame["H"] + frame["O"]:
             targets = meta["walls"] if row[1] else meta["parts"]
             if not 0 <= row[2] < len(targets):
@@ -455,6 +510,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "BM": [], "R": [], "P": [], "J": [],
+                     "IM": [], "RM": [],
                      "N": [], "M": [], "I": [], "X": [], "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
@@ -473,6 +529,11 @@ def frames(stream, meta):
             distance = meta["queries"][values[0]][1] == "distance"
             if (tag == "U" and distance and values[1] != 1) or (tag != "U" and (tag == "A") != distance):
                 raise ValueError(f"inconsistent distance query on line {line}")
+        if tag in ("IM", "RM"):
+            if tag == "IM" and (not meta["report"] or values[-2] <= meta["impactThreshold"] or values[-1] <= 0):
+                raise ValueError(f"invalid impact on line {line}")
+            if tag == "RM" and values[-2] < 0:
+                raise ValueError(f"invalid rolling resistance on line {line}")
         if tag in ("D", "Q"):
             frame[tag] = values
         elif tag == "Y":
@@ -483,7 +544,7 @@ def frames(stream, meta):
             frame["limited"] = True
         else:
             # Preserve integer precision for large impulses and inertia in JS.
-            if tag in ("P", "R", "C"):
+            if tag in ("P", "R", "C", "IM", "RM"):
                 values[-1] = str(values[-1])
             elif tag == "T":
                 values[-2] = str(values[-2])

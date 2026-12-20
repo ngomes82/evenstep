@@ -19,6 +19,7 @@ pub struct Event {
     pub y: i32,
     pub offset: (i32, i32),
     pub filter: Option<CollisionFilter>,
+    pub rule: Option<(usize, evenstep::PreSolve)>,
     pub values: Vec<i32>,
     pub points: Vec<(i32, i32)>,
 }
@@ -33,6 +34,13 @@ fn geometry_edit(event: &Event) -> bool {
 fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()> {
     let action = event.action.as_str();
     let id = event.id;
+    if let Some(rule) = event.rule.as_ref() {
+        return world.set_pre_solve(id, action == "wall-rule", rule.0, rule.1.duplicate());
+    }
+    if action == "contact-material" || action == "wall-material" {
+        return world.set_contact_material(action == "wall-material", id,
+            evenstep::ContactMaterial::new(event.x, event.y, event.offset.0 == 1)?);
+    }
     if action == "remove-collider" { return world.remove_collider(id); }
     if action == "remove-sensor" { return world.remove_sensor(id); }
     if action == "remove-chain" { return world.remove_chain(id); }
@@ -250,6 +258,11 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
             let begin = if event.begin { 1u32 } else { 0u32 };
             println!("E,{},{},{},{},{},{}", tick, p.collider_a, p.collider_b, wall, sensor, begin);
         }
+        for hit in world.impact_events().iter() {
+            let wall = if hit.wall { 1u32 } else { 0u32 };
+            println!("IM,{},{},{},{},{},{},{},{},{},{}", tick, hit.collider_a, hit.collider_b, wall,
+                     hit.point.0, hit.point.1, hit.normal.0, hit.normal.1, hit.speed, hit.impulse);
+        }
         for pair in world.contact_pairs().iter() {
             if pair.sensor {
                 let wall = if pair.wall { 1u32 } else { 0u32 };
@@ -271,6 +284,10 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
                          m.direction.0, m.direction.1, c.impulse2);
             }
             if stats {
+                if c.belt_speed != 0 || c.rolling_resistance != 0 {
+                    println!("RM,{},{},{},{},{},{},{}", tick, c.collider_a, c.collider_b, wall,
+                             c.belt_speed, c.rolling_resistance, c.rolling_impulse);
+                }
                 let (static_mu, dynamic_mu) = c.friction.coefficients();
                 if static_mu > 0 {
                     let sliding = if c.sliding { 1u32 } else { 0u32 };

@@ -5,6 +5,7 @@ use crate::broad_phase::{Bounds, BroadPhase, Index, expand, union};
 use crate::collision::{Aabb, Body};
 use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
+use crate::material;
 use crate::obb::{self, Rect};
 use crate::polygon::Polygon;
 use crate::terrain::Edge;
@@ -310,7 +311,7 @@ fn outside(start: i128, delta: i128, reach: i128) -> bool {
 // Try the cheap fixed-axis bounds first. When a face turns under a
 // sliding contact, a moving axis can certify much longer intervals.
 fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
-          limits: &CcdLimits, stats: &mut CcdStats) {
+          limits: &CcdLimits, stats: &mut CcdStats, sides: (bool, bool)) {
     if best.time == 0 { return; }
     stats.pairs = stats.pairs.saturating_add(1);
     let p = a.pose(0);
@@ -335,6 +336,24 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     }
     let mut a0 = a.shape(0);
     let mut b0 = b.shape(0);
+    let mut from = 0i64;
+    if !material::front(&a0, &b0, sides) {
+        // A jump can clear the entire deck and land again in the same
+        // flight. With fixed orientations the signed support gap is a
+        // quadratic. Start the landing search at its interior maximum.
+        if a.delta.2 != 0 || b.delta.2 != 0 || a.curve.2 != 0 || b.curve.2 != 0 { return; }
+        let axis = if sides.0 { obb::reverse(a0.v) } else { b0.v };
+        let bend = obb::neg(obb::dot(curve, axis)).saturating_mul(4);
+        if bend <= 0 { return; }
+        let rise = obb::dot((dx, dy), axis).saturating_add(bend);
+        let peak = rise.saturating_mul(best.time as i128)
+            .checked_div(bend.saturating_mul(2)).expect("positive curvature");
+        if peak <= 0 || peak >= best.time as i128 { return; }
+        from = peak as i64;
+        a.resample(from, &mut a0);
+        b.resample(from, &mut b0);
+        if !material::front(&a0, &b0, sides) { return; }
+    }
     if let Some(edge) = b.edge.as_ref() {
         if !edge.front(a0.center) { return; }
     }
@@ -356,10 +375,9 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         limit.saturating_add(uncertainty).saturating_add(12)
     } else { limit };
     let mut pending = Vec::new();
-    pending.push((0i64, best.time));
+    pending.push((from, best.time));
     let mut a1 = a.shape(best.time);
     let mut b1 = b.shape(best.time);
-    let mut from = 0i64;
     let mut to = best.time;
     let mut budget = limits.intervals;
     while let Some((lo, hi)) = pending.pop() {
@@ -427,6 +445,7 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
             if let Some(edge) = b.edge.as_ref() {
                 if !edge.accepts(a1.center, m) { return; }
             }
+            if !material::facing(&a1, &b1, sides, m) || !material::front(&a1, &b1, sides) { return; }
             let entering = initial > UNIT / 2 && right < left && right <= UNIT / 2;
             if (right <= contact_limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
                 // Filter confirmed hits only. An unresolved interval still
@@ -458,8 +477,9 @@ fn physical(colliders: &Colliders, sensors: &mut Vec<ContactPair>,
     if !wall && colliders.excluded(a, b) { return false; }
     let peer = colliders.filter(wall, b);
     if !owner.allows(peer) { return false; }
-    if !owner.sensor && !peer.sensor { return true; }
-    sensors.push(ContactPair::new(colliders, a, b, wall, true));
+    let sensor = owner.sensor || peer.sensor;
+    if !sensor && !colliders.ignored(a, wall, b) { return true; }
+    sensors.push(ContactPair::new(colliders, a, b, wall, sensor));
     false
 }
 
@@ -471,7 +491,7 @@ fn observe(a: &Path, b: &Path, pair: &ContactPair, span: i64,
         || obb::separation(&a.shape(span), &b.shape(span)).0 <= UNIT / 2 { return; }
     let mut result = Sweep { time: span, events: Vec::new() };
     let mut work = CcdStats::empty();
-    search(a, b, (pair.a, pair.b), &mut result, limits, &mut work);
+    search(a, b, (pair.a, pair.b), &mut result, limits, &mut work, (false, false));
     for event in result.events.iter() {
         if event.kind == IMPACT { tracker.crossing(pair); }
         else { stats.sensor_limits = stats.sensor_limits.saturating_add(1); }
@@ -509,7 +529,8 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
                 }
                 if !physical(colliders, &mut sensors, id, true, *b) || !state.dynamic() { continue; }
                 let wall = solids.get(*b).expect("wall");
-                search(a, &Path::wall(wall, duration, colliders.edge(*b)), (owner, owner), &mut best, limits, stats);
+                search(a, &Path::wall(wall, duration, colliders.edge(*b)), (owner, owner), &mut best,
+                       limits, stats, colliders.sides(id, true, *b));
             }
         }
         for peer in index.query(false, area, id).iter() {
@@ -518,7 +539,8 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
                 if !physical(colliders, &mut sensors, id, false, *peer) { continue; }
                 if !state.dynamic() && !other.dynamic() { continue; }
                 let b = paths.get(*peer).expect("peer path");
-                search(a, b, (owner, colliders.owner(*peer)), &mut best, limits, stats);
+                search(a, b, (owner, colliders.owner(*peer)), &mut best, limits, stats,
+                       colliders.sides(id, false, *peer));
             }
         }
     }

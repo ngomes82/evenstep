@@ -433,6 +433,46 @@ export class Viewport {
     ctx.globalAlpha = 1;
   }
 
+  surface(x, y, angle, width, material) {
+    const [speed, length, oneWay] = material;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.translate(this.X(x), this.Y(y));
+    ctx.rotate(-angle);
+    const half = width * this.scale / 2;
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = oneWay ? '#75f1cd' : speed ? '#ffcb71' : '#bc9cff';
+    if (speed || oneWay || length) line(ctx, -half, 0, half, 0);
+    const count = clamp(Math.floor(half / 20), 1, 48);
+    for (let i = 0; i < count; i++) {
+      const u = half * ((2 * i + 1) / count - 1);
+      if (oneWay) arrow(ctx, u, -3, 0, -11, '#75f1cd');
+      if (speed) arrow(ctx, u - Math.sign(speed) * 8, 6, Math.sign(speed) * 16, 0, '#ffcb71');
+    }
+    ctx.restore();
+  }
+
+  impacts(frame, history) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.strokeStyle = '#ffca74';
+    ctx.lineWidth = 2;
+    for (let age = 0; age < 10; age++) {
+      const recent = age ? history.get(frame.tick - age) : frame;
+      if (!recent?.IM.length) continue;
+      ctx.globalAlpha = 1 - age / 10;
+      for (const [, , , x, y, nx, ny, speed] of recent.IM) {
+        const u = this.X(x / ONE), v = this.Y(y / ONE);
+        const r = 5 + age * 1.7 + Math.min(12, speed / ONE);
+        ctx.beginPath();
+        ctx.arc(u, v, r, 0, TAU);
+        ctx.stroke();
+        arrow(ctx, u, v, r * nx / ONE, -r * ny / ONE, '#ffca74');
+      }
+    }
+    ctx.restore();
+  }
+
   contacts(frame) {
     const ctx = this.ctx;
     const mark = (x, y, nx, ny) => {
@@ -646,6 +686,9 @@ export class Viewport {
       const sensor = frame.wallFilters[id][3];
       if (this.meta.edges[id]) this.segment(id, sensor, walls.has(id), false);
       else this.wall(r, sensor, walls.has(id));
+      if (on('materials') && frame.wallMaterials[id] && !sensor && !this.meta.edges[id]) {
+        this.surface((r[0] + r[2]) / (2 * ONE), r[3] / ONE, 0, (r[2] - r[0]) / ONE, frame.wallMaterials[id]);
+      }
     });
     if (on('trail')) this.trail(frame, history, selected);
     const marked = new Set();
@@ -665,9 +708,14 @@ export class Viewport {
       const whole = part.poly?.seams != null && !on('pieces');
       const highlight = whole ? part.owner === selected : part.id === selectedCollider;
       this.body(part, highlight, marked.has(part.id), bodies.has(part.id));
+      if (on('materials') && part.material && !part.filter[3] && part.shape === 'box') {
+        this.surface(part.x - part.h * Math.sin(part.a), part.y + part.h * Math.cos(part.a),
+                     part.a, part.w * 2, part.material);
+      }
     }
     for (const body of frame.bodies) this.motion(body);
     if (on('normals') || on('features')) this.contacts(frame);
+    if (on('hitRings')) this.impacts(frame, history);
     if (on('joints')) {
       for (const j of frame.joints) this.joint(j, frame, j.id === selectedJoint);
     }

@@ -1,0 +1,101 @@
+//! Extra surface properties and deterministic per-pair contact rules.
+
+use crate::friction::Friction;
+use crate::obb::{self, Rect};
+use crate::rotation::UNIT;
+
+/// Belt speed along the clockwise tangent of the outward normal, rolling
+/// resistance length (both Q16.16), and an optional local +Y platform face.
+#[derive(Drop)]
+pub struct ContactMaterial {
+    pub(crate) speed: i32,
+    pub(crate) rolling: i32,
+    pub(crate) one_way: bool,
+}
+
+impl ContactMaterial {
+    pub fn new(speed: i32, rolling: i32, one_way: bool) -> Option<Self> {
+        if rolling < 0 { return None; }
+        Some(Self { speed, rolling, one_way })
+    }
+
+    pub fn standard() -> Self { Self { speed: 0, rolling: 0, one_way: false } }
+
+    pub fn belt_speed(&self) -> i32 { self.speed }
+    pub fn rolling_resistance(&self) -> i32 { self.rolling }
+    pub fn one_way(&self) -> bool { self.one_way }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self { speed: self.speed, rolling: self.rolling, one_way: self.one_way }
+    }
+
+    pub(crate) fn same(&self, b: &Self) -> bool {
+        self.speed == b.speed && self.rolling == b.rolling && self.one_way == b.one_way
+    }
+}
+
+/// Persistent, symmetric collider-pair rule. Sensors and collision masks
+/// take precedence. The default uses ordinary material mixing.
+#[derive(Drop)]
+pub struct PreSolve {
+    pub(crate) enabled: bool,
+    pub(crate) surface: Option<(i32, Friction)>,
+}
+
+impl PreSolve {
+    pub fn standard() -> Self { Self { enabled: true, surface: None } }
+    pub fn ignore() -> Self { Self { enabled: false, surface: None } }
+
+    pub fn surface(restitution: i32, friction: Friction) -> Option<Self> {
+        if restitution < 0 || restitution > 65536 { return None; }
+        Some(Self { enabled: true, surface: Some((restitution, friction)) })
+    }
+
+    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn material(&self) -> Option<&(i32, Friction)> { self.surface.as_ref() }
+
+    pub fn duplicate(&self) -> Self {
+        let surface = if let Some(s) = self.surface.as_ref() {
+            Some((s.0, s.1.duplicate()))
+        } else { None };
+        Self { enabled: self.enabled, surface }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        if self.enabled != other.enabled { return false; }
+        if let Some(s) = self.material() {
+            if let Some(t) = other.material() { return s.0 == t.0 && s.1.same(&t.1); }
+            return false;
+        }
+        other.surface.is_none()
+    }
+}
+
+/// One accepted, loaded manifold. The point is the fastest closing point.
+/// The normal points toward A. Impulse sums both points in Q32.32.
+#[derive(Drop)]
+pub struct ImpactEvent {
+    pub a: usize,
+    pub b: usize,
+    pub collider_a: usize,
+    pub collider_b: usize,
+    pub wall: bool,
+    pub point: (i128, i128),
+    pub normal: (i128, i128),
+    pub speed: i128,
+    pub impulse: i128,
+}
+
+// Use the rider's nearest support, not its center. The guard covers the
+// half-raw-unit contact band and the rounding of a public pose.
+pub(crate) fn front(a: &Rect, b: &Rect, sides: (bool, bool)) -> bool {
+    (!sides.0 || obb::gap(b, a, a.v) >= obb::neg(UNIT))
+        && (!sides.1 || obb::gap(a, b, b.v) >= obb::neg(UNIT))
+}
+
+// Accept the upper normal cone (45 degrees either side of local +Y).
+// The caller supplies the same Q30 SAT axis for sweeps and discrete poses.
+pub(crate) fn facing(a: &Rect, b: &Rect, sides: (bool, bool), n: (i128, i128)) -> bool {
+    (!sides.0 || obb::dot(a.v, n) <= -759250125)
+        && (!sides.1 || obb::dot(b.v, n) >= 759250125)
+}

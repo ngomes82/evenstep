@@ -17,10 +17,12 @@ def box(x=0, y=0, vx=0, vy=0, w=ONE, h=ONE, mass=ONE, e=0, angle=0, omega=0):
 
 def replay_command(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4",
                    final=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
-                   colliders=(), report=False, substeps=None, iterations=None):
+                   colliders=(), report=False, substeps=None, iterations=None, impact_threshold=None):
     args = ["--stats"] if stats else []
     if report:
         args.append("--events")
+    if impact_threshold is not None:
+        args.extend(("--impact-threshold", impact_threshold))
     if substeps is not None:
         args.extend(("--substeps", substeps))
     if iterations is not None:
@@ -58,17 +60,19 @@ def physical_rows(raw):
 
 def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", final=False,
            invalid=False, stats=False, limits=None, friction=None, broad_phase=None, queries=(),
-           colliders=(), report=False, substeps=None, iterations=None):
+           colliders=(), report=False, substeps=None, iterations=None, impact_threshold=None):
     command = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                              method=method, final=final, stats=stats, limits=limits,
                              friction=friction, broad_phase=broad_phase, queries=queries,
-                             colliders=colliders, report=report, substeps=substeps, iterations=iterations)
+                             colliders=colliders, report=report, substeps=substeps, iterations=iterations,
+                             impact_threshold=impact_threshold)
     reference = None
     if broad_phase is None:
         reference = replay_command(launcher, ticks, bodies, *events, gravity=gravity, wall=wall,
                                    method=method, final=final, stats=stats, limits=limits,
                                    friction=friction, broad_phase="exhaustive", queries=queries,
-                                   colliders=colliders, report=report, substeps=substeps, iterations=iterations)
+                                   colliders=colliders, report=report, substeps=substeps, iterations=iterations,
+                                   impact_threshold=impact_threshold)
     if invalid:
         for cmd in (command, reference):
             if cmd is not None:
@@ -118,6 +122,10 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick].setdefault(tag, {})[row[0]] = row[1] if tag == "M" else row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
+        elif tag in ("IM", "RM"):
+            assert len(row) == (9 if tag == "IM" else 6), line
+            assert tag != "IM" or (report and row[-2] > 0 and row[-1] > 0), line
+            frames[tick].setdefault(tag, []).append(row)
         elif tag in ("G", "I"):
             assert len(row) == (7 if tag == "G" else 8) and row[0] not in frames[tick].get(tag, {}), line
             frames[tick].setdefault(tag, {})[row[0]] = row[1:]

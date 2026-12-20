@@ -17,6 +17,30 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_contact_materials(self):
+        for name in ("conveyor-transfer", "impact-gallery", "jump-through", "rolling-race"):
+            with self.subTest(name=name):
+                meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
+                self.assertTrue(meta["report"])
+                self.assertEqual(len(meta["materials"]), len(meta["parts"]))
+                self.assertEqual(len(meta["wallMaterials"]), len(meta["walls"]))
+        args = (f"rigid --stats --events --impact-threshold 2 0 1 1 {BOX} 0 0 "
+                "-100000 -10000 100000 0 wall-material 0 60 10 1 "
+                "wall-rule 0 0 surface 0 20 15 at 1 wall-rule 0 0 default")
+        meta = scene(args.split())
+        self.assertEqual(meta["wallMaterials"], [[60, 10, 1]])
+        self.assertEqual(meta["rules"], [["wall-rule", 0, 0, "surface", 0, 20, 15]])
+        self.assertEqual(meta["events"], [[1, "wall-rule", 0, 0, "default"]])
+        step = BODY.replace("B,0,", "B,1,") + ROTATION.replace("R,0,", "R,1,")
+        stream = ("W,0,0\n" + BODY + ROTATION + "W,1,1\n" + step +
+                  "IM,1,0,0,1,0,0,0,65536,3,9223372036854775809\n"
+                  "RM,1,0,0,1,60,10,-9223372036854775809\n")
+        _, last = frames(io.StringIO(stream), meta)
+        self.assertEqual(last["IM"][0][-1], "9223372036854775809")
+        self.assertEqual(last["RM"][0][-1], "-9223372036854775809")
+        with self.assertRaisesRegex(ValueError, "invalid impact"):
+            list(frames(io.StringIO(stream.replace("65536,3,", "65536,2,")), meta))
+
     def test_body_motion(self):
         for name, kind in (("moving-platforms", 2), ("gravity-lab", 0),
                            ("force-lab", 0), ("kinematic-paddle", 2), ("body-switch", 1)):

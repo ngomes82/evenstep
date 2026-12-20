@@ -139,6 +139,7 @@ fn run() -> Option<()> {
     let mut euler = false;
     let mut stats = false;
     let mut report_events = false;
+    let mut impact_threshold = 65536i32;
     let mut substeps = 0u32;
     let mut settings = evenstep::Settings::standard();
     let mut exhaustive = false;
@@ -152,6 +153,10 @@ fn run() -> Option<()> {
         }
         if persistent && setting.as_str() == "--events" {
             report_events = true;
+            setting = args.next()?;
+        }
+        if rigid && setting.as_str() == "--impact-threshold" {
+            impact_threshold = args.next()?.parse::<i32>().ok()?;
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--substeps" {
@@ -421,16 +426,55 @@ fn run() -> Option<()> {
             }
             continue;
         }
-        if persistent && left.as_str() == "at" {
-            let tick = args.next()?.parse::<u32>().ok()?;
-            if tick == 0 || tick > ticks || tick < last_tick {
-                return None;
-            }
+        let initial_contact = rigid && last_tick == 0 && (left.as_str() == "contact-material"
+            || left.as_str() == "wall-material" || left.as_str() == "rule" || left.as_str() == "wall-rule");
+        if persistent && (left.as_str() == "at" || initial_contact) {
+            let tick = if initial_contact { 0 } else { args.next()?.parse::<u32>().ok()? };
+            if (!initial_contact && tick == 0) || tick > ticks || tick < last_tick { return None; }
             last_tick = tick;
-            let action = args.next()?;
+            let action = if initial_contact { left } else { args.next()? };
             let mut motion_kind = evenstep::body_motion::DYNAMIC;
             let mut values = Vec::new();
             let mut points = Vec::new();
+            if rigid && (action.as_str() == "contact-material" || action.as_str() == "wall-material") {
+                let id = args.next()?.parse::<usize>().ok()?;
+                let x = args.next()?.parse::<i32>().ok()?;
+                let y = args.next()?.parse::<i32>().ok()?;
+                let flag = args.next()?.parse::<i32>().ok()?;
+                if flag != 0 && flag != 1 { return None; }
+                if initial_contact {
+                    colliders.set_contact_material(action.as_str() == "wall-material", id,
+                        evenstep::ContactMaterial::new(x, y, flag == 1)?)?;
+                } else {
+                    events.push(scene_replay::Event {
+                        tick, action, id, motion_kind, x, y, values, points,
+                        offset: (flag, 0), filter: None, rule: None,
+                    });
+                }
+                continue;
+            }
+            if rigid && (action.as_str() == "rule" || action.as_str() == "wall-rule") {
+                let id = args.next()?.parse::<usize>().ok()?;
+                let peer = args.next()?.parse::<usize>().ok()?;
+                let mode = args.next()?;
+                let rule = if mode.as_str() == "ignore" { evenstep::PreSolve::ignore() }
+                    else if mode.as_str() == "default" { evenstep::PreSolve::standard() }
+                    else if mode.as_str() == "surface" {
+                        let e = args.next()?.parse::<i32>().ok()?;
+                        let s = args.next()?.parse::<i32>().ok()?;
+                        let d = args.next()?.parse::<i32>().ok()?;
+                        evenstep::PreSolve::surface(e, evenstep::Friction::new(s, d)?)?
+                    } else { return None; };
+                if initial_contact {
+                    colliders.set_pre_solve(id, action.as_str() == "wall-rule", peer, rule)?;
+                } else {
+                    events.push(scene_replay::Event {
+                        tick, action, id, motion_kind, x: 0, y: 0, values, points,
+                        offset: (0, 0), filter: None, rule: Some((peer, rule)),
+                    });
+                }
+                continue;
+            }
             if rigid && (action.as_str() == "spawn" || action.as_str() == "attach"
                 || action.as_str() == "sensor" || action.as_str() == "add-solid"
                 || action.as_str() == "add-trigger" || action.as_str() == "add-chain") {
@@ -472,7 +516,7 @@ fn run() -> Option<()> {
                 }
                 for _ in 0..fields { values.push(args.next()?.parse::<i32>().ok()?); }
                 events.push(scene_replay::Event {
-                    tick, action, id, motion_kind, x, y, values, points, offset: (0, 0), filter: None,
+                    tick, action, id, motion_kind, x, y, values, points, offset: (0, 0), filter: None, rule: None,
                 });
                 continue;
             }
@@ -480,7 +524,7 @@ fn run() -> Option<()> {
                 let id = args.next()?.parse::<usize>().ok()?;
                 let filter = parse_filter(args.next()?, args.next()?, args.next()?, args.next()?)?;
                 events.push(scene_replay::Event {
-                    tick, action, id, motion_kind, values, points, x: 0, y: 0, offset: (0, 0), filter: Some(filter),
+                    tick, action, id, motion_kind, values, points, x: 0, y: 0, offset: (0, 0), filter: Some(filter), rule: None,
                 });
                 continue;
             }
@@ -520,7 +564,7 @@ fn run() -> Option<()> {
             } else if action.as_str() == "kick" || action.as_str() == "servo" || action.as_str() == "force-at" {
                 (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
             } else { (0, 0) };
-            events.push(scene_replay::Event { tick, action, id, motion_kind, x, y, values, points, offset, filter: None });
+            events.push(scene_replay::Event { tick, action, id, motion_kind, x, y, values, points, offset, filter: None, rule: None });
             continue;
         }
         if last_tick != 0 {
@@ -540,6 +584,7 @@ fn run() -> Option<()> {
             )?;
             if substeps != 0 { scene.set_substeps(substeps)?; }
             scene.set_ccd_limits(limits)?;
+            scene.set_impact_threshold(impact_threshold)?;
             scene.set_all_friction(friction)?;
             return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
                                      euler, final_only, stats, report_events);
@@ -553,6 +598,7 @@ fn run() -> Option<()> {
         if rigid {
             if substeps != 0 { scene.set_substeps(substeps)?; }
             scene.set_ccd_limits(limits)?;
+            scene.set_impact_threshold(impact_threshold)?;
             scene.set_all_friction(friction)?;
         }
         return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
@@ -585,6 +631,8 @@ fn main() -> u8 {
         eprintln!("       at tick spawn [dynamic|static|kinematic] shape x y vx vy hx hy mass restitution angle omega | attach body shape x y angle hx hy mass | sensor body shape x y angle hx hy");
         eprintln!("       at tick remove-collider|remove-sensor id | add-solid|add-trigger left bottom right top");
         eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
+        eprintln!("       [--impact-threshold speed] before --substeps. [at tick] contact-material|wall-material id belt_speed rolling_length one_way");
+        eprintln!("       [at tick] rule|wall-rule collider peer ignore|default|surface restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
         eprintln!("       outline body [simplify tolerance] count (x y)...  Ordered simple boundary, 3..64 local points. Body mass applies to the whole outline.");
         eprintln!("       append [query tick [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");

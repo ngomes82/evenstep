@@ -4,6 +4,7 @@
 use crate::collision::{Aabb, Body};
 use crate::terrain::{Chain, Edge};
 use crate::friction::Friction;
+use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
 use crate::polygon::Polygon;
 use crate::outline::{self, Outline};
 use crate::rotation;
@@ -57,6 +58,8 @@ pub struct Collider {
     pub(crate) mass: i32,
     pub(crate) children: Vec<usize>,
     pub(crate) surface: Option<Friction>,
+    material: ContactMaterial,
+    rules: Vec<(bool, usize, PreSolve)>,
     pub(crate) bounce: Option<i32>,
     pub(crate) excluded: Vec<usize>,
 }
@@ -65,7 +68,7 @@ impl Collider {
     fn shape(kind: u8, polygon: Option<Polygon>) -> Self {
         Self { filter: CollisionFilter::standard(), kind, polygon, generated: false, density: None, excluded: Vec::new(),
                owner: 0, live: true, offset: (0, 0), angle: 0, size: (0, 0), mass: 0, children: Vec::new(),
-               surface: None, bounce: None }
+               surface: None, bounce: None, material: ContactMaterial::standard(), rules: Vec::new() }
     }
 
     pub fn rectangle() -> Self { Self::shape(0, None) }
@@ -82,6 +85,13 @@ impl Collider {
     pub fn initial_mass(&self) -> i32 { self.mass }
     pub fn friction(&self) -> Option<&Friction> { self.surface.as_ref() }
     pub fn restitution(&self) -> Option<i32> { self.bounce }
+    pub fn contact_material(&self) -> &ContactMaterial { &self.material }
+
+    pub fn set_contact_material(&mut self, material: ContactMaterial) -> Option<()> {
+        if material.one_way && self.kind != 0 { return None; }
+        self.material = material;
+        Some(())
+    }
 
     pub fn set_surface(&mut self, restitution: i32, friction: Friction) -> Option<()> {
         if restitution < 0 || restitution > 65536 { return None; }
@@ -118,6 +128,7 @@ impl Collider {
     }
 
     pub(crate) fn valid(&self, size: (i32, i32)) -> bool {
+        if self.material.one_way && self.kind != 0 { return false; }
         if let Some(p) = self.geometry() {
             let h = p.half_size();
             return h.0 == size.0 && h.1 == size.1;
@@ -132,6 +143,7 @@ impl Collider {
 pub struct Colliders {
     pub bodies: Vec<Collider>,
     pub walls: Vec<CollisionFilter>,
+    wall_materials: Vec<ContactMaterial>,
     parts: Vec<Collider>,
     outlines: Vec<(usize, Outline)>,
     // A retired primary still holds its body's membership and joint exclusions.
@@ -162,7 +174,7 @@ fn centroid(sum: i128, mass: i128) -> Option<i32> {
 impl Colliders {
     pub fn new(bodies: usize, walls: usize) -> Self {
         let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new(), outlines: Vec::new(),
-                                roots: Vec::new(), edges: Vec::new(), rigid: false };
+                                roots: Vec::new(), edges: Vec::new(), wall_materials: Vec::new(), rigid: false };
         for _ in 0..bodies { result.bodies.push(Collider::rectangle()); }
         for _ in 0..walls { result.walls.push(CollisionFilter::standard()); }
         result
@@ -206,8 +218,10 @@ impl Colliders {
                 previous = share;
                 piece.filter = root.filter.duplicate();
                 piece.bounce = root.bounce;
+                piece.material = root.material.duplicate();
                 if let Some(f) = root.surface.as_ref() { piece.surface = Some(f.duplicate()); }
                 if i == 0 {
+                    while let Some(rule) = root.rules.pop() { piece.rules.push(rule); }
                     b.mass = piece.mass;
                     b.half_size = piece.size;
                     *root = piece;
@@ -320,6 +334,66 @@ impl Colliders {
 
     pub(crate) fn fill_walls(&mut self) {
         while self.edges.len() < self.walls.len() { self.edges.push(None); }
+        while self.wall_materials.len() < self.walls.len() {
+            self.wall_materials.push(ContactMaterial::standard());
+        }
+    }
+
+    pub fn set_contact_material(&mut self, wall: bool, id: usize, material: ContactMaterial) -> Option<()> {
+        if !wall { return self.get_mut(id)?.set_contact_material(material); }
+        self.walls.get(id)?;
+        if material.one_way && self.edge(id).is_some() { return None; }
+        self.fill_walls();
+        *self.wall_materials.get_mut(id)? = material;
+        Some(())
+    }
+
+    pub(crate) fn material(&self, wall: bool, id: usize) -> &ContactMaterial {
+        if wall { self.wall_materials.get(id).expect("wall material") }
+        else { self.get(id).expect("collider").contact_material() }
+    }
+
+    pub(crate) fn sides(&self, a: usize, wall: bool, b: usize) -> (bool, bool) {
+        (self.material(false, a).one_way, self.material(wall, b).one_way)
+    }
+
+    // Store a body pair on the larger collider slot, matching broad-phase order.
+    pub fn pre_solve(&self, a: usize, wall: bool, b: usize) -> Option<&PreSolve> {
+        let (slot, peer) = if wall || a > b { (a, b) } else { (b, a) };
+        for item in self.get(slot)?.rules.iter() {
+            if item.0 == wall && item.1 == peer { return Some(&item.2); }
+        }
+        None
+    }
+
+    pub fn set_pre_solve(&mut self, a: usize, wall: bool, b: usize, rule: PreSolve) -> Option<()> {
+        self.get(a)?;
+        if wall { self.walls.get(b)?; }
+        else {
+            self.get(b)?;
+            let owner = if a < self.bodies.len() { a } else { self.owner(a) };
+            let peer = if b < self.bodies.len() { b } else { self.owner(b) };
+            if owner == peer { return None; }
+        }
+        let (slot, peer) = if wall || a > b { (a, b) } else { (b, a) };
+        let list = &mut self.get_mut(slot)?.rules;
+        let mut index = list.len();
+        for (i, item) in list.iter().enumerate() {
+            if item.0 == wall && item.1 == peer { index = i; break; }
+        }
+        if rule.enabled && rule.surface.is_none() {
+            if index < list.len() {
+                let last = list.pop()?;
+                if index < list.len() { *list.get_mut(index)? = last; }
+            }
+        } else if index < list.len() {
+            list.get_mut(index)?.2 = rule;
+        } else { list.push((wall, peer, rule)); }
+        Some(())
+    }
+
+    pub(crate) fn ignored(&self, a: usize, wall: bool, b: usize) -> bool {
+        if let Some(rule) = self.pre_solve(a, wall, b) { !rule.enabled } else { false }
     }
 
     /// Construct one static proxy and filter per segment, in vertex order.
@@ -332,6 +406,7 @@ impl Colliders {
             walls.push(edge.bounds());
             self.walls.push(filter.duplicate());
             self.edges.push(Some(edge));
+            self.wall_materials.push(ContactMaterial::standard());
         }
         Some(first)
     }
@@ -492,6 +567,7 @@ impl Colliders {
 
     pub(crate) fn blocks(&self, a: usize, wall: bool, b: usize) -> bool {
         (wall || !self.excluded(a, b)) && self.filter(false, a).blocks(self.filter(wall, b))
+            && !self.ignored(a, wall, b)
     }
 }
 
@@ -538,6 +614,8 @@ impl ContactPair {
 pub(crate) struct Tracker {
     pub pairs: Vec<ContactPair>,
     pub events: Vec<ContactEvent>,
+    pub impacts: Vec<ImpactEvent>,
+    pub impact_threshold: i32,
     // A part crossing from the back stays nonblocking until it clears
     // the segment completely, even if its center crosses on an earlier tick.
     pub passing: Vec<(usize, usize)>,
@@ -546,7 +624,8 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     pub(crate) fn new() -> Self {
-        Self { pairs: Vec::new(), events: Vec::new(), passing: Vec::new(), edited: false }
+        Self { pairs: Vec::new(), events: Vec::new(), impacts: Vec::new(), impact_threshold: 65536,
+               passing: Vec::new(), edited: false }
     }
 
     pub(crate) fn passes(&self, slot: usize, wall: usize) -> bool {
@@ -562,6 +641,7 @@ impl Tracker {
     }
 
     pub(crate) fn step(&mut self) {
+        self.impacts.clear();
         if !self.edited { self.events.clear(); }
         self.edited = false;
     }

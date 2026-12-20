@@ -33,6 +33,12 @@ pub struct Contact {
     pub impulse2: i128,
     /// Signed impulse on A along (normal.y, -normal.x), for the entire face.
     pub tangent_impulse: i128,
+    /// Relative tangent speed in Q16.16. The sum may exceed i32.
+    pub belt_speed: i128,
+    pub rolling_resistance: i32,
+    /// Signed angular impulse on A, in raw momentum times raw length.
+    pub rolling_impulse: i128,
+    pub(crate) solved_load: i128,
     pub sliding: bool,
     pub friction: Friction,
     pub manifold: Option<Manifold>,
@@ -48,6 +54,8 @@ impl Contact {
         self.impulse = 0;
         self.impulse2 = 0;
         self.tangent_impulse = 0;
+        self.rolling_impulse = 0;
+        self.solved_load = 0;
         self.sliding = false;
     }
 }
@@ -67,6 +75,7 @@ fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, body: &Body,
             a, b, collider_a: a, collider_b: b, restitution: 0,
             wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None,
             tangent_impulse: 0, sliding: false, friction: Friction::zero(),
+            belt_speed: 0, rolling_resistance: 0, rolling_impulse: 0, solved_load: 0,
         });
     }
 }
@@ -158,6 +167,9 @@ pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Conta
                     }
                 }
                 c.tangent_impulse = p.tangent_impulse;
+                c.rolling_impulse = p.rolling_impulse;
+                c.belt_speed = p.belt_speed;
+                c.rolling_resistance = p.rolling_resistance;
                 c.sliding = p.sliding;
                 c.friction = p.friction.duplicate();
                 pending = previous.next();

@@ -11,6 +11,7 @@ use crate::polygon::Polygon;
 use crate::rounded;
 use crate::dynamics::Control;
 use crate::friction::Friction;
+use crate::material;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
 type V = (i128, i128);
@@ -323,11 +324,17 @@ fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Coll
             if gap > UNIT / 2 || !edge.accepts(first.center, axis) { return; }
         }
     }
-    if owner.sensor || peer.sensor {
+    let sensor = owner.sensor || peer.sensor;
+    if sensor || colliders.ignored(a, wall, b) {
         if separation(first, other).0 <= UNIT / 2 {
-            pairs.push(ContactPair::new(colliders, a, b, wall, true));
+            pairs.push(ContactPair::new(colliders, a, b, wall, sensor));
         }
         return;
+    }
+    let sides = colliders.sides(a, wall, b);
+    if sides.0 || sides.1 {
+        if !material::front(first, other, sides)
+            || !material::facing(first, other, sides, separation(first, other).1) { return; }
     }
     if let Some(m) = manifold(first, other) {
         let pair = ContactPair::new(colliders, a, b, wall, false);
@@ -339,6 +346,7 @@ fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Coll
             a: pair.a, b: pair.b, collider_a: a, collider_b: b, restitution: 0,
             wall, vertical, normal, impulse: 0, impulse2: 0, manifold: Some(m),
             tangent_impulse: 0, sliding: false, friction: Friction::zero(),
+            belt_speed: 0, rolling_resistance: 0, rolling_impulse: 0, solved_load: 0,
         });
         pairs.push(pair);
     }

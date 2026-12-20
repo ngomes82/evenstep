@@ -1,0 +1,19 @@
+# Jump through two decks. C2 drops through C0 on command. C3 rides C1.
+rigid --stats --events --substeps 4 --friction 65536 52429 rk4 -655360 360 4
+-229376 0 0 0 163840 16384 65536 0 0 0
+229376 0 0 0 163840 16384 65536 0 0 0
+-229376 -163840 0 0 32768 32768 65536 0 0 0
+229376 -163840 0 0 32768 32768 65536 0 0 0
+-524288 -229376 524288 -196608
+type 0 static
+type 1 kinematic
+contact-material 0 0 0 1
+contact-material 1 0 0 1
+at 31 velocity 2 0 655360 0
+at 31 velocity 3 0 655360 0
+at 145 velocity 1 65536 0 0
+at 170 rule 2 0 ignore
+at 220 rule 2 0 default
+at 235 velocity 1 -65536 0 0
+at 245 velocity 2 0 655360 0
+at 325 velocity 1 0 0 0

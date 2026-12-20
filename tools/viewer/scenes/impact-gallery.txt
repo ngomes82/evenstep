@@ -1,0 +1,15 @@
+# One shared surface. Left sticks, center bounces, right passes to a lower shelf.
+rigid --stats --events --impact-threshold 98304 --substeps 4 rk4 -655360 360 3
+-262144 262144 0 0 32768 32768 65536 0 0 0
+0 262144 0 0 32768 32768 65536 0 0 0
+262144 262144 0 0 32768 32768 65536 0 0 0
+-458752 -24576 458752 0
+131072 -221184 458752 -196608
+shape 0 circle
+shape 1 circle
+shape 2 circle
+wall-rule 1 0 surface 58982 0 0
+wall-rule 2 0 ignore
+at 165 wall-rule 0 0 surface 49152 0 0
+at 166 velocity 0 0 524288 0
+at 240 wall-rule 1 0 default

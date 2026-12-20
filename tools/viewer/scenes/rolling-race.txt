@@ -1,0 +1,14 @@
+# Equal disks in pure rolling motion. From top to bottom the resistance
+# lengths are zero, 0.025 and 0.10. Each lane has the same dry friction.
+rigid --stats --events --substeps 4 --friction 65536 49152 rk4 -655360 240 3
+-393216 163840 262144 0 32768 32768 65536 0 0 -524288
+-393216 32768 262144 0 32768 32768 65536 0 0 -524288
+-393216 -98304 262144 0 32768 32768 65536 0 0 -524288
+-524288 114688 786432 131072
+-524288 -16384 786432 0
+-524288 -147456 786432 -131072
+shape 0 circle
+shape 1 circle
+shape 2 circle
+wall-material 1 0 1638 0
+wall-material 2 0 6554 0

@@ -1,8 +1,11 @@
 """Scratch reuse, replay identity and profile accounting. No latency thresholds."""
 
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from check_joints import DISK, PIN
 from check_polygons import polygon, rectangle
@@ -41,6 +44,16 @@ def checks(launcher):
     steps, _ = compare(launcher, "rigid", 0, 36, 1, *box())
     assert steps[-1]["active"] == steps[-1]["flights"] == steps[-1]["solves"] == 0
     assert steps[-1]["memory"] == steps[0]["memory"]
+    # Each flat support is visited once per solve, even after a cold
+    # rollback and with multiple substeps. Sleep is counted in public ticks.
+    stack = [v for i in range(8) for v in box(y=(2 * i + 1) * ONE)]
+    steps, result = compare(launcher, "rigid-final", "--substeps", 4,
+                            -642908, 32, 8, *stack, -4 * ONE, -ONE, 4 * ONE, 0)
+    assert result["idle_ticks"] == 2 and result["capacity_growth_ticks_after_first"] == 0, result
+    for step in steps[:30]:
+        assert step["flights"] == 4 and step["solves"] == 8, step
+        assert step["row_visits"] == step["contact_rows"] == 64, step
+        assert step["impacts"] == step["intervals"] == step["limited_bodies"] == 0, step
     # Repeated time-of-impact searches must not inherit a pending interval.
     steps, _ = compare(launcher, "rigid", 0, 4, 1, *box(vx=360 * ONE, e=ONE),
                        -4 * ONE, -2 * ONE, -3 * ONE, 2 * ONE,
@@ -61,6 +74,26 @@ def checks(launcher):
     assert steps[0]["contact_rows"] > 0
 
 
+def report_files(launcher):
+    # Exercise the same entry point used by both shell scripts. Keep the
+    # fixture report out of the user's directory of measured runs.
+    with TemporaryDirectory() as directory:
+        env = dict(os.environ, EVENSTEP_BENCH_DIR=directory)
+        cmd = [sys.executable, "-B", str(Path(__file__).with_name("bench_rigid.py")), launcher,
+               "--scene", "tower", "--samples", "1"]
+        output = subprocess.check_output(cmd, env=env, text=True)
+        report, = Path(directory).iterdir()
+        assert report.suffix == ".jsonl" and report.name in output, output
+        assert "[1/2] tower (tree)" in output and "[2/2] tower (exhaustive)" in output, output
+        assert "median_step_ns" not in output
+        rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+        assert [r["backend"] for r in rows] == ["tree", "exhaustive"], rows
+        for row in rows:
+            assert row["first_all_asleep"] == 30 and row["idle_ticks"] == 210, row
+            assert row["work"]["flights"] == 30 and not any(row["totals"].values()), row
+
+
 if __name__ == "__main__":
     checks(sys.argv[1])
-    print("Step profiles, scratch reuse, cold restores and unprofiled traces match.")
+    report_files(sys.argv[1])
+    print("Step profiles, scratch reuse, cold restores and benchmark reports match.")

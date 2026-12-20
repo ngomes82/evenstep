@@ -49,8 +49,8 @@ pub(crate) struct Flights {
     paths: Vec<Path>,
     carry: Vec<Pose>,
     flags: Vec<Flags>,
-    leaving: Vec<bool>,
-    friction: Vec<bool>,
+    incoming: Vec<(i128, i128)>,
+    timed: Vec<bool>,
     saved: Vec<SavedImpulse>,
     pub impacts: Vec<(usize, i128, bool)>,
 }
@@ -59,14 +59,14 @@ impl Flights {
     pub(crate) fn new() -> Self {
         Self {
             predictions: Vec::new(), paths: Vec::new(), carry: Vec::new(), flags: Vec::new(),
-            leaving: Vec::new(), friction: Vec::new(), saved: Vec::new(), impacts: Vec::new(),
+            incoming: Vec::new(), timed: Vec::new(), saved: Vec::new(), impacts: Vec::new(),
         }
     }
 
     pub(crate) fn bytes(&self) -> usize {
         bytes(&self.predictions).saturating_add(bytes(&self.paths)).saturating_add(bytes(&self.carry))
-            .saturating_add(bytes(&self.flags)).saturating_add(bytes(&self.leaving))
-            .saturating_add(bytes(&self.friction)).saturating_add(bytes(&self.saved))
+            .saturating_add(bytes(&self.flags)).saturating_add(bytes(&self.incoming))
+            .saturating_add(bytes(&self.timed)).saturating_add(bytes(&self.saved))
             .saturating_add(bytes(&self.impacts))
     }
 
@@ -76,6 +76,13 @@ impl Flights {
     pub(crate) fn restart(&mut self) {
         self.predictions.clear();
         self.paths.clear();
+    }
+
+    fn track_load(&mut self, count: usize, island: usize) {
+        if self.timed.is_empty() {
+            for _ in 0..count { self.timed.push(false); }
+        }
+        *self.timed.get_mut(island).expect("island") = true;
     }
 }
 
@@ -126,6 +133,11 @@ fn predict<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &[Con
         };
         if active && state.dynamic() && (!spin.jointed || warm) {
             p.accel = body_motion::acceleration(b, spin, gravity, duration);
+            // A remote impact can shorten even a frictionless support
+            // load. Constant-speed free motion needs no impulse journal.
+            if !free && !spin.jointed && (p.accel.0 != 0 || p.accel.1 != 0 || p.accel.2 != 0) {
+                flights.track_load(states.len(), state.island);
+            }
             p.x = integrator.integrate(origin.0, initial.0, p.accel.0, duration);
             p.y = integrator.integrate(origin.1, initial.1, p.accel.1, duration);
             p.turn = integrator.integrate(origin.2, initial.2, p.accel.2, duration);
@@ -156,8 +168,8 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     let flights = &mut work.flights;
     let warm = flights.paths.is_empty();
     flights.flags.clear();
-    flights.friction.clear();
-    flights.leaving.clear();
+    flights.timed.clear();
+    flights.incoming.clear();
     flights.impacts.clear();
     flights.saved.clear();
     if !contacts.is_empty() {
@@ -168,38 +180,37 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     for (i, c) in contacts.iter().enumerate() {
         flights.flags.get_mut(c.a).expect("owner").touching = true;
         if !c.wall { flights.flags.get_mut(c.b).expect("peer").touching = true; }
-        let (separating, steady, closing, second) = rigid_solver::motion(bodies, spins, c);
-        if closing > tracker.impact_threshold as i128 { flights.impacts.push((i, closing, second)); }
-        flights.leaving.push(separating);
+        let v = rigid_solver::motion(bodies, spins, c);
+        let separating = v.0 > 0 && v.1 > 0;
+        let steady = v.0 == 0 && v.1 == 0;
+        rigid_solver::candidate(&mut flights.impacts, i, v, tracker.impact_threshold);
+        flights.incoming.push(v);
         let owner = states.get(c.participant(states)).expect("owner");
         if !steady { flights.flags.get_mut(owner.island).expect("island").resting = false; }
         if (c.friction.static_mu > 0 || c.rolling_resistance > 0)
             && !separating && !owner.sleeping && !owner.frozen {
-            if flights.friction.is_empty() {
-                for _ in states.iter() { flights.friction.push(false); }
-            }
-            *flights.friction.get_mut(owner.island).expect("island") = true;
+            flights.track_load(states.len(), owner.island);
         }
     }
     predict(bodies, spins, states, flights, gravity, duration, integrator, warm);
-    let friction = &mut flights.friction;
+    let timed = &mut flights.timed;
     let saved = &mut flights.saved;
     // Jointed islands use a fixed substep kick and constant drift. Their
     // contact loads, springs and actuators share one budget per substep.
-    if !friction.is_empty() {
+    if !timed.is_empty() {
         for joint in joints.iter() {
             if joint.live {
                 let island = states.get(joint.participant(states)).expect("joint").island;
-                *friction.get_mut(island).expect("island") = false;
+                *timed.get_mut(island).expect("island") = false;
             }
         }
     }
     // The first solve predicts the entire remaining trajectory. Keep its
     // starting cache in case CCD chooses a shorter time for the actual load.
-    if !friction.is_empty() {
+    if !timed.is_empty() {
         for (index, c) in contacts.iter().enumerate() {
             let island = states.get(c.participant(states)).expect("owner").island;
-            if *friction.get(island).expect("island") {
+            if *timed.get(island).expect("island") {
                 saved.push(SavedImpulse {
                     index, normal: (c.impulse, c.impulse2),
                     tangent: c.tangent_impulse, rolling: c.rolling_impulse, sliding: c.sliding,
@@ -208,7 +219,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         }
     }
     rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
-                        Some(flights.leaving.as_slice()), None, joints, if warm { duration } else { 0 },
+                        Some(flights.incoming.as_slice()), None, joints, if warm { duration } else { 0 },
                         &mut work.solver, profile);
     for old in saved.iter() {
         let c = contacts.get(old.index).expect("contact");
@@ -267,8 +278,8 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
                              index, colliders, tracker, &mut work.ccd, shapes.as_mut_slice());
     let shortened = time < duration && !saved.is_empty();
     if shortened {
-        // Do not spend a full tick of friction each time another island
-        // hits something. Re-solve just these islands for the elapsed time.
+        // Restore the pre-flight cache and spend only the accepted
+        // interval's support and friction impulses.
         for old in saved.iter() {
             let c = contacts.get_mut(old.index).expect("contact");
             c.impulse = old.normal.0;
@@ -279,7 +290,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         }
         for (id, b) in bodies.iter_mut().enumerate() {
             let state = states.get(id).expect("state");
-            if !state.live || !state.dynamic() || !*friction.get(state.island).expect("island") { continue; }
+            if !state.live || !state.dynamic() || !*timed.get(state.island).expect("island") { continue; }
             let spin = spins.get_mut(id).expect("spin");
             let p = flights.predictions.get(id).expect("prediction");
             b.velocity.0 = integrator.integrate(p.origin.0, p.initial.0, p.accel.0, time).1;
@@ -288,7 +299,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             spin.locks.enforce(b, &mut spin.omega);
         }
         rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
-                            Some(flights.leaving.as_slice()), Some(friction.as_slice()), joints, 0,
+                            Some(flights.incoming.as_slice()), Some(timed.as_slice()), joints, 0,
                             &mut work.solver, profile);
     }
     rigid_solver::report(contacts, flights.impacts.as_slice(), &mut tracker.impacts);
@@ -302,7 +313,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         let spin = spins.get_mut(id).expect("spin");
         let p = flights.predictions.get(id).expect("prediction");
         if state.dynamic() && !spin.jointed && time < duration
-            && !(shortened && *friction.get(state.island).expect("island")) {
+            && !(shortened && *timed.get(state.island).expect("island")) {
             let t = path.elapsed.saturating_add(time);
             b.velocity.0 = incoming(integrator, p.origin.0, p.initial.0, p.accel.0, p.x.1, b.velocity.0, t);
             b.velocity.1 = incoming(integrator, p.origin.1, p.initial.1, p.accel.1, p.y.1, b.velocity.1, t);

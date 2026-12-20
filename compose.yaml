@@ -8,6 +8,8 @@ services:
 
   rattle:
     profiles: [compiler]
+    environment:
+      EVENSTEP_BENCH_DIR: /benchmarks
     image: "${RATTLE_IMAGE:-ghcr.io/ngomes82/rattle-toolchain@sha256:501c5389f850cc1356c63205587d2d76e04bedc8c134a5a1dbdc0458b72d5972}"
     platform: linux/amd64
     command: ["bash", "/tests/check-rattle.sh"]
@@ -15,6 +17,7 @@ services:
       - ./engine:/opt/rattle/rattle/evenstep:ro
       - ./tests:/tests:ro
       - ./tools:/tools:ro
+      - ./benchmarks:/benchmarks
       - bazel-cache:/home/ubuntu/.cache
 
 volumes:

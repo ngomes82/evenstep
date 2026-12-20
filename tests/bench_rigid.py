@@ -1,6 +1,7 @@
-"""Repeatable headless workloads. Emit JSON lines for comparing builds."""
+"""Repeatable headless workloads. Save a JSON Lines report for each run."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -97,7 +98,7 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
-    found = set()
+    jobs = []
     for case in scenes():
         name, _, bodies, _ = case
         if args.scene and name not in args.scene:
@@ -106,11 +107,26 @@ def main():
         for backend in backends:
             if args.backend and backend != args.backend:
                 continue
-            found.add(name)
-            print(json.dumps(measure(args.launcher, *case, backend, args.samples), sort_keys=True), flush=True)
-    missing = set(args.scene or ()) - found
+            jobs.append((case, backend))
+    missing = set(args.scene or ()) - {case[0] for case, _ in jobs}
     if missing:
         parser.error("unknown scene or unavailable backend for " + ", ".join(sorted(missing)))
+
+    directory = Path(os.environ.get("EVENSTEP_BENCH_DIR", Path(__file__).resolve().parents[1] / "benchmarks"))
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    report = directory / f"bench-{stamp}.jsonl"
+    partial = report.with_suffix(".jsonl.partial")
+    # Flush each completed workload to the bind mount. Only complete runs
+    # should match *.jsonl when collecting reports for comparison.
+    with partial.open("x", encoding="utf-8") as stream:
+        print(f"Writing {partial} ({args.samples} samples per workload)", flush=True)
+        for index, (case, backend) in enumerate(jobs, 1):
+            print(f"[{index}/{len(jobs)}] {case[0]} ({backend})", flush=True)
+            result = measure(args.launcher, *case, backend, args.samples)
+            print(json.dumps(result, sort_keys=True), file=stream, flush=True)
+    partial.rename(report)
+    print(f"Saved {report}", flush=True)
 
 
 if __name__ == "__main__":

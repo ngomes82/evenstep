@@ -109,7 +109,7 @@ pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
         active.push(index);
         apply(rows.as_mut_slice(), c, c.impulse);
     }
-    profile.solve(active.len(), 0, iterations);
+    profile.solve(active.len(), 0, iterations, 0);
     for _ in 0..iterations {
         for index in active.iter() {
             let c = contacts.get_mut(*index).expect("active contact");

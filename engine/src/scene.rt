@@ -1522,9 +1522,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             impacts.clear();
             for (i, c) in self.contacts.iter().enumerate() {
                 let incoming = rigid_solver::motion(self.bodies.as_slice(), self.spins.as_slice(), c);
-                if incoming.2 > self.tracker.impact_threshold as i128 {
-                    impacts.push((i, incoming.2, incoming.3));
-                }
+                rigid_solver::candidate(impacts, i, incoming, self.tracker.impact_threshold);
             }
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),

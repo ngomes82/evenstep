@@ -1,29 +1,35 @@
 # Profiling Evenstep
 
 Start with a workload that resembles your simulation. The benchmark builds
-the replay once and writes one JSON object per workload and broad phase to
-stdout. From the repository root, try a short run first.
+the replay once and prints progress by workload and broad phase.
+From the repository root, try a short run first.
 
 ```sh
 docker compose run --rm -T rattle bash /tests/bench.sh \
   --scene polygons --scene gears --backend tree --samples 5
 ```
 
+Each run creates `benchmarks/bench-<UTC timestamp>.jsonl` in the project.
+Compose mounts this directory at `/benchmarks`, so the report survives
+`--rm`. Each line holds one workload and backend. An interrupted run
+leaves a `.jsonl.partial` file with the completed rows. Git ignores both.
+The optional `check-rattle.sh --bench` run uses the same directory.
+
 For a comparison, run the same command on each checkout using the same
-machine, compiler image and power settings. Save the output separately.
+machine, compiler image and power settings.
 Use at least 30 repeats for a longer comparison and check the physics
 suite on each revision first.
 
 ```sh
 docker compose run --rm rattle
-docker compose run --rm -T rattle bash /tests/bench.sh --samples 30 > results.jsonl
+docker compose run --rm -T rattle bash /tests/bench.sh --samples 30
 ```
 
 | Workload | What it exercises |
 | --- | --- |
 | `sparse-16`, `sparse-64`, `sparse-128` | Isolated rotating boxes and index traversal |
 | `polygons` | 64 rotating hexagons and transformed vertex storage |
-| `tower`, `sleep` | Persistent contacts, support propagation and inactive ticks |
+| `tower`, `sleep` | Eight stacked boxes and 32 independent sleepers. Both should sleep at tick 30 without CCD impacts or limit stops |
 | `thin-walls` | Multiple time-of-impact searches in one tick |
 | `cluster` | Dense touching boxes with friction |
 | `gears` | 32 pinned shafts, paired gear rows, motors and four substeps |
@@ -91,8 +97,8 @@ the three diagnostic row types before comparing ordinary CSV output.
 A flight is one prediction and continuous sweep. An impact may split a
 substep into several flights. A solve includes calls with no active rows.
 Each prepared contact block counts once even if it has two points.
-Row visits count prepared rows times the configured iterations for each
-solve. The persistent AABB path counts the two axis solves and has no
+Row visits count once per directly balanced support and once per iteration
+for each remaining constraint. The persistent AABB path counts the two axis solves and has no
 rigid CCD flights.
 
 ## Memory and rollback
@@ -108,7 +114,7 @@ element size on the current target, including unused slots.
 | Joints | Joint slots including the five inline impulse values |
 | Contacts | Both generations of contacts, overlap pairs and one-way crossing state |
 | Flights | Predictions, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, their vertices and seams, and AABB paths |
-| Solver | Contact blocks, scalar joint rows, watched loads, AABB rows and index lists |
+| Solver | Contact blocks, support graph, scalar joint rows, watched loads, AABB rows and index lists |
 | CCD | Interval stack, physical and sensor hits, sensor candidates, frozen-island flags and budgets |
 | Other | Previous positions, activation flags, quiet timers, gravity loads and AABB normals |
 

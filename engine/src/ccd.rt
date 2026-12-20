@@ -174,16 +174,20 @@ impl Path {
               self.w, self.h, self.round, self.geometry(colliders));
     }
 
+    // Equal endpoints alone are insufficient: gravity or torque can
+    // reverse a trajectory between samples.
+    fn stationary(&self) -> bool {
+        self.delta.0 == 0 && self.delta.1 == 0 && self.delta.2 == 0
+            && self.curve.0 == 0 && self.curve.1 == 0 && self.curve.2 == 0
+    }
+
     // Bound each corner's departure from its endpoint chord with the
     // same translation and rotation error bounds as the interval search.
     // pose() includes elapsed time on flights reused across impact splits.
     fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect) -> Bounds {
         self.resample(0, r, colliders);
         let start = obb::bounds(r);
-        if self.delta.0 == 0 && self.delta.1 == 0 && self.delta.2 == 0
-            && self.curve.0 == 0 && self.curve.1 == 0 && self.curve.2 == 0 {
-            return start;
-        }
+        if self.stationary() { return start; }
         self.resample(span, r, colliders);
         let end = obb::bounds(r);
         let bend = self.angular_bound(span).saturating_add(12);
@@ -544,6 +548,22 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
                                       duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
                                       index: &mut Index<B>, colliders: &Colliders,
                                       tracker: &mut Tracker, scratch: &mut Scratch, shapes: &mut [Rect]) -> i64 {
+    let best = &mut scratch.best;
+    best.time = duration;
+    best.events.clear();
+    let sensors = &mut scratch.sensors;
+    sensors.clear();
+    // A solved stack can be stationary well before it goes to sleep.
+    // Still refresh contacts at the accepted pose in the caller. As soon
+    // as anything moves, include every stationary proxy as an obstacle.
+    let mut moving = false;
+    for (id, path) in paths.iter().enumerate() {
+        if !path.stationary() && colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
+            moving = true;
+            break;
+        }
+    }
+    if !moving { return duration; }
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
@@ -551,17 +571,12 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
             index.update(false, id, path.swept(duration, colliders, shapes.get_mut(id).expect("shape")));
         }
     }
-    let best = &mut scratch.best;
-    best.time = duration;
-    best.events.clear();
-    let sensors = &mut scratch.sensors;
-    sensors.clear();
     for (id, a) in paths.iter().enumerate() {
         let owner = colliders.owner(id);
         let state = states.get(owner).expect("owner");
         if !colliders.live(id) || !state.live { continue; }
         let area = index.body_bounds(id);
-        if !state.sleeping && !state.frozen {
+        if !state.sleeping && !state.frozen && !a.stationary() {
             for b in index.query(true, area, solids.len()).iter() {
                 if let Some(edge) = colliders.edge(*b) {
                     if tracker.passes(id, *b) { continue; }
@@ -580,10 +595,11 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         }
         for peer in index.query(false, area, id).iter() {
             let other = states.get(colliders.owner(*peer)).expect("peer");
+            let b = paths.get(*peer).expect("peer path");
+            if a.stationary() && b.stationary() { continue; }
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
                 if !physical(colliders, sensors, id, false, *peer) { continue; }
                 if !state.dynamic() && !other.dynamic() { continue; }
-                let b = paths.get(*peer).expect("peer path");
                 search(a, b, (owner, colliders.owner(*peer)), best, limits, stats,
                        colliders.sides(id, false, *peer), &mut scratch.pending, colliders);
             }

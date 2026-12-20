@@ -37,6 +37,10 @@ docker compose run --rm -T rattle bash /tests/bench.sh --scene gears --backend t
 python3 tools/viewer/serve.py --demo wheel-suspension --profile
 ```
 
+The benchmark prints progress and saves one timestamped JSON Lines report
+per run in `benchmarks/`. Run `--scene tower` to check resting loads,
+CCD event counts and the first tick when the whole stack sleeps.
+
 Worlds now reuse prediction, contact, solver and CCD buffers across ticks.
 Each joint stores five impulses inline. CCD trajectories refer to geometry
 by stable slot and reuse transformed polygon storage. Scratch storage stays
@@ -1497,6 +1501,14 @@ two contact points when parallel sides meet. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
 and solves both ends of a face together.
 
+For a flat stack on a stationary foundation, the solver works from the
+leaves down, balancing vertical momentum and torque at each support.
+If any face would need to pull, the load lies outside the contact patch,
+or the island has competing supports, the whole island uses the iterative
+solver. Restitution uses approach speeds measured before the gravity kick.
+Stationary trajectories need no continuous search. Moving bodies still
+sweep against the entire stack, including sleepers.
+
 For [polygon contacts](engine/src/convex.rt), the separating axis test
 (SAT) finds the reference face. Edge clipping produces up to two points.
 Feature IDs let the solver reuse the impulse for a point that persists
@@ -1508,7 +1520,7 @@ the engine checks vertex and edge pairs directly.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
 between impacts. For sustained sliding without joints it uses the average of initial and
 solved speeds on constrained axes. If an impact shortens a sweep, the
-engine recomputes frictional loads for the elapsed time and updates
+engine recomputes support and friction loads for the elapsed time and updates
 the swept bounds for the next interval.
 
 `World::step` defaults to RK4. `World::step_with` accepts a custom
@@ -1623,7 +1635,7 @@ To include the optional 10,000-body workloads, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
 
 Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`
-for optional JSON benchmark results. Small scenes run on both backends.
+to save optional benchmark results under `benchmarks/`. Small scenes run on both backends.
 The 1,024 and 10,000 body grids use the tree. Profiles include every tick
 even when the replay only prints the final body poses. The [engineering targets](docs/engine-direction.md)
 describe how to evaluate each subsystem against Box2D and Rapier. No

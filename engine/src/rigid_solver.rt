@@ -31,6 +31,7 @@ struct Tangent {
 #[derive(Drop)]
 struct Row {
     index: usize,
+    balanced: bool,
     a: Pair,
     b: Pair,
     k11: i128,
@@ -43,19 +44,39 @@ struct Row {
     roll: i128,
 }
 
+// One scratch slot per body. At degree one, the XOR of the remaining
+// incident row indices identifies the only possible support.
+#[derive(Drop)]
+struct Support {
+    degree: usize,
+    edge: usize,
+    vertical: i128,
+    torque: i128,
+    load: Option<Pair>,
+    blocked: bool,
+}
+
+impl Support {
+    fn attach(&mut self, index: usize) {
+        self.degree = self.degree.saturating_add(1);
+        self.edge = self.edge ^ index;
+    }
+}
+
 #[derive(Drop)]
 pub(crate) struct Rows {
     contacts: Vec<Row>,
     joints: Vec<joint_solver::Row>,
+    supports: Vec<Support>,
 }
 
 impl Rows {
     pub(crate) fn new() -> Self {
-        Self { contacts: Vec::new(), joints: Vec::new() }
+        Self { contacts: Vec::new(), joints: Vec::new(), supports: Vec::new() }
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        bytes(&self.contacts).saturating_add(bytes(&self.joints))
+        bytes(&self.contacts).saturating_add(bytes(&self.joints)).saturating_add(bytes(&self.supports))
     }
 }
 
@@ -151,18 +172,20 @@ fn relative(bodies: &[Body], spins: &[Spin], c: &Contact, ra: Pair, rb: Pair) ->
     (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1))
 }
 
-// A fully separating face can come back under acceleration. Let CCD find
-// that later time instead of reacting to the predicted end speed now.
-pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> (bool, bool, i128, bool) {
+// Duplicate a single point's speed so both tests apply to either manifold.
+pub(crate) fn motion(bodies: &[Body], spins: &[Spin], c: &Contact) -> Pair {
     let m = c.manifold.as_ref().expect("oriented contact");
     let a = arms(bodies.get(c.a).expect("owner"), spins.get(c.a).expect("spin"), m);
     let b = if c.wall { (0, 0) }
         else { arms(bodies.get(c.b).expect("peer"), spins.get(c.b).expect("spin"), m) };
     let v = relative(bodies, spins, c, a, b);
-    let departing = v.0 > 0 && (m.second.is_none() || v.1 > 0);
-    let resting = v.0 == 0 && (m.second.is_none() || v.1 == 0);
-    let second = m.second.is_some() && v.1 < v.0;
-    (departing, resting, 0i128.saturating_sub(if second { v.1 } else { v.0 }), second)
+    if m.second.is_some() { v } else { (v.0, v.0) }
+}
+
+pub(crate) fn candidate(out: &mut Vec<(usize, i128, bool)>, index: usize, v: Pair, threshold: i32) {
+    let second = v.1 < v.0;
+    let closing = 0i128.saturating_sub(if second { v.1 } else { v.0 });
+    if closing > threshold as i128 { out.push((index, closing, second)); }
 }
 
 // Measure approach before the acceleration kick and warm start. Publish
@@ -184,7 +207,8 @@ pub(crate) fn report(contacts: &[Contact], candidates: &[(usize, i128, bool)],
 // A body already sliding on a newly assigned surface uses kinetic
 // friction, even if its speed is small. A closing impact can stick.
 pub(crate) fn initial_slide(bodies: &[Body], spins: &[Spin], c: &Contact) -> bool {
-    if !motion(bodies, spins, c).1 { return false; }
+    let v = motion(bodies, spins, c);
+    if v.0 != 0 || v.1 != 0 { return false; }
     let m = c.manifold.as_ref().expect("oriented contact");
     let p = midpoint(m);
     let axis = tangent(m);
@@ -201,7 +225,7 @@ fn bounce(speed: i128, e: i32, threshold: i32) -> i128 {
 }
 
 fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold: i32,
-           warm: bool) -> Row {
+           warm: bool, incoming: Option<Pair>) -> Row {
     let m = c.manifold.as_ref().expect("oriented contact");
     let body = bodies.get(c.a).expect("owner");
     let e = c.restitution;
@@ -211,7 +235,7 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
     let mut mb = 0i128;
     let a = arms(body, spins.get(c.a).expect("spin"), m);
     let mut row = Row {
-        index, a, b: (0, 0),
+        index, balanced: false, a, b: (0, 0),
         k11: ka.saturating_add(angular(ma, a.0, a.0)),
         k12: ka.saturating_add(angular(ma, a.0, a.1)),
         k22: ka.saturating_add(angular(ma, a.1, a.1)),
@@ -250,8 +274,10 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
             row.tangent.b = rb;
         }
     }
-    // Capture both incoming speeds before applying any cached impulses.
-    let v = relative(bodies, spins, c, row.a, row.b);
+    // Gravity can generate a large support impulse from rest. Restitution
+    // uses the actual approach before the prediction kick, or the velocity
+    // at the accepted time of impact in the end-of-drift pass.
+    let v = if let Some(before) = incoming { before } else { relative(bodies, spins, c, row.a, row.b) };
     row.target = (bounce(v.0, e, threshold), bounce(v.1, e, threshold));
     row
 }
@@ -430,9 +456,143 @@ fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128,
     bounded(row, (x, y), base, drive, material.dynamic_mu, two)
 }
 
+// Solve j1 + j2 = load, r1*j1 + r2*j2 = torque. Reject tension and
+// pressure outside the clipped face, including an unsupported corner.
+fn pressure(load: i128, torque: i128, r: Pair, two: bool, body: &Body, spin: &Spin) -> Option<Pair> {
+    if load < 0 { return None; }
+    let first = r.0.saturating_mul(load);
+    if !two || r.0 == r.1 {
+        if torque != first { return None; }
+        return Some((load, 0));
+    }
+    let mut width = r.1.saturating_sub(r.0);
+    let mut offset = torque.saturating_sub(first);
+    if width < 0 {
+        width = 0i128.saturating_sub(width);
+        offset = 0i128.saturating_sub(offset);
+    }
+    if offset < 0 || offset > width.saturating_mul(load) { return None; }
+    let second = offset.saturating_add(width / 2).checked_div(width)?;
+    // Never discard a representable spin on a very small body.
+    let error = crate::obb::magnitude(offset.saturating_sub(second.saturating_mul(width)));
+    if error != 0 && !spin.locks.rotation
+        && error.saturating_mul(3).saturating_mul(ONE) >= rotation::shape_moment(body, spin) {
+        return None;
+    }
+    Some((load.saturating_sub(second), second))
+}
+
+// Eliminate a leaf by transmitting its required vertical impulse and
+// the opposite reaction's moment to the next body. An unanchored tree
+// runs out of edges before its final body can be supported.
+fn reduce(start: usize, nodes: &mut [Support], rows: &[Row], contacts: &[Contact],
+          bodies: &[Body], spins: &[Spin], states: &[Control]) {
+    let mut id = start;
+    loop {
+        let node = nodes.get(id).expect("support");
+        if node.degree != 1 || node.load.is_some() { break; }
+        let index = node.edge;
+        let vertical = node.vertical;
+        let row = rows.get(index).expect("support row");
+        let c = contacts.get(row.index).expect("face");
+        let m = c.manifold.as_ref().expect("manifold");
+        let (sign, other, own, peer) = if id == c.a {
+            (1i128, c.b, row.a, row.b)
+        } else { (-1i128, c.a, row.b, row.a) };
+        let load = vertical.saturating_mul(sign).saturating_mul(m.direction.1 / ONE);
+        let torque = node.torque.saturating_mul(sign);
+        if let Some(j) = pressure(load, torque, own, m.second.is_some(),
+                                  bodies.get(id).expect("body"), spins.get(id).expect("spin")) {
+            nodes.get_mut(id).expect("leaf").load = Some(j);
+            if c.wall || !states.get(other).expect("base").dynamic() { break; }
+            let base = nodes.get_mut(other).expect("base");
+            base.degree = base.degree.saturating_sub(1);
+            base.edge = base.edge ^ index;
+            base.vertical = base.vertical.saturating_add(vertical);
+            base.torque = base.torque.saturating_add(sign.saturating_mul(dot(peer, j)));
+            id = other;
+        } else { break; }
+    }
+}
+
+// Solve flat, vertically loaded support trees in one pass, independent
+// of body IDs and stack height. Check the entire island before writing
+// velocities or replacing cached impulses. All other islands keep PGS.
+fn balance(bodies: &mut [Body], spins: &[Spin], states: &[Control], contacts: &[Contact],
+           rows: &mut [Row], nodes: &mut Vec<Support>) -> usize {
+    let mut anchored = false;
+    for row in rows.iter() {
+        let c = contacts.get(row.index).expect("face");
+        if c.wall || !states.get(c.a).expect("owner").dynamic() || !states.get(c.b).expect("peer").dynamic() {
+            anchored = true;
+            break;
+        }
+    }
+    if !anchored { return 0; }
+    nodes.clear();
+    for b in bodies.iter() {
+        nodes.push(Support {
+            degree: 0, edge: 0, load: None, blocked: false, torque: 0,
+            vertical: 0i128.saturating_sub((b.mass as i128).saturating_mul(b.velocity.1 as i128)),
+        });
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let c = contacts.get(row.index).expect("face");
+        let n = c.manifold.as_ref().expect("manifold").direction;
+        let island = states.get(c.participant(states)).expect("owner").island;
+        let t = &row.tangent;
+        // Unopposed lateral drift does not enter the vertical balance.
+        // A slipping surface still needs the coupled friction block.
+        let mut blocked = n.0 != 0 || crate::obb::magnitude(n.1) != ONE
+            || row.target.0 != 0 || row.target.1 != 0
+            || (t.k != 0 && slip(bodies, spins, c, t.axis, t.a, t.b) != 0);
+        if states.get(c.a).expect("owner").dynamic() {
+            nodes.get_mut(c.a).expect("owner").attach(i);
+        } else if !states.get(c.a).expect("owner").sleeping { blocked = true; }
+        if !c.wall {
+            if states.get(c.b).expect("peer").dynamic() {
+                nodes.get_mut(c.b).expect("peer").attach(i);
+            } else if !states.get(c.b).expect("peer").sleeping { blocked = true; }
+        }
+        if blocked { nodes.get_mut(island).expect("island").blocked = true; }
+    }
+    for (id, s) in states.iter().enumerate() {
+        if !s.live || !s.dynamic() { continue; }
+        let spin = spins.get(id).expect("spin");
+        if spin.jointed || spin.locks.y || spin.omega != 0 {
+            nodes.get_mut(s.island).expect("island").blocked = true;
+        }
+        if !nodes.get(s.island).expect("island").blocked {
+            reduce(id, nodes.as_mut_slice(), rows, contacts, bodies, spins, states);
+        }
+    }
+    // A cycle, multiple foundations, a free body or a failed pressure
+    // test leaves at least one unsolved member. Discard all trial loads.
+    for (id, s) in states.iter().enumerate() {
+        if s.live && s.dynamic() && nodes.get(id).expect("body").load.is_none() {
+            nodes.get_mut(s.island).expect("island").blocked = true;
+        }
+    }
+    let mut count = 0usize;
+    for (id, s) in states.iter().enumerate() {
+        if !s.live || !s.dynamic() || nodes.get(s.island).expect("island").blocked { continue; }
+        let node = nodes.get(id).expect("body");
+        let row = rows.get_mut(node.edge).expect("support row");
+        // Apply the net impulse once. Rounding incoming and outgoing
+        // impulses separately creates residual speeds at unequal masses.
+        bodies.get_mut(id).expect("body").velocity.1 = 0;
+        row.load = *node.load.as_ref().expect("balanced load");
+        row.tangent.load = 0;
+        row.roll = 0;
+        row.balanced = true;
+        count = count.saturating_add(1);
+    }
+    count
+}
+
 pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                     contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool,
-                    leaving: Option<&[bool]>, only_islands: Option<&[bool]>,
+                    incoming: Option<&[Pair]>, only_islands: Option<&[bool]>,
                     joints: &mut [Joint], duration: i64, scratch: &mut Rows, profile: &mut StepStats) {
     let joint_rows = &mut scratch.joints;
     joint_solver::prepare(bodies, spins, states, joints, duration, only_islands, joint_rows);
@@ -446,26 +606,35 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         c.solved_load = 0;
         if !owner.sleeping && !states.get(c.a).expect("owner").frozen
             && (c.wall || !states.get(c.b).expect("peer").frozen) {
-            if let Some(flags) = leaving {
-                if *flags.get(index).expect("contact flag") {
+            let mut approach = None;
+            if let Some(speeds) = incoming {
+                let v = *speeds.get(index).expect("incoming speeds");
+                // A departing face can return under acceleration. Let CCD
+                // find that later time instead of stopping the launch.
+                if v.0 > 0 && v.1 > 0 {
                     c.clear();
                     continue;
                 }
+                approach = Some(v);
             }
-            rows.push(prepare(bodies, spins, c, index, threshold, warm));
+            rows.push(prepare(bodies, spins, c, index, threshold, warm, approach));
         }
     }
-    profile.solve(rows.len(), joint_rows.len(), iterations);
+    let direct = balance(bodies, spins, states, contacts, rows.as_mut_slice(), &mut scratch.supports);
+    profile.solve(rows.len(), joint_rows.len(), iterations, direct);
     if rows.is_empty() && joint_rows.is_empty() { return; }
     for row in rows.iter() {
+        if row.balanced { continue; }
         apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load,
               row.tangent.load);
         roll_push(bodies, spins, contacts.get(row.index).expect("contact"), row.roll);
     }
     joint_solver::warm_start(bodies, spins, joint_rows.as_slice());
-    for _ in 0..iterations {
+    let passes = if direct == rows.len() && joint_rows.is_empty() { 0 } else { iterations };
+    for _ in 0..passes {
         joint_solver::iterate(bodies, spins, joint_rows.as_mut_slice());
         for row in rows.iter_mut() {
+            if row.balanced { continue; }
             let c = contacts.get(row.index).expect("contact");
             let two = c.manifold.as_ref().expect("oriented contact").second.is_some();
             let t = &row.tangent;

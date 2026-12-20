@@ -25,7 +25,8 @@ The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three stat
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
 To switch scenes, stop the server, start it with a different `--demo` name
-and reload the page. Try the [outline demos](#outline-demos),
+and reload the page. Try the [body motion demos](#body-motion-demos),
+[outline demos](#outline-demos),
 [terrain and runtime demos](#terrain-and-runtime-demos),
 [compound demos](#compound-demos),
 [polygon demos](#polygon-demos) or [joint demos](#joint-demos).
@@ -49,6 +50,32 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Body motion demos
+
+```sh
+python3 tools/viewer/serve.py --demo moving-platforms
+```
+
+Select a body to see its **Body type**, gravity scale, linear and angular
+damping, and total applied force for the displayed tick. Teal bodies are
+kinematic, slate blue bodies are static, and sleeping dynamic bodies are
+grey. Fixed and idle supports do not count toward **Awake**. The mass and
+inertia fields show the geometric properties retained across type changes.
+
+| Demo | What to watch |
+| --- | --- |
+| [`moving-platforms`](scenes/moving-platforms.txt) | The riders settle first. At tick 61 the left platform picks up its stack through friction. The elevator starts at 91. Watch the riders wake, stop and return. |
+| [`kinematic-paddle`](scenes/kinematic-paddle.txt) | Select body 0. Its angular speed stays prescribed through impacts and reverses at tick 210. |
+| [`body-switch`](scenes/body-switch.txt) | The shelf starts static, travels as a kinematic body at tick 61 and reaches its exact target at tick 181. At tick 210 it becomes dynamic and an off-center force tips it. |
+| [`gravity-lab`](scenes/gravity-lab.txt) | Four disks start with gravity scales 1, 0.25, 0 and −1. At tick 180 each gets a new scale. |
+| [`force-lab`](scenes/force-lab.txt) | Slow playback to ⅛× at tick 30. Ten ticks of equal thrust start at 31. The upper box coasts, the middle box has drag and the bottom box spins from the offset. Its damping changes at tick 181. |
+
+**Applied forces** draws pink arrows from the commanded offsets relative
+to the displayed center. The arrows show the direction of each force for
+that tick, with length scaled for readability. Yellow velocity vectors
+show the resulting motion. Gravity, impulses and contact reactions are
+separate from the force display. See the [body commands](../../README.md#commands).
+
 ## Outline demos
 
 ```sh
@@ -62,7 +89,7 @@ with the actual shapes.
 
 | Demo | What to watch |
 | --- | --- |
-| [`concave-catcher`](scenes/concave-catcher.txt) | Disks, a box and a capsule drop through the opening of a locked U. Scripted impulses lift two disks at ticks 220 and 310. |
+| [`concave-catcher`](scenes/concave-catcher.txt) | Disks, a box and a capsule drop through the opening of a static U. Scripted impulses lift two disks at ticks 220 and 310. |
 | [`spinning-stars`](scenes/spinning-stars.txt) | Three five-point stars spin freely and exchange momentum at their tips and recesses. Select different pieces to see the shared body ID and angular velocity. |
 | [`puzzle-lock`](scenes/puzzle-lock.txt) | A flared tab fits inside a matching socket. The two bodies can slide only along X. Opposing impulses pull them together and apart at ticks 100, 200 and 300. |
 | [`concave-gears`](scenes/concave-gears.txt) | Only the left hinge has a motor. The right gear turns through tooth contacts. The motor reverses at tick 210. |
@@ -164,7 +191,7 @@ files so you can inspect the geometry and scheduled commands.
 | [`hexagon-stack`](scenes/hexagon-stack.txt) | Enable **Contact feature IDs** and zoom in on two flat faces. Step from tick 299 to 300 to see the side impulse on body 4. |
 | [`spinning-blade`](scenes/spinning-blade.txt) | Pause, press **Home**, then **→**. Compare the blade-to-disk distance at ticks 0 and 1 with the **CCD impacts** counter for the intervening motion. |
 | [`polygon-pinball`](scenes/polygon-pinball.txt) | Follow body 0 as it hits rounded bumpers. The script adds impulses at ticks 220 and 470. |
-| [`inclined-ramps`](scenes/inclined-ramps.txt) | At tick 0, enable **Spatial queries** to see the clearance above each ramp. Select bodies 2 and 3 to inspect their locked axes. |
+| [`inclined-ramps`](scenes/inclined-ramps.txt) | At tick 0, enable **Spatial queries** to see the clearance above each ramp. Select bodies 2 and 3 to inspect the static polygons. |
 
 ### Read the polygon overlays
 
@@ -261,6 +288,7 @@ for the scene syntax.
 | Click an anchor or select a joint ID | Inspect endpoints, position, limits, drive and loads |
 | Joints and anchors / Limits and motors | Toggle joint geometry and drive overlays in Display layers |
 | Terrain normals and IDs | Show the solid side, shared vertices and wall IDs of chain segments |
+| Applied forces | Show force directions and application points for the displayed tick |
 | Decomposition | Show individual convex pieces and dashed internal edges of filled outlines |
 | Target icon | Follow the selected body |
 | Drag, scroll, F | Pan, zoom or fit the current scene |
@@ -300,6 +328,9 @@ them for shape kinds, rectangle bounds, joint definitions, lock masks, scheduled
 query shapes. A jointed replay needs one `J` row per live joint in each
 frame, including tick zero. Evenstep emits these rows automatically.
 
+Keep `BM` rows for body types, damping and gravity scales. An absent row
+means the default dynamic settings for that frame. Keep the scene's
+`force` and `force-at` commands for the force overlay.
 Keep the `N` rows for terrain edges. For runtime edits keep the `Z`
 markers and the accompanying `M`, `I`, `X`, `G`, `V` and `N` rows. Each snapshot
 replaces the previous geometry. The server retains the applicable snapshot

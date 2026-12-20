@@ -311,11 +311,12 @@ fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
 }
 
 fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders,
-          a: usize, b: usize, wall: bool, first: &Rect, other: &Rect) {
+          a: usize, b: usize, wall: bool, first: &Rect, other: &Rect, responsive: bool) {
     let owner = colliders.filter(false, a);
     if !wall && colliders.excluded(a, b) { return; }
     let peer = colliders.filter(wall, b);
     if !owner.allows(peer) { return; }
+    if !responsive && !owner.sensor && !peer.sensor { return; }
     if wall {
         if let Some(edge) = colliders.edge(b) {
             let (gap, axis) = separation(first, other);
@@ -360,14 +361,16 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
     let boxes = shapes(bodies, spins, colliders);
     for (id, r) in boxes.iter().enumerate() {
         if !collision::valid_body(bodies.get(colliders.owner(id)).expect("body")) { return false; }
+        let dynamic = spins.get(colliders.owner(id)).expect("spin").motion.dynamic();
         let area = bounds(r);
         for b in index.query(true, area, solids.len()).iter() {
-            if colliders.blocks(id, true, *b) && wall_overlap(r, *b, solids, colliders) {
+            if dynamic && colliders.blocks(id, true, *b) && wall_overlap(r, *b, solids, colliders) {
                 return false;
             }
         }
         for b in index.query(false, area, id).iter() {
-            if colliders.blocks(id, false, *b) && overlaps(r, boxes.get(*b).expect("peer")) {
+            if (dynamic || spins.get(colliders.owner(*b)).expect("peer").motion.dynamic())
+                && colliders.blocks(id, false, *b) && overlaps(r, boxes.get(*b).expect("peer")) {
                 return false;
             }
         }
@@ -376,7 +379,7 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
     true
 }
 
-pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, bodies: &[Body],
+pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, dynamic: bool, bodies: &[Body],
                                         spins: &[Spin], solids: &[Aabb], index: &mut Index<B>,
                                         colliders: &Colliders) -> bool {
     let root = colliders.get(colliders.root(id)).expect("primary");
@@ -389,12 +392,13 @@ pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, bod
         let r = placed(body, spin, colliders.get(slot).expect("collider"));
         let area = bounds(&r);
         for b in index.query(true, area, solids.len()).iter() {
-            if colliders.blocks(slot, true, *b) && wall_overlap(&r, *b, solids, colliders) {
+            if dynamic && colliders.blocks(slot, true, *b) && wall_overlap(&r, *b, solids, colliders) {
                 return false;
             }
         }
         for b in index.query(false, area, colliders.slots()).iter() {
-            if colliders.blocks(slot, false, *b) && overlaps(&r, &at(*b, bodies, spins, colliders)) {
+            if (dynamic || spins.get(colliders.owner(*b)).expect("peer").motion.dynamic())
+                && colliders.blocks(slot, false, *b) && overlaps(&r, &at(*b, bodies, spins, colliders)) {
                 return false;
             }
         }
@@ -423,6 +427,7 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], sta
     let mut passing = Vec::new();
     for (a, r) in boxes.iter().enumerate() {
         if !colliders.live(a) || !states.get(colliders.owner(a)).expect("owner").live { continue; }
+        let dynamic = states.get(colliders.owner(a)).expect("owner").dynamic();
         let area = index.body_bounds(a);
         for b in index.query(true, area, solids.len()).iter() {
             let target = wall(*b, solids, colliders);
@@ -432,10 +437,11 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], sta
                     continue;
                 }
             }
-            detect(&mut next, &mut pairs, colliders, a, *b, true, r, &target);
+            detect(&mut next, &mut pairs, colliders, a, *b, true, r, &target, dynamic);
         }
         for b in index.query(false, area, a).iter() {
-            detect(&mut next, &mut pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"));
+            let responsive = dynamic || states.get(colliders.owner(*b)).expect("peer").dynamic();
+            detect(&mut next, &mut pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
         }
     }
     tracker.passing = passing;

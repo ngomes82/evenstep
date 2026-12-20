@@ -45,17 +45,23 @@ function time(t) {
 
 function decode(frame) {
   if (frame.snapshot) geometry(frame);
+  const motion = new Map((frame.BM ?? []).map(([id, ...values]) => [id, values]));
   const rotation = new Map(frame.R.map(r => [r[0], r]));
   const frozen = new Set(frame.F.flat());
   frame.bodies = frame.B.map(([id, x, y, vx, vy, island, quiet, sleep]) => {
     const [, a, spin, inertia] = rotation.get(id) || [id, 0, 0];
+    const [kind, scale, linear, angular] = frame.BM
+      ? motion.get(id) ?? [0, ONE, 0, 0] : meta.motion[id];
     const poly = polygons.get(meta.primary[id]);
     const [, , , , w, h, , restitution] = meta.bodies[id];
-    return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
-            a: a / ONE, spin: spin / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
-            mass: 0, restitution, friction: meta.friction, parts: [],
+    const idle = kind === 1 || (kind === 2 && !vx && !vy && !spin);
+    return {id, x: x / ONE, y: y / ONE, vx: kind === 1 ? 0 : vx / ONE, vy: kind === 1 ? 0 : vy / ONE,
+            a: a / ONE, spin: kind === 1 ? 0 : spin / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
+            mass: 0, restitution, friction: meta.friction, parts: [], kind,
+            gravityScale: scale / ONE, linear: linear / ONE, angular: angular / ONE,
+            forces: [], fx: 0, fy: 0, commandKind: meta.motion[id][0],
             inertia: inertia == null ? null : Number(inertia) / ONE, locks: meta.locks[id],
-            island, quiet, sleep, frozen: frozen.has(id)};
+            island, quiet, sleep: frame.BM ? sleep : Number(idle), frozen: frozen.has(id)};
   });
   frame.byId = new Map(frame.bodies.map(b => [b.id, b]));
   frame.colliders = [];
@@ -69,7 +75,7 @@ function decode(frame) {
       x: body.x + (ox * c - oy * s) / ONE, y: body.y + (ox * s + oy * c) / ONE,
       a: body.a + angle / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
       poly, shape: meta.shapes[id], filter: meta.filters[id], surface: meta.surfaces[id],
-      mass: mass / ONE, sleep: body.sleep, frozen: body.frozen};
+      mass: mass / ONE, sleep: body.sleep, frozen: body.frozen, kind: body.kind};
     body.mass += part.mass;
     body.parts.push(part);
     frame.colliders.push(part);
@@ -103,6 +109,16 @@ function decode(frame) {
       if (action === 'tune') j.params = [j.params[0], ...args];
     }
     const body = frame.byId.get(id), part = frame.byCollider.get(id);
+    if (body && action === 'type' && body.commandKind !== args[0]) {
+      body.commandKind = args[0];
+      body.fx = body.fy = body.forces.length = 0;
+    }
+    if (t === frame.tick && body && body.commandKind === 0 && (action === 'force' || action === 'force-at')) {
+      const [fx, fy, rx = 0, ry = 0] = args;
+      body.forces.push({fx: fx / ONE, fy: fy / ONE, rx: rx / ONE, ry: ry / ONE});
+      body.fx += fx / ONE;
+      body.fy += fy / ONE;
+    }
     if (action === 'material' && body) {
       if (t > massTick) body.mass = args[0] / ONE;
       body.restitution = args[1];
@@ -120,6 +136,7 @@ function decode(frame) {
     frame.activity.push(name + (begin ? ' begin' : ' end') + ' · C' + a + ' / ' + (wall ? 'wall ' : 'C') + b);
   }
   delete frame.B;
+  delete frame.BM;
   delete frame.R;
   return frame;
 }
@@ -204,10 +221,16 @@ function updateInspector(frame) {
     (parts.length === 1 && part.id === meta.primary[part.owner] && !part.localAngle);
   menu.disabled = el('follow').disabled = !body;
   el('swatch').style.background = part ? color(part) : 'transparent';
-  text('state', !body ? 'No bodies' : frame === preview ? 'Initial' : body.frozen ? 'Limited' : body.sleep ? 'Sleeping' : 'Awake');
+  text('state', !body ? 'No bodies' : frame === preview ? 'Initial' : body.frozen ? 'Limited'
+    : body.kind === 1 ? 'Fixed' : body.kind === 2 ? (body.sleep ? 'Idle' : 'Moving')
+    : body.sleep ? 'Sleeping' : 'Awake');
   el('state').style.color = body?.frozen ? '#ff9686' : body?.sleep ? '#a4b2c9' : '';
   const pair = (x, y) => x.toFixed(3) + ', ' + y.toFixed(3);
   text('position', body ? pair(body.x, body.y) : '—');
+  text('bodyType', body ? ['Dynamic', 'Static', 'Kinematic'][body.kind] : '—');
+  text('gravityScale', body?.kind === 0 ? body.gravityScale.toFixed(3) : '—');
+  text('damping', body?.kind === 0 ? pair(body.linear, body.angular) : '—');
+  text('force', body?.kind === 0 ? pair(body.fx, body.fy) : '—');
   text('velocity', body ? pair(body.vx, body.vy) : '—');
   text('angle', body ? (body.a * 180 / Math.PI).toFixed(1) + '°' : '—');
   text('spin', body ? body.spin.toFixed(3) + ' rad/s' : '—');
@@ -230,7 +253,7 @@ function updateInspector(frame) {
     text('centroid', pair(poly.cx, poly.cy));
   }
   text('filter', part ? part.filter[0] + ' / ' + part.filter[1] : '—');
-  text('island', body && frame !== preview ? body.island : '—');
+  text('island', body?.kind === 0 && frame !== preview ? body.island : '—');
   text('locks', body ? ['X', 'Y', 'Rotation'].filter((_, i) => body.locks & (1 << i)).join(', ') || 'None' : '—');
   el('warning').hidden = !frame.limited;
 }

@@ -1,0 +1,14 @@
+# B0 is a static shelf, then a driven platform, then a free body.
+rigid --stats --events --substeps 4 --friction 52429 39322 rk4 -642908 360 4
+-131072 0 0 0 147456 16384 196608 0 0 0
+-180224 49152 0 0 32768 32768 65536 0 0 0
+-81920 49152 0 0 32768 32768 65536 0 0 0
+0 -196608 0 0 425984 16384 65536 0 0 0
+type 0 static
+type 3 static
+at 61 type 0 kinematic
+at 61 velocity 0 98304 0 0
+# Finish at the exact x = 1 target, correcting the truncated velocity steps.
+at 181 target 0 65536 0 0
+at 210 type 0 dynamic
+at 210 force-at 0 0 -15728640 -98304 0

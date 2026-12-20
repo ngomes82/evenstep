@@ -17,6 +17,24 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_body_motion(self):
+        for name, kind in (("moving-platforms", 2), ("gravity-lab", 0),
+                           ("force-lab", 0), ("kinematic-paddle", 2), ("body-switch", 1)):
+            with self.subTest(name=name):
+                meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
+                self.assertEqual(meta["motion"][0][0], kind)
+        meta = scene(f"rigid 0 0 1 {BOX} 0 0 type 0 kinematic damping 0 32 16".split())
+        stream = "W,0,0\n" + BODY + ROTATION + "BM,0,0,2,65536,32,16\n"
+        frame, = frames(io.StringIO(stream), meta)
+        self.assertEqual(frame["BM"], [[0, *meta["motion"][0]]])
+        with self.assertRaisesRegex(ValueError, "body motion"):
+            list(frames(io.StringIO(stream.replace(",2,65536,", ",3,65536,")), meta))
+        with self.assertRaisesRegex(ValueError, "damping"):
+            scene(f"rigid 0 0 1 {BOX} 0 0 damping 0 0 -1".split())
+        meta = scene(f"rigid 0 2 0 at 1 spawn kinematic box {BOX} 0 0 at 2 type 0 dynamic".split())
+        self.assertEqual(meta["motion"][0][0], 2)
+        self.assertEqual(meta["events"][-1], [2, "type", 0, 0])
+
     def test_outline_demos(self):
         for name, owners in (("concave-catcher", [0]), ("spinning-stars", [0, 1, 2]),
                              ("puzzle-lock", [0, 1]), ("concave-gears", [0, 1]),

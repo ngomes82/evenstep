@@ -1,6 +1,7 @@
 //! Persistent simulation. Body and solid IDs are never reused.
 
 use crate::terrain::{Chain, Edge};
+use crate::body_motion::{DYNAMIC, KINEMATIC, STATIC};
 use crate::broad_phase::{wall_bounds, BroadPhase, BroadPhaseStats, Index};
 use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
@@ -117,7 +118,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         for (id, spin) in spins.iter_mut().enumerate() {
             spin.angle = rotation::wrap(spin.angle as i64);
             spin.phase = spin.angle as i128;
-            spin.locks.enforce(bodies.get_mut(id)?, &mut spin.omega);
+            spin.enforce(bodies.get_mut(id)?);
         }
         let mut joints = Vec::new();
         for def in definitions { joints.push(Joint::bind(def, spins.as_slice())?); }
@@ -138,8 +139,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         let mut states = Vec::new();
         for id in 0..bodies.len() {
+            let kind = if let Some(s) = spins.get(id) { s.motion.kind() } else { DYNAMIC };
             states.push(Control {
-                live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
+                kind, live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
                 supported: false, disturbed: false, x: None, y: None,
             });
         }
@@ -188,25 +190,60 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.contacts = next;
         self.mix_friction(false);
         contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice(), self.joints.as_slice());
+        self.activate(None);
+    }
+
+    // Prescribed bodies are island boundaries. Wake each rider independently
+    // while its support moves, and once more when the support is edited.
+    fn activate(&mut self, edited: Option<usize>) {
         // A newly touching awake box and a sleeping tower must already
         // share one activation state before the next constraint pass.
         let mut changed = Vec::new();
         for _ in self.states.iter() {
             changed.push(false);
         }
-        for s in self.states.iter() {
-            if s.live && s.disturbed {
+        let mut platforms = false;
+        for (id, s) in self.states.iter_mut().enumerate() {
+            if !s.live { continue; }
+            if !s.dynamic() {
+                let spin = self.spins.get(id).expect("prescribed body");
+                s.sleeping = s.kind == STATIC || !spin.moving(self.bodies.get(id).expect("body"));
+                s.quiet = 0;
+                let changed_pose = if let Some(slot) = edited { slot == id } else { false };
+                if !s.sleeping { self.awake = true; }
+                if !s.sleeping || changed_pose {
+                    *changed.get_mut(id).expect("platform") = true;
+                    platforms = true;
+                }
+            } else if s.disturbed {
                 *changed.get_mut(s.island).expect("island") = true;
             }
         }
+        if platforms {
+            for c in self.contacts.iter() {
+                if !c.wall { self.wake_rider(c.a, c.b, changed.as_mut_slice()); }
+            }
+            for j in self.joints.iter() {
+                if !j.live { continue; }
+                if let Some(b) = j.def.b { self.wake_rider(j.def.a, b, changed.as_mut_slice()); }
+            }
+        }
         for s in self.states.iter_mut() {
-            if s.live && *changed.get(s.island).expect("island") {
+            if s.live && s.dynamic() && *changed.get(s.island).expect("island") {
                 s.sleeping = false;
                 s.quiet = 0;
                 s.disturbed = true;
                 self.awake = true;
             }
         }
+    }
+
+    fn wake_rider(&self, a: usize, b: usize, changed: &mut [bool]) {
+        let first = self.states.get(a).expect("first");
+        let second = self.states.get(b).expect("second");
+        if first.dynamic() == second.dynamic() { return; }
+        let (base, rider) = if first.dynamic() { (b, first.island) } else { (a, second.island) };
+        if *changed.get(base).expect("support") { *changed.get_mut(rider).expect("rider") = true; }
     }
 
     pub fn slots(&self) -> usize {
@@ -301,7 +338,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.invalidate(id)?;
         let s = self.spins.get_mut(id)?;
         s.locks = locks;
-        s.locks.enforce(self.bodies.get_mut(id)?, &mut s.omega);
+        s.enforce(self.bodies.get_mut(id)?);
         if s.locks.rotation { s.torque = 0; }
         Some(())
     }
@@ -418,12 +455,14 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn set_filter(&mut self, wall: bool, id: usize, filter: CollisionFilter) -> Option<()> {
         self.filter(wall, id)?;
         let old = self.colliders.filter(wall, id);
+        let dynamic = !wall && self.states.get(self.colliders.owner(id))?.dynamic();
         if !filter.sensor {
             let shape = if wall { obb::wall(id, self.solids.as_slice(), &self.colliders) }
                 else { obb::at(id, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders) };
             let area = obb::bounds(&shape);
             for slot in self.index.spatial(false, area, (0, 0), self.colliders.slots(), false).iter() {
                 if !wall && (*slot == id || self.colliders.excluded(id, *slot)) { continue; }
+                if !dynamic && !self.states.get(self.colliders.owner(*slot))?.dynamic() { continue; }
                 let peer = self.colliders.filter(false, *slot);
                 if !old.blocks(peer) && filter.blocks(peer) {
                     let r = obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
@@ -432,7 +471,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
                     } else if obb::overlaps(&shape, &r) { return None; }
                 }
             }
-            if !wall {
+            if dynamic {
                 for slot in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
                     let peer = self.colliders.filter(true, *slot);
                     if !old.blocks(peer) && filter.blocks(peer)
@@ -580,7 +619,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         if changed {
             for s in self.states.iter_mut() {
-                if s.live {
+                if s.live && s.dynamic() {
                     s.quiet = 0;
                     s.sleeping = false;
                     s.disturbed = true;
@@ -652,6 +691,11 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn wake(&mut self, id: usize) -> Option<()> {
         let (island, _, _) = self.status(id)?;
+        if !self.states.get(id)?.dynamic() {
+            self.activate(Some(id));
+            self.awake = true;
+            return Some(());
+        }
         for s in self.states.iter_mut() {
             if s.live && s.island == island {
                 s.quiet = 0;
@@ -670,6 +714,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.gravity = gravity;
         self.awake = true;
         for s in self.states.iter_mut() {
+            if !s.dynamic() { continue; }
             s.quiet = 0;
             s.sleeping = false;
             s.disturbed = true;
@@ -679,8 +724,110 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
     }
 
+    pub fn body_type(&self, id: usize) -> Option<u8> {
+        Some(self.spin(id)?.motion.kind())
+    }
+
+    /// Type changes retain geometry, mass, material, locks and collider IDs.
+    /// Promotion to dynamic must not activate an already penetrating pair.
+    pub fn set_body_type(&mut self, id: usize, kind: u8) -> Option<()> {
+        let spin = self.spin(id)?;
+        if kind > KINEMATIC { return None; }
+        if kind == spin.motion.kind() { return Some(()); }
+        if kind == DYNAMIC && !obb::valid_edit(id, self.bodies.get(id)?, self.spins.get(id)?, true,
+            self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(), &mut self.index,
+            &self.colliders) { return None; }
+        self.invalidate(id)?;
+        self.tracker.edit();
+        let s = self.spins.get_mut(id)?;
+        s.motion.set_kind(kind)?;
+        s.motion.target = false;
+        s.motion.force = (0, 0);
+        s.torque = 0;
+        s.enforce(self.bodies.get_mut(id)?);
+        self.states.get_mut(id)?.kind = kind;
+        self.refresh();
+        self.invalidate(id)
+    }
+
+    /// Prescribe a velocity until the next edit. Angular speed is radians/s.
+    pub fn set_velocity(&mut self, id: usize, x: i32, y: i32, omega: i32) -> Option<()> {
+        let old = self.spin(id)?;
+        if old.motion.fixed() { return None; }
+        let v = self.body(id)?.velocity;
+        if v.0 == x && v.1 == y && old.omega == omega {
+            self.spins.get_mut(id)?.motion.target = false;
+            return Some(());
+        }
+        self.invalidate(id)?;
+        let body = self.bodies.get_mut(id)?;
+        let s = self.spins.get_mut(id)?;
+        s.motion.target = false;
+        body.velocity = (x, y);
+        s.omega = omega;
+        s.enforce(body);
+        self.wake(id)
+    }
+
+    /// Move to a COM pose over the next tick using the shortest angular arc.
+    /// Reject unrepresentable velocities and motions along locked axes.
+    pub fn set_kinematic_target(&mut self, id: usize, x: i32, y: i32, angle: i32) -> Option<()> {
+        let s = self.spin(id)?;
+        if !s.motion.kinematic() { return None; }
+        let p = self.body(id)?.position;
+        let vx = narrow((x as i128).saturating_sub(p.0 as i128).saturating_mul(60))?;
+        let vy = narrow((y as i128).saturating_sub(p.1 as i128).saturating_mul(60))?;
+        let mut delta = rotation::wrap((angle as i64).saturating_sub(s.angle as i64)) as i64;
+        if delta > rotation::TURN / 2 { delta = delta.saturating_sub(rotation::TURN); }
+        if (s.locks.x && vx != 0) || (s.locks.y && vy != 0)
+            || (s.locks.rotation && delta != 0) { return None; }
+        self.set_velocity(id, vx, vy, narrow((delta as i128).saturating_mul(60))?)?;
+        self.spins.get_mut(id)?.motion.target = true;
+        Some(())
+    }
+
+    pub fn set_gravity_scale(&mut self, id: usize, scale: i32) -> Option<()> {
+        if self.spin(id)?.motion.gravity_scale == scale { return Some(()); }
+        self.invalidate(id)?;
+        self.spins.get_mut(id)?.motion.gravity_scale = scale;
+        Some(())
+    }
+
+    pub fn set_damping(&mut self, id: usize, linear: i32, angular: i32) -> Option<()> {
+        let old = self.spin(id)?.motion.damping();
+        if linear < 0 || angular < 0 { return None; }
+        if old.0 == linear && old.1 == angular { return Some(()); }
+        self.wake(id)?;
+        self.spins.get_mut(id)?.motion.set_damping(linear, angular)
+    }
+
+    /// Accumulate a force at the COM for one public tick, across all substeps.
+    pub fn apply_force(&mut self, id: usize, x: i32, y: i32) -> Option<()> {
+        if !self.spin(id)?.motion.dynamic() || (x == 0 && y == 0) { return Some(()); }
+        self.wake(id)?;
+        let s = self.spins.get_mut(id)?;
+        s.motion.force.0 = s.motion.force.0.saturating_add(x as i128);
+        s.motion.force.1 = s.motion.force.1.saturating_add(y as i128);
+        Some(())
+    }
+
+    /// World-axis force and world-axis offset from the COM, both Q16.16.
+    pub fn apply_force_at(&mut self, id: usize, x: i32, y: i32, rx: i32, ry: i32) -> Option<()> {
+        self.apply_force(id, x, y)?;
+        let s = self.spins.get_mut(id)?;
+        if s.motion.dynamic() {
+            let cross = (rx as i128).saturating_mul(y as i128)
+                .saturating_sub((ry as i128).saturating_mul(x as i128));
+            s.torque = s.torque.saturating_add(cross / ONE);
+        }
+        Some(())
+    }
+
     /// Apply signed Q16.16 momentum at the center of a body.
     pub fn impulse(&mut self, id: usize, x: i32, y: i32) -> Option<()> {
+        let state = self.states.get(id)?;
+        if !state.live { return None; }
+        if !state.dynamic() { return Some(()); }
         self.wake(id)?;
         let body = self.bodies.get_mut(id)?;
         let mass = body.mass as i128;
@@ -694,7 +841,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     /// Accumulate Q16.16 torque for the next tick, including all substeps.
     pub fn apply_torque(&mut self, id: usize, torque: i32) -> Option<()> {
-        self.spin(id)?;
+        if !self.spin(id)?.motion.dynamic() { return Some(()); }
         self.wake(id)?;
         let s = self.spins.get_mut(id)?;
         s.torque = s.torque.saturating_add(torque as i128);
@@ -715,14 +862,16 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn set_rotation(&mut self, id: usize, angle: i32, omega: i32) -> Option<()> {
         let mut next = Spin::new(angle, omega);
         let old = self.spin(id)?;
+        next.motion = old.motion.duplicate();
+        next.motion.target = false;
         next.rounded = old.rounded;
         next.compound = old.compound;
         next.polygon = old.copy_polygon();
         next.jointed = old.jointed;
         next.torque = old.torque;
         next.locks = MotionLocks::new(old.locks.x, old.locks.y, old.locks.rotation);
-        if next.locks.rotation { next.omega = 0; }
-        if !obb::valid_edit(id, self.bodies.get(id)?, &next, self.bodies.as_slice(), self.spins.as_slice(),
+        if next.motion.fixed() || next.locks.rotation { next.omega = 0; }
+        if !obb::valid_edit(id, self.bodies.get(id)?, &next, next.motion.dynamic(), self.bodies.as_slice(), self.spins.as_slice(),
                             self.solids.as_slice(), &mut self.index, &self.colliders) {
             return None;
         }
@@ -739,10 +888,12 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.wake(id)?;
         let island = self.states.get(id)?.island;
         for j in self.joints.iter_mut() {
-            if j.live && self.states.get(j.def.a)?.island == island { j.clear(); }
+            if !j.live { continue; }
+            let peer = if let Some(b) = j.def.b { self.states.get(b)?.island == island } else { false };
+            if self.states.get(j.def.a)?.island == island || peer { j.clear(); }
         }
         for c in self.contacts.iter_mut() {
-            if self.states.get(c.a)?.island == island {
+            if self.states.get(c.a)?.island == island || (!c.wall && self.states.get(c.b)?.island == island) {
                 c.clear();
             }
         }
@@ -769,13 +920,14 @@ impl<B: BroadPhase> IndexedWorld<B> {
         spin.angle = rotation::wrap(spin.angle as i64);
         spin.phase = spin.angle as i128;
         spin.jointed = false;
-        spin.locks.enforce(&mut body, &mut spin.omega);
-        self.check_shape(&obb::moving(&body, &spin), &collider.filter, None)?;
+        spin.enforce(&mut body);
+        let kind = spin.motion.kind();
+        self.check_shape(&obb::moving(&body, &spin), &collider.filter, None, kind == DYNAMIC)?;
         self.bodies.push(body);
         self.spins.push(spin);
         self.body_friction.push(self.default_friction.duplicate());
         self.states.push(Control {
-            live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
+            kind, live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
             supported: false, disturbed: true, x: None, y: None,
         });
         self.colliders.publish(collider, true);
@@ -785,18 +937,19 @@ impl<B: BroadPhase> IndexedWorld<B> {
         Some(id)
     }
 
-    fn check_shape(&mut self, r: &obb::Rect, filter: &CollisionFilter, owner: Option<usize>) -> Option<()> {
+    fn check_shape(&mut self, r: &obb::Rect, filter: &CollisionFilter, owner: Option<usize>, dynamic: bool) -> Option<()> {
         if filter.sensor { return Some(()); }
         let area = obb::bounds(r);
         for wall in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
-            if filter.blocks(self.colliders.filter(true, *wall))
+            if dynamic && filter.blocks(self.colliders.filter(true, *wall))
                 && obb::wall_overlap(r, *wall, self.solids.as_slice(), &self.colliders) { return None; }
         }
         for slot in self.index.spatial(false, area, (0, 0), self.colliders.slots(), false).iter() {
             if let Some(id) = owner {
                 if self.colliders.excluded(self.colliders.root(id), *slot) { continue; }
             }
-            if filter.blocks(self.colliders.filter(false, *slot))
+            if (dynamic || self.states.get(self.colliders.owner(*slot))?.dynamic())
+                && filter.blocks(self.colliders.filter(false, *slot))
                 && obb::overlaps(r, &obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders)) {
                 return None;
             }
@@ -876,7 +1029,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if let Some(c) = add.as_ref() {
             let local = layout.parts.get(self.colliders.count(id))?.1;
             let shape = obb::attached(position, spin.angle, c, local);
-            self.check_shape(&shape, &c.filter, Some(id))?;
+            let dynamic = spin.motion.dynamic();
+            self.check_shape(&shape, &c.filter, Some(id), dynamic)?;
         }
         self.invalidate(id)?;
         self.tracker.edit();
@@ -901,7 +1055,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         body.velocity = velocity;
         body.mass = mass;
         s.compound = (mass as i128, moment);
-        s.locks.enforce(body, &mut s.omega);
+        s.enforce(body);
         self.refresh();
         Some(())
     }
@@ -914,7 +1068,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if !self.colliders.rigid { return None; }
         if filter.sensor { return Some(()); }
         for slot in self.index.spatial(false, obb::bounds(r), (0, 0), self.colliders.slots(), false).iter() {
-            if !filter.blocks(self.colliders.filter(false, *slot)) { continue; }
+            if !self.states.get(self.colliders.owner(*slot))?.dynamic()
+                || !filter.blocks(self.colliders.filter(false, *slot)) { continue; }
             let shape = obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
             if let Some(edge) = segment {
                 if edge.penetrates(&shape) { return None; }
@@ -1014,7 +1169,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     fn validate_edit(&mut self, id: usize, body: &Body) -> Option<()> {
         if !self.states.get(id)?.live { return None; }
         if let Some(spin) = self.spins.get(id) {
-            if !obb::valid_edit(id, body, spin, self.bodies.as_slice(), self.spins.as_slice(),
+            if !obb::valid_edit(id, body, spin, spin.motion.dynamic(), self.bodies.as_slice(), self.spins.as_slice(),
                                 self.solids.as_slice(), &mut self.index, &self.colliders) {
                 return None;
             }
@@ -1047,7 +1202,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         *self.bodies.get_mut(id)? = body;
         if let Some(s) = self.spins.get_mut(id) {
-            s.locks.enforce(self.bodies.get_mut(id)?, &mut s.omega);
+            s.enforce(self.bodies.get_mut(id)?);
         }
         self.refresh();
         self.invalidate(id)
@@ -1127,15 +1282,24 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 self.ccd_stats.limited_bodies = self.ccd_stats.limited_bodies.saturating_add(1);
             }
         }
-        for spin in self.spins.iter_mut() { spin.torque = 0; }
-        let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
-        joint::support(self.joints.as_slice(), self.spins.as_slice(), self.states.as_mut_slice());
+        for (id, spin) in self.spins.iter_mut().enumerate() {
+            spin.torque = 0;
+            spin.motion.force = (0, 0);
+            if spin.motion.target {
+                spin.motion.target = false;
+                spin.omega = 0;
+                self.bodies.get_mut(id).expect("target").velocity = (0, 0);
+            }
+        }
+        joint::support(self.joints.as_slice(), self.spins.as_slice(), self.states.as_mut_slice(),
+                       self.contacts.as_slice(), self.gravity);
         for j in self.joints.iter() {
             if !j.live { continue; }
             let motor = &j.def.motor;
             if (motor.mode == 1 && motor.target != 0 && motor.maximum > 0)
                 || (motor.mode == 3 && motor.target != 0) {
-                self.states.get_mut(j.def.a).expect("motor body").disturbed = true;
+                let id = j.participant(self.states.as_slice());
+                self.states.get_mut(id).expect("motor body").disturbed = true;
             }
         }
     }
@@ -1196,7 +1360,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             quiet.push(delay);
         }
         for (id, ((body, s), start)) in self.bodies.iter().zip(self.states.iter()).zip(previous.iter()).enumerate() {
-            if !s.live {
+            if !s.live || !s.dynamic() {
                 continue;
             }
             let vx = body.velocity.0 as i64;
@@ -1215,6 +1379,13 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.awake = false;
         for (id, (body, s)) in self.bodies.iter_mut().zip(self.states.iter_mut()).enumerate() {
             if s.live {
+                if !s.dynamic() {
+                    s.disturbed = false;
+                    s.quiet = 0;
+                    s.sleeping = s.kind == STATIC || !self.spins.get(id).expect("platform").moving(body);
+                    if !s.sleeping { self.awake = true; }
+                    continue;
+                }
                 s.quiet = *quiet.get(s.island).expect("island timer");
                 s.disturbed = false;
                 s.sleeping = s.quiet == delay;

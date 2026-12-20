@@ -10,6 +10,8 @@ const ONE: i128 = 65536;
 /// Optional per-axis velocities from the persistent contact solver.
 #[derive(Drop)]
 pub(crate) struct Control {
+    // Mirror the bound type for island and broad-phase passes without spins.
+    pub kind: u8,
     pub live: bool,
     pub sleeping: bool,
     pub frozen: bool,
@@ -20,6 +22,10 @@ pub(crate) struct Control {
     pub disturbed: bool,
     pub x: Option<i32>,
     pub y: Option<i32>,
+}
+
+impl Control {
+    pub(crate) fn dynamic(&self) -> bool { self.kind == crate::body_motion::DYNAMIC }
 }
 
 #[derive(Drop)]

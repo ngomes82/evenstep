@@ -1,6 +1,7 @@
 //! Evenstep fixed-point physics. The replay executable is a separate consumer.
 
 pub mod broad_phase;
+pub mod body_motion;
 mod ccd;
 mod collider;
 pub mod collision;
@@ -27,6 +28,7 @@ mod tree;
 pub mod world;
 
 pub use collision::{Aabb, Body};
+pub use body_motion::BodyMotion;
 pub use collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair};
 pub use broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Exhaustive};
 pub use scene::IndexedWorld;

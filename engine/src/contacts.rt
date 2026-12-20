@@ -39,6 +39,11 @@ pub struct Contact {
 }
 
 impl Contact {
+    // Collider cache order is independent of the body's simulation type.
+    pub(crate) fn participant(&self, states: &[Control]) -> usize {
+        if self.wall || states.get(self.a).expect("owner").dynamic() { self.a } else { self.b }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.impulse = 0;
         self.impulse2 = 0;
@@ -185,7 +190,7 @@ pub(crate) fn islands(states: &mut [Control], contacts: &[Contact], joints: &[Jo
         state.island = i;
     }
     for c in contacts.iter() {
-        if !c.wall {
+        if !c.wall && states.get(c.a).expect("owner").dynamic() && states.get(c.b).expect("peer").dynamic() {
             let a = root(states, c.a);
             let b = root(states, c.b);
             if a < b {
@@ -198,6 +203,9 @@ pub(crate) fn islands(states: &mut [Control], contacts: &[Contact], joints: &[Jo
     for j in joints.iter() {
         if !j.live { continue; }
         if let Some(peer) = j.def.b {
+            if !states.get(j.def.a).expect("joint").dynamic() || !states.get(peer).expect("peer").dynamic() {
+                continue;
+            }
             let a = root(states, j.def.a);
             let b = root(states, peer);
             if a < b { states.get_mut(b).expect("root").island = a; }

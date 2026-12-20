@@ -1,6 +1,7 @@
 //! Counterclockwise angles in Q16.16 radians. No host trigonometry.
 
 use crate::collision::Body;
+use crate::body_motion::BodyMotion;
 use crate::dynamics::velocity;
 use crate::joint::MotionLocks;
 use crate::motion::coordinate;
@@ -12,6 +13,7 @@ pub(crate) const UNIT: i128 = 1073741824;
 
 #[derive(Drop)]
 pub struct Spin {
+    pub motion: BodyMotion,
     pub angle: i32,
     pub omega: i32,
     pub(crate) torque: i128,
@@ -26,11 +28,23 @@ pub struct Spin {
 
 impl Spin {
     pub fn new(angle: i32, omega: i32) -> Self {
-        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false, polygon: None, compound: (0, 0),
+        Self { motion: BodyMotion::new(), angle: wrap(angle as i64), omega, torque: 0, rounded: false, polygon: None, compound: (0, 0),
                locks: MotionLocks::new(false, false, false), jointed: false, phase: angle as i128 }
     }
 
     pub fn polygon(&self) -> Option<&Polygon> { self.polygon.as_ref() }
+
+    pub(crate) fn enforce(&mut self, body: &mut Body) {
+        if self.motion.fixed() {
+            body.velocity = (0, 0);
+            self.omega = 0;
+        }
+        self.locks.enforce(body, &mut self.omega);
+    }
+
+    pub(crate) fn moving(&self, body: &Body) -> bool {
+        body.velocity.0 != 0 || body.velocity.1 != 0 || self.omega != 0
+    }
 
     pub(crate) fn copy_polygon(&self) -> Option<Polygon> {
         Some(self.polygon()?.duplicate())
@@ -106,7 +120,7 @@ pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
 // Both collision impulses and external impulses use this path. The input
 // angular impulse is a raw lever arm times raw mass times raw velocity.
 pub(crate) fn apply(body: &Body, spin: &mut Spin, angular_impulse: i128) {
-    if spin.locks.rotation { return; }
+    if !spin.motion.dynamic() || spin.locks.rotation { return; }
     let change = angular_impulse.saturating_mul(3).saturating_mul(ONE)
         .checked_div(shape_moment(body, spin)).expect("positive inertia");
     spin.omega = velocity((spin.omega as i128).saturating_add(change), 1);

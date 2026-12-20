@@ -27,7 +27,105 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.10 · Automatic convex decomposition
+## v0.8.11 · Body types and moving platforms
+
+Give a platform a prescribed velocity and let contact friction carry its
+riders. The [moving platforms demo](tools/viewer/scenes/moving-platforms.txt)
+starts with two stationary platforms. At tick 61 the left one starts moving
+horizontally. At tick 91 the right one rises.
+
+```sh
+python3 tools/viewer/serve.py --demo moving-platforms
+```
+
+See the [body motion demos](tools/viewer/README.md#body-motion-demos) for a
+rotating paddle, a shelf that becomes dynamic, and side-by-side comparisons
+of gravity, drag and off-center thrust.
+
+| Rigid body type | Motion | Response to contacts and joints |
+| --- | --- | --- |
+| `dynamic` (default) | Integrates gravity, forces, torque and damping | Finite mass and inertia. Can sleep in a supported island |
+| `static` | Stays at the authored pose with zero velocity | Fixed support with zero inverse mass and inertia |
+| `kinematic` | Follows a prescribed linear and angular velocity or one-tick target | Pushes dynamic bodies and supplies surface velocity to friction and joints |
+
+All three types support the same shapes, compounds, filters, sensors and
+body queries. Keep a positive mass for geometry and later type changes.
+Only pairs with a dynamic participant generate physical contacts. Static
+and kinematic bodies may overlap each other and legacy walls. Sensors still
+report overlaps. A shared platform keeps independent stacks in separate
+sleep islands. Moving or editing the platform wakes its riders.
+
+### Drive a platform
+
+This replay starts a box on a stationary platform. The platform travels
+right for 60 ticks, then stops. Friction determines how far the box rides.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid --events --substeps 4 --friction 65536 52429 -642908 180 2 \
+  0 0 0 0 196608 16384 65536 0 0 0 \
+  0 49152 0 0 32768 32768 65536 0 0 0 \
+  type 0 kinematic \
+  at 61 velocity 0 98304 0 0 \
+  at 121 velocity 0 0 0 0
+```
+
+Use `velocity` for continuous travel. Use `target` for a new world center
+and angle over one tick. The engine derives a swept velocity along the
+shortest angular arc and stops it at the end of the tick. Locked-axis
+changes and speeds outside Q16.16 are rejected. CCD safety limits can
+stop travel early. The existing `move` command changes pose immediately.
+
+### Forces, damping and gravity
+
+Use `type ID dynamic|static|kinematic`, `gravity-scale ID scale` and
+`damping ID linear angular` during setup or after `at T`. Body settings
+use signed Q16.16. The type can change without reallocating collider IDs.
+Switching to static clears velocity. Other type changes preserve velocity.
+Changing type clears pending forces and torque. Promotion to dynamic fails
+if the pose would create an overlapping solid pair.
+
+- **Forces** add up across commands and act for one public tick, including
+  its substeps and CCD intervals. Apply a sustained load once each tick.
+  `force-at` uses a world-axis offset from the center of mass and adds
+  torque `rx * fy - ry * fx`. An impulse changes velocity immediately.
+  Static and kinematic bodies ignore forces, impulses and torque.
+- **Gravity scale** multiplies world gravity for each dynamic body.
+  `65536` gives full gravity, `32768` gives half, `0` disables it and
+  `-65536` reverses it. Other applied forces keep their original signs.
+- **Damping** uses independent nonnegative linear and angular rates in
+  inverse seconds, both zero by default. For a prediction of duration
+  `h`, the engine uses the implicit drag update
+  `v1 = (v0 + h * a) / (1 + h * rate)` within fixed-point limits.
+  A constant equivalent acceleration lets the integrator and CCD sample
+  the same flight. Changing the substep count can change drag and rounding.
+
+### Body motion in Rattle
+
+```rust
+use evenstep::{body_motion, Spin, World};
+
+fn platform() -> Option<Spin> {
+    let mut spin = Spin::new(0, 0);
+    spin.motion.set_kind(body_motion::KINEMATIC)?;
+    Some(spin)
+}
+
+fn drive(world: &mut World, platform_id: usize, crate_id: usize) -> Option<()> {
+    world.set_velocity(platform_id, 98304, 0, 0)?;
+    world.set_gravity_scale(crate_id, 32768)?;
+    world.set_damping(crate_id, 16384, 65536)?;
+    world.apply_force_at(crate_id, 0, 131072, 32768, 0)
+}
+```
+
+Configure `spin.motion` before construction or `add_body`. In a live world,
+use `body_type`, `set_body_type`, `set_kinematic_target`, `apply_force` and the methods
+above. Read `world.spin(id)?.motion.kind()`, `gravity_scale` and
+`damping()` for the current settings. See [BodyMotion](engine/src/body_motion.rt)
+and the [world API](engine/src/scene.rt).
+
+## Automatic convex decomposition
 
 Draw a single ordered outline to make a **filled concave rigid body**.
 Evenstep partitions it into convex colliders that share one pose, mass,
@@ -178,7 +276,7 @@ can differ. Use the [geometry records](#replay-records) to map them.
 
 | Rigid replay command | Effect |
 | --- | --- |
-| `at T spawn SHAPE x y vx vy hx hy mass restitution angle omega` | Create a body and its first collider |
+| `at T spawn [dynamic\|static\|kinematic] SHAPE x y vx vy hx hy mass restitution angle omega` | Create a body and its first collider. Defaults to dynamic |
 | `at T attach BODY SHAPE x y angle hx hy mass` | Add a collider in the current center-of-mass frame |
 | `at T sensor BODY SHAPE x y angle hx hy` | Add a massless overlap sensor in the same frame |
 | `at T remove-collider ID` | Retire any live collider, including the primary |
@@ -837,7 +935,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.10` produces the tag `v0.8.10`. Unchanged versions
+commit. For example, `0.8.11` produces the tag `v0.8.11`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -879,6 +977,9 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [density ID value]...
   [surface ID restitution static_mu dynamic_mu]...
   [filter|wall-filter ID category mask group sensor]...
+  [type ID dynamic|static|kinematic]...
+  [gravity-scale ID scale]...
+  [damping ID linear angular]...
   [lock ID bits]...
   [joint KIND A B ax ay bx by parameters...]...
   [collide J 0|1]...
@@ -895,7 +996,8 @@ integers, so `65536` means one unit.
 - Positions are centers of mass, positive Y points up and `ay` is gravity.
   Velocities are per second. Half-sizes and total body mass must be positive.
   Colliding solids can start touching. Their interiors must be disjoint.
-  Siblings, sensors, filtered pairs and pairs excluded by a joint may overlap.
+  Siblings, sensors, filtered pairs, pairs excluded by a joint and pairs
+  with no dynamic participant may overlap.
 - Angles increase counterclockwise in radians. A quarter turn is `102944`
   and angles wrap at `411775`. Angular velocity `omega` is in radians per second.
 - Restitution runs from `0` to `65536` (elastic). Pairs use the lower value.
@@ -916,6 +1018,13 @@ in input order before integration.
 
 | Command | Effect |
 | --- | --- |
+| `at T type ID KIND` | Switch to dynamic, static or kinematic motion |
+| `at T velocity ID vx vy omega` | Set linear and angular velocity on a dynamic or kinematic body |
+| `at T target ID x y angle` | Drive a kinematic body to a world pose over this tick |
+| `at T gravity-scale ID scale` | Set this body's gravity multiplier |
+| `at T damping ID linear angular` | Set both drag coefficients |
+| `at T force ID fx fy` | Add force at the center of mass for this tick |
+| `at T force-at ID fx fy rx ry` | Add force at a world-axis offset for this tick |
 | `at T torque ID tau` | Add torque for this tick only |
 | `at T kick ID jx jy rx ry` | Apply momentum at offset `(rx, ry)` from the center, measured along world axes |
 | `at T spin ID angle omega` | Set a non-overlapping orientation and angular velocity |
@@ -931,7 +1040,7 @@ in input order before integration.
 | `at T wake ID` | Wake the whole contact and joint island |
 | `at T remove ID` | Remove a body, its colliders and joints and wake its old island |
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
-| `at T gravity ay` | Change gravity and wake all bodies |
+| `at T gravity ay` | Change gravity and wake dynamic bodies |
 
 Use a joint ID `J` for the following commands. The [drive and limit
 settings](#motors-servos-and-limits) also accept the `at T` prefix.
@@ -955,7 +1064,8 @@ query T [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall 
 
 Tick zero observes the initial scene. Later queries run after the specified
 step, including that tick's edits. The `-final` modes accept only queries
-for the final tick. `awake` excludes sleeping bodies and keeps walls.
+for the final tick. `awake` excludes sleeping dynamics, static bodies
+and stationary kinematic bodies. It keeps legacy walls.
 In rigid worlds, `physical` excludes sensors and `mask` selects matching
 category bits. Queries include all categories and sensors by default,
 independently of the pair collision rules. In Rattle, start with
@@ -982,6 +1092,7 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
+| `BM` | tick, body ID, type (0 dynamic, 1 static, 2 kinematic), gravity scale, linear damping, angular damping |
 | `N` | tick, wall ID, first wall ID of chain, segment count, start x and y, end x and y |
 | `Z` | tick with a replacement geometry snapshot |
 | `M` | tick, body ID, total body mass at the snapshot |
@@ -1000,6 +1111,11 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `A` | tick, query index, surface distance, world point A x and y, world point B x and y, normal x and y from B toward A |
 | `O` | tick, query index, wall flag (0/1), ID of overlapping target |
 | `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
+
+Each frame omits `BM` for bodies with the default settings
+(`0,65536,0,0`). Use these defaults again whenever the row is absent.
+The sleeping flag in `B` also marks static and idle kinematic bodies.
+Their reported mass and inertia are the retained geometric values.
 
 The first frame includes `N` for each chain segment and, for compounds,
 `I` for each collider. A spawn, collider edit or static geometry addition
@@ -1173,6 +1289,8 @@ passage and casts. The [runtime checks](tests/check_runtime.py) cover
 ID stability, mass changes, joint anchors, sensor events and static edits.
 The [outline checks](tests/check_outlines.py) cover deterministic partitions,
 mass integrals, hidden edges, casts through recesses, CCD and edited seams.
+The [body motion checks](tests/check_body_motion.py) cover type changes,
+kinematic sweeps, sleeping riders, joint anchors, drag and force duration.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

@@ -158,8 +158,8 @@ pub(crate) fn prepare(bodies: &[Body], spins: &[Spin], states: &[Control], joint
     for (id, j) in joints.iter().enumerate() {
         if !j.live { continue; }
         let d = &j.def;
-        let s = states.get(d.a).expect("joint state");
-        if s.sleeping || s.frozen { continue; }
+        let s = states.get(j.participant(states)).expect("joint state");
+        if !s.dynamic() || s.sleeping || s.frozen { continue; }
         if let Some(mask) = only {
             if !*mask.get(s.island).expect("island") { continue; }
         }

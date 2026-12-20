@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 
 
 EVENT_ARGS = {
+    "velocity": 4, "target": 4, "force": 3, "force-at": 5, "damping": 3, "gravity-scale": 2,
     "gravity": 1, "wake": 1, "remove": 1, "remove-solid": 1, "torque": 2,
     "kick": 5, "spin": 3, "impulse": 3, "move": 3, "material": 3,
     "friction": 3, "solid-friction": 3, "surface": 4, "filter": 5, "wall-filter": 5,
@@ -15,7 +16,8 @@ EVENT_ARGS = {
 JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1, "spring": 3}
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
-FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
+BODY_TYPES = ("dynamic", "static", "kinematic")
+FIELDS = {"W": 1, "B": 8, "BM": 5, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
@@ -77,6 +79,7 @@ def scene(args, piece_counts=None):
         raise ValueError("body half sizes must be positive")
     walls, events, queries = [], [], []
     shapes = ["box"] * count
+    motion = [[0, 65536, 0, 0] for _ in bodies]
     parts = [[i, 0, 0, 0, *b[4:7]] for i, b in enumerate(bodies)]
     surfaces = [None] * count
     filters, wall_filters = [DEFAULT_FILTER] * count, []
@@ -141,7 +144,19 @@ def scene(args, piece_counts=None):
     for token in tokens:
         if token in ("at", "query"):
             expand()
-        if token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide"):
+        if token in ("type", "gravity-scale", "damping"):
+            owner = int(take())
+            if mode != "rigid" or events or queries or not 0 <= owner < count:
+                raise ValueError("place body settings before edits and queries in rigid scenes")
+            if token == "type":
+                motion[owner][0] = BODY_TYPES.index(take())
+            elif token == "gravity-scale":
+                motion[owner][1] = int(take())
+            else:
+                motion[owner][2:] = numbers(2)
+                if min(motion[owner][2:]) < 0:
+                    raise ValueError("negative damping")
+        elif token in ("joint", "lock", "limits", "motor", "drive", "servo", "collide"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place joint definitions before edits and queries in rigid scenes")
             if token == "joint":
@@ -228,9 +243,25 @@ def scene(args, piece_counts=None):
                 raise ValueError("schedule edits in tick order before queries")
             if action in GEOMETRY_EDITS and mode != "rigid":
                 raise ValueError("runtime geometry edits require rigid mode")
+            if action in ("type", "gravity-scale", "velocity", "target", "force", "force-at", "damping"):
+                if mode != "rigid":
+                    raise ValueError("body motion commands require rigid mode")
+                owner = int(take())
+                if not 0 <= owner < len(bodies):
+                    raise ValueError("unknown body ID")
+                values = [BODY_TYPES.index(take())] if action == "type" else numbers(EVENT_ARGS[action] - 1)
+                if action == "damping" and min(values) < 0:
+                    raise ValueError("negative damping")
+                events.append([tick, action, owner, *values])
+                continue
             if action in ("spawn", "attach", "sensor"):
                 owner = len(bodies) if action == "spawn" else int(take())
                 kind = take()
+                if action == "spawn":
+                    mode_id = BODY_TYPES.index(kind) if kind in BODY_TYPES else 0
+                    if kind in BODY_TYPES:
+                        kind = take()
+                    motion.append([mode_id, 65536, 0, 0])
                 if kind == "polygon":
                     radius, n = numbers(2)
                     if radius < 0 or not 3 <= n <= 64:
@@ -297,7 +328,7 @@ def scene(args, piece_counts=None):
                 raise ValueError("place wall bounds before edits and queries")
             add_wall([int(token), *numbers(3)], 0)
     expand()
-    return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies,
+    return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies, motion=motion,
                 outlines=outlines, generated=generated,
                 outlineArgs=source_args if outlines and piece_counts is None else None,
                 walls=walls, events=events, queries=queries, shapes=shapes, report=report,
@@ -348,6 +379,12 @@ def frames(stream, meta):
         live.difference_update(removals.get(tick, ()))
         if body_ids != live:
             raise ValueError(f"body IDs disagree with the scene at tick {tick}")
+        seen = set()
+        for owner, kind, _, linear, angular in frame["BM"]:
+            if (meta["mode"] != "rigid" or owner not in live or owner in seen
+                    or not 0 <= kind < len(BODY_TYPES) or min(linear, angular) < 0):
+                raise ValueError(f"invalid body motion at tick {tick}")
+            seen.add(owner)
         linked.difference_update(removed_joints.get(tick, ()))
         if tick in removals:
             for i, joint in enumerate(meta["joints"]):
@@ -417,7 +454,7 @@ def frames(stream, meta):
             if frame is not None:
                 validate()
                 yield frame
-            frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [], "J": [],
+            frame = {"tick": tick, "active": values[0], "B": [], "BM": [], "R": [], "P": [], "J": [],
                      "N": [], "M": [], "I": [], "X": [], "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()

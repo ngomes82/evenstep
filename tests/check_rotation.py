@@ -104,6 +104,9 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick]["limited"] = True
         elif tag in ("B", "R"):
             frames[tick][tag][row[0]] = row[1:]
+        elif tag == "BM":
+            assert len(row) == 5 and row[0] not in frames[tick].get(tag, {}), line
+            frames[tick].setdefault(tag, {})[row[0]] = row[1:]
         elif tag == "Z":
             assert not row, line
             frames[tick]["snapshot"] = True

@@ -1,0 +1,82 @@
+//! Per-rigid-body settings. Keep Body literals compatible with the original
+//! axis-aligned API. Spin owns these settings throughout the body's lifetime.
+
+use crate::collision::Body;
+use crate::dynamics::velocity;
+use crate::integrator::TICK;
+use crate::rotation::{self, ONE, Spin};
+
+pub const DYNAMIC: u8 = 0;
+pub const STATIC: u8 = 1;
+pub const KINEMATIC: u8 = 2;
+
+#[derive(Drop)]
+pub struct BodyMotion {
+    kind: u8,
+    pub gravity_scale: i32,
+    linear: i32,
+    angular: i32,
+    pub(crate) force: (i128, i128),
+    pub(crate) target: bool,
+}
+
+impl BodyMotion {
+    pub fn new() -> Self {
+        Self { kind: DYNAMIC, gravity_scale: 65536, linear: 0, angular: 0,
+               force: (0, 0), target: false }
+    }
+
+    pub fn kind(&self) -> u8 { self.kind }
+    pub fn dynamic(&self) -> bool { self.kind == DYNAMIC }
+    pub fn fixed(&self) -> bool { self.kind == STATIC }
+    pub fn kinematic(&self) -> bool { self.kind == KINEMATIC }
+
+    pub fn set_kind(&mut self, kind: u8) -> Option<()> {
+        if kind > KINEMATIC { return None; }
+        self.kind = kind;
+        Some(())
+    }
+
+    pub fn damping(&self) -> (i32, i32) { (self.linear, self.angular) }
+
+    pub fn set_damping(&mut self, linear: i32, angular: i32) -> Option<()> {
+        if linear < 0 || angular < 0 { return None; }
+        self.linear = linear;
+        self.angular = angular;
+        Some(())
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self { kind: self.kind, gravity_scale: self.gravity_scale, linear: self.linear,
+               angular: self.angular, force: self.force, target: self.target }
+    }
+
+    pub(crate) fn gravity(&self, gravity: i32) -> i32 {
+        if !self.dynamic() { return 0; }
+        velocity((gravity as i128).saturating_mul(self.gravity_scale as i128), ONE)
+    }
+}
+
+// Implicit linear drag. For step h, v1 = (v0 + h*a) / (1 + h*c).
+// Preserve a constant acceleration over this prediction so CCD evaluates
+// the same quadratic and incoming velocity at every accepted time prefix.
+fn damp(speed: i32, acceleration: i128, coefficient: i32, duration: i64) -> i32 {
+    if coefficient == 0 { return velocity(acceleration, 1); }
+    let hz = (TICK as i128).saturating_mul(60);
+    let c = coefficient as i128;
+    let drive = acceleration.saturating_mul(ONE).saturating_sub(c.saturating_mul(speed as i128));
+    velocity(drive.saturating_mul(hz), hz.saturating_mul(ONE).saturating_add(c.saturating_mul(duration as i128)))
+}
+
+pub(crate) fn acceleration(body: &Body, spin: &Spin, gravity: i32, duration: i64) -> (i32, i32, i32) {
+    let m = &spin.motion;
+    if !m.dynamic() { return (0, 0, 0); }
+    let mass = body.mass as i128;
+    let ax = m.force.0.saturating_mul(ONE).checked_div(mass).expect("positive mass");
+    let ay = m.force.1.saturating_mul(ONE).checked_div(mass).expect("positive mass")
+        .saturating_add(m.gravity(gravity) as i128);
+    let alpha = rotation::acceleration(body, spin);
+    (damp(body.velocity.0, ax, m.linear, duration),
+     damp(body.velocity.1, ay, m.linear, duration),
+     damp(spin.omega, alpha as i128, m.angular, duration))
+}

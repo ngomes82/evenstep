@@ -1,4 +1,4 @@
-# A fast disk bounces off locked rounded triangles, diamonds and a central hexagon.
+# A fast disk bounces off static rounded triangles, diamonds and a central hexagon.
 rigid --stats --events --substeps 2 --iterations 8 --friction 1966 1311 rk4 -131072 720 6
 -124518 301466 622592 -524288 17039 17039 65536 63570 0 0
 -196608 131072 0 0 65536 58687 65536 64225 13107 0
@@ -12,15 +12,15 @@ rigid --stats --events --substeps 2 --iterations 8 --friction 1966 1311 rk4 -131
 -327680 327680 327680 353894
 shape 0 circle
 shape 1 polygon 14418 3 51118 0 -25559 44270 -25559 -44270
-lock 1 7
+type 1 static
 shape 2 polygon 14418 4 51118 0 0 51118 -51118 0 0 -51118
-lock 2 7
+type 2 static
 shape 3 polygon 14418 6 51118 0 25559 44270 -25559 44270 -51118 0 -25559 -44270 25559 -44270
-lock 3 7
+type 3 static
 shape 4 polygon 14418 4 51118 0 0 51118 -51118 0 0 -51118
-lock 4 7
+type 4 static
 shape 5 polygon 14418 3 51118 0 -25559 44270 -25559 -44270
-lock 5 7
+type 5 static
 at 220 impulse 0 -229376 557056
 at 470 impulse 0 393216 720896
 query 0 distance 0 1

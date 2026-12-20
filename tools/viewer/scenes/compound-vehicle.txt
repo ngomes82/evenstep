@@ -13,7 +13,7 @@ shape 4 polygon 5243 4 -78643 -22282 78643 -22282 51773 22282 -51773 22282
 shape 1 circle
 shape 2 circle
 shape 3 polygon 1638 4 -131072 -9175 131072 -9175 29491 18350 -29491 18350
-lock 3 7
+type 3 static
 joint revolute 1 0 0 0 -81920 -60730
 joint revolute 2 0 0 0 81920 -60730
 motor 0 -393216 983040

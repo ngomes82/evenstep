@@ -76,6 +76,8 @@ function outlineEdges(ctx, poly, scale, split) {
 
 export function color(b) {
   if (b.frozen) return '#fb8177';
+  if (b.kind === 1) return '#91a6c6';
+  if (b.kind === 2) return '#42e2d2';
   if (b.sleep) return '#8999b3';
   if (b.poly?.seams != null) {
     const id = on('pieces') ? b.id : b.owner;
@@ -330,7 +332,7 @@ export class Viewport {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(-b.a);
-    ctx.fillStyle = ink + (selected ? '83' : b.sleep ? '24' : '53');
+    ctx.fillStyle = ink + (selected ? '83' : b.sleep && !b.kind ? '24' : '53');
     ctx.strokeStyle = marked ? '#ffed97' : ink;
     ctx.lineWidth = selected || marked ? 2 : 1.35;
     if (b.filter[3]) {
@@ -393,6 +395,17 @@ export class Viewport {
       ctx.textBaseline = 'middle';
       ctx.fillStyle = '#f0f6ff';
       ctx.fillText(b.id, x, y - (on('centers') ? 15 : 0));
+    }
+    if (on('forces')) {
+      for (const {fx, fy, rx, ry} of b.forces) {
+        const length = Math.hypot(fx, fy);
+        if (!length) continue;
+        const scale = clamp(Math.sqrt(length) * 6, 20, 130) / length;
+        const px = this.X(b.x + rx), py = this.Y(b.y + ry);
+        ctx.fillStyle = '#ff82c6';
+        dot(ctx, px, py, 3.5);
+        arrow(ctx, px, py, fx * scale, -fy * scale, '#ff82c6');
+      }
     }
     if (on('vectors')) {
       const length = Math.hypot(b.vx, b.vy);

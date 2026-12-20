@@ -507,7 +507,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
                         continue;
                     }
                 }
-                if !physical(colliders, &mut sensors, id, true, *b) { continue; }
+                if !physical(colliders, &mut sensors, id, true, *b) || !state.dynamic() { continue; }
                 let wall = solids.get(*b).expect("wall");
                 search(a, &Path::wall(wall, duration, colliders.edge(*b)), (owner, owner), &mut best, limits, stats);
             }
@@ -516,6 +516,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
             let other = states.get(colliders.owner(*peer)).expect("peer");
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
                 if !physical(colliders, &mut sensors, id, false, *peer) { continue; }
+                if !state.dynamic() && !other.dynamic() { continue; }
                 let b = paths.get(*peer).expect("peer path");
                 search(a, b, (owner, colliders.owner(*peer)), &mut best, limits, stats);
             }
@@ -568,7 +569,11 @@ pub(crate) fn propagate(states: &mut [Control]) {
 }
 
 fn mark(states: &[Control], budgets: &mut [Budget], id: usize, impact: bool) {
-    let root = states.get(id).expect("participant").island;
+    let state = states.get(id).expect("participant");
+    // A stationary support never consumes its riders' impact budgets.
+    // A moving platform still needs a safe stop for unresolved sweeps.
+    if !state.dynamic() && state.sleeping { return; }
+    let root = state.island;
     let budget = budgets.get_mut(root).expect("budget");
     if impact { budget.hit = true; } else { budget.stop = true; }
 }

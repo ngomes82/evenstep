@@ -1,0 +1,20 @@
+# B0 carries a stack by friction. B1 raises B5. Both start at rest.
+rigid --stats --events --substeps 4 --iterations 12 --friction 65536 52429 rk4 -642908 540 7
+-314573 0 0 0 163840 16384 65536 0 0 0
+262144 -98304 0 0 117965 16384 65536 0 0 0
+-340787 49152 0 0 32768 32768 65536 0 0 0
+-340787 114688 0 0 32768 32768 65536 0 0 0
+-235930 49152 0 0 32768 32768 65536 0 0 0
+262144 -49152 0 0 32768 32768 131072 0 0 0
+0 -180224 0 0 557056 16384 65536 0 0 0
+type 0 kinematic
+type 1 kinematic
+type 6 static
+at 61 velocity 0 131072 0 0
+at 91 velocity 1 0 98304 0
+at 181 velocity 0 0 0 0
+at 241 velocity 1 0 0 0
+at 271 velocity 0 -131072 0 0
+at 301 velocity 1 0 -98304 0
+at 391 velocity 0 0 0 0
+at 451 velocity 1 0 0 0

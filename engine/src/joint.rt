@@ -103,6 +103,13 @@ pub struct Joint {
 }
 
 impl Joint {
+    pub(crate) fn participant(&self, states: &[Control]) -> usize {
+        if !states.get(self.def.a).expect("joint A").dynamic() {
+            if let Some(b) = self.def.b { return b; }
+        }
+        self.def.a
+    }
+
     pub(crate) fn bind(def: JointDef, spins: &[Spin]) -> Option<Self> {
         if def.kind < DISTANCE || def.kind > ROPE || !def.motor.valid(def.kind)
             || !def.valid_limits(def.limits) { return None; }
@@ -162,12 +169,35 @@ pub(crate) fn link(joints: &[Joint], spins: &mut [Spin], colliders: &mut Collide
     }
 }
 
-pub(crate) fn support(joints: &[Joint], spins: &[Spin], states: &mut [Control]) {
+pub(crate) fn support(joints: &[Joint], spins: &[Spin], states: &mut [Control],
+                      contacts: &[crate::contacts::Contact], gravity: i32) {
+    let mut loads = Vec::new();
     for (id, spin) in spins.iter().enumerate() {
-        if spin.locks.y { states.get_mut(id).expect("locked body").supported = true; }
+        let g = spin.motion.gravity(gravity);
+        loads.push(g);
+        states.get_mut(id).expect("body").supported = spin.locks.y || g == 0;
     }
     loop {
         let mut changed = false;
+        // Each body needs support on its own gravity-facing side. Zero
+        // gravity and prescribed poses are roots, including inverted stacks.
+        for c in contacts.iter() {
+            if !c.vertical { continue; }
+            let a = *loads.get(c.a).expect("load");
+            if a != 0 && (a < 0) == (c.normal > 0)
+                && (c.wall || states.get(c.b).expect("base").supported)
+                && !states.get(c.a).expect("owner").supported {
+                states.get_mut(c.a).expect("owner").supported = true;
+                changed = true;
+            }
+            if c.wall { continue; }
+            let b = *loads.get(c.b).expect("load");
+            if b != 0 && (b < 0) == (c.normal < 0) && states.get(c.a).expect("base").supported
+                && !states.get(c.b).expect("peer").supported {
+                states.get_mut(c.b).expect("peer").supported = true;
+                changed = true;
+            }
+        }
         for j in joints.iter() {
             if !j.live { continue; }
             let a = j.def.a;

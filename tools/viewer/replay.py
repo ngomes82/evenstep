@@ -23,7 +23,7 @@ CONTACT_EDITS = {"contact-material", "wall-material", "rule", "wall-rule"}
 FIELDS = {"W": 1, "B": 8, "BM": 5, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1,
-          "IM": 9, "RM": 6, "HS": 2, "JB": 5, "JM": 2}
+          "IM": 9, "RM": 6, "HS": 2, "JB": 5, "JM": 2, "PF": 9, "PW": 13, "PM": 7}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
                   "add-solid", "add-trigger", "add-chain", "remove-chain"}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
@@ -47,6 +47,9 @@ def scene(args, piece_counts=None):
     if mode not in ("rigid", "scene"):
         raise ValueError("use rigid or scene, with output for every tick")
     head = take()
+    profile = head == "--profile"
+    if profile:
+        head = take()
     if mode == "rigid" and head == "--stats":
         head = take()
     report = head == "--events"
@@ -401,7 +404,7 @@ def scene(args, piece_counts=None):
                 parts=parts, surfaces=surfaces, friction=friction,
                 materials=materials, wallMaterials=wall_materials, rules=rules, impactThreshold=impact_threshold,
                 filters=filters, wallFilters=wall_filters, joints=joints, locks=locks,
-                substeps=substeps, iterations=iterations)
+                substeps=substeps, iterations=iterations, profile=profile)
 
 
 def frames(stream, meta):
@@ -429,6 +432,8 @@ def frames(stream, meta):
     def validate():
         nonlocal meta
         tick = frame["tick"]
+        if tick and meta["profile"] and not all(key in frame for key in ("PF", "PW", "PM")):
+            raise ValueError(f"incomplete profile at tick {tick}")
         if meta["hashes"] and "stateHash" not in frame:
             raise ValueError(f"missing state hash at tick {tick}")
         if tick == 0 and meta["outlineArgs"]:
@@ -560,7 +565,12 @@ def frames(stream, meta):
                 raise ValueError(f"invalid impact on line {line}")
             if tag == "RM" and values[-2] < 0:
                 raise ValueError(f"invalid rolling resistance on line {line}")
-        if tag == "HS":
+        if tag in ("PF", "PW", "PM"):
+            if (not meta["profile"] or not tick or tag in frame or min(values) < 0
+                    or (tag == "PF" and values[1] != frame["active"])):
+                raise ValueError(f"invalid {tag} profile at tick {tick}")
+            frame[tag] = values
+        elif tag == "HS":
             absolute, value = values
             if "stateHash" in frame or absolute != tick or not 0 <= value < 1 << 64:
                 raise ValueError(f"invalid state hash at tick {tick}")

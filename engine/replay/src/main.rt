@@ -140,6 +140,7 @@ fn run() -> Option<()> {
     // The original gravity command puts acceleration and ticks after its body.
     let mut euler = false;
     let mut stats = false;
+    let mut profile = false;
     let mut report_events = false;
     let mut hashes = false;
     let mut verify = false;
@@ -154,6 +155,10 @@ fn run() -> Option<()> {
     let mut friction = evenstep::Friction::zero();
     let (count, header) = if multi {
         let mut setting = args.next()?;
+        if persistent && setting.as_str() == "--profile" {
+            profile = true;
+            setting = args.next()?;
+        }
         if rigid && setting.as_str() == "--stats" {
             stats = true;
             setting = args.next()?;
@@ -636,12 +641,12 @@ fn run() -> Option<()> {
                 let mut restored = evenstep::IndexedWorld::<evenstep::Exhaustive>::from_snapshot(bytes.as_slice())?;
                 if !restored.is_rigid() { return None; }
                 return scene_replay::run(&mut restored, ticks, events.as_slice(), requests.as_slice(),
-                                         euler, final_only, stats, report_events, hashes, verify, &save, true);
+                                         euler, final_only, stats, report_events, hashes, verify, profile, &save, true);
             }
             let mut restored = world::World::from_snapshot(bytes.as_slice())?;
             if restored.is_rigid() != rigid { return None; }
             return scene_replay::run(&mut restored, ticks, events.as_slice(), requests.as_slice(),
-                                     euler, final_only, stats, report_events, hashes, verify, &save, true);
+                                     euler, final_only, stats, report_events, hashes, verify, profile, &save, true);
         }
         if exhaustive {
             let mut scene = evenstep::IndexedWorld::rigid_with_joints(
@@ -652,7 +657,7 @@ fn run() -> Option<()> {
             scene.set_impact_threshold(impact_threshold)?;
             scene.set_all_friction(friction)?;
             return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
-                                     euler, final_only, stats, report_events, hashes, verify, &save, false);
+                                     euler, final_only, stats, report_events, hashes, verify, profile, &save, false);
         }
         let mut scene = if rigid {
             world::World::rigid_with_joints(bodies, spins, solids, gravity, settings,
@@ -667,7 +672,7 @@ fn run() -> Option<()> {
             scene.set_all_friction(friction)?;
         }
         return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
-                                 euler, final_only, stats, report_events, hashes, verify, &save, false);
+                                 euler, final_only, stats, report_events, hashes, verify, profile, &save, false);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
         return None;
@@ -698,6 +703,7 @@ fn main() -> u8 {
         eprintln!("       at tick remove-collider|remove-sensor id | add-solid|add-trigger left bottom right top");
         eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
         eprintln!("       [--impact-threshold speed] before --substeps. [at tick] contact-material|wall-material id belt_speed rolling_length one_way");
+        eprintln!("       --profile before all options emits per-step PF timing, PW work and PM memory rows.");
         eprintln!("       after --events: [--hashes] [--check-rollback] [--save tick path]. Use --load path ticks to branch.");
         eprintln!("       [at tick] rule|wall-rule collider peer ignore|default|surface restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");

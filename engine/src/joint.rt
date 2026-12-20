@@ -162,7 +162,8 @@ pub struct Joint {
     pub def: JointDef,
     pub(crate) live: bool,
     pub(crate) reference: i128,
-    pub(crate) cache: Vec<i128>,
+    // Five fixed solver slots, contiguous with their owning joint.
+    pub(crate) cache: [i128; 5],
     pub(crate) linear: (i128, i128),
     pub(crate) angular: i128,
     pub(crate) motor_impulse: i128,
@@ -186,8 +187,7 @@ impl Joint {
             reference = if def.kind == GEAR { reference.saturating_add(gear_offset(phase, def.gear_ratio)) }
                 else { reference.saturating_sub(phase) };
         }
-        let mut cache = Vec::new();
-        for _ in 0..5 { cache.push(0i128); }
+        let cache = [0i128; 5];
         Some(Self { def, live: true, reference, cache, linear: (0, 0), angular: 0,
                     motor_impulse: 0, ramp: None })
     }
@@ -265,8 +265,8 @@ pub(crate) fn link(joints: &[Joint], spins: &mut [Spin], colliders: &mut Collide
 }
 
 pub(crate) fn support(joints: &[Joint], spins: &[Spin], states: &mut [Control],
-                      contacts: &[crate::contacts::Contact], gravity: i32) {
-    let mut loads = Vec::new();
+                      contacts: &[crate::contacts::Contact], gravity: i32, loads: &mut Vec<i32>) {
+    loads.clear();
     for (id, spin) in spins.iter().enumerate() {
         let g = spin.motion.gravity(gravity);
         loads.push(g);

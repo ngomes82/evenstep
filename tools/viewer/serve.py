@@ -191,6 +191,7 @@ def main():
     group.add_argument("--executable", type=Path, help="run a local replay executable instead of Docker")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open", action="store_true", help="open the default browser")
+    parser.add_argument("--profile", action="store_true", help="show step timing, work and memory")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     args = options.args
@@ -204,6 +205,8 @@ def main():
             path = options.scene or DEMOS.get(options.demo, DEFAULT)
             title = path.stem.replace("-", " ").replace("_", " ").capitalize()
             args = shlex.split(path.read_text(encoding="utf-8-sig"), comments=True)
+        if options.profile and args[1:2] != ["--profile"]:
+            args.insert(1, "--profile")
         meta = scene(args)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

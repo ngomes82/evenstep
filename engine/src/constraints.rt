@@ -6,7 +6,7 @@ use crate::dynamics::{Control, velocity};
 use crate::integrator::{Integrator, TICK};
 
 #[derive(Drop)]
-struct Row {
+pub(crate) struct Row {
     mass: i128,
     free: i128,
     momentum: i128,
@@ -75,8 +75,9 @@ fn resting(rows: &[Row], c: &Contact, threshold: i32) -> bool {
 pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
                                   states: &mut [Control], order: &mut Vec<usize>,
                                   vertical: bool, gravity: i32, integrator: &I,
-                                  iterations: u32, threshold: i32) {
-    let mut rows = Vec::new();
+                                  iterations: u32, threshold: i32, rows: &mut Vec<Row>,
+                                  active: &mut Vec<usize>, profile: &mut crate::profile::StepStats) {
+    rows.clear();
     for (body, s) in bodies.iter().zip(states.iter()) {
         let (position, speed) = if vertical {
             (body.position.1, body.velocity.1)
@@ -96,7 +97,7 @@ pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
     if vertical {
         seed(rows.as_mut_slice(), contacts, order, states, gravity);
     }
-    let mut active = Vec::new();
+    active.clear();
     for (index, c) in contacts.iter_mut().enumerate() {
         if c.vertical != vertical || states.get(c.a).expect("owner").sleeping {
             continue;
@@ -108,6 +109,7 @@ pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
         active.push(index);
         apply(rows.as_mut_slice(), c, c.impulse);
     }
+    profile.solve(active.len(), 0, iterations);
     for _ in 0..iterations {
         for index in active.iter() {
             let c = contacts.get_mut(*index).expect("active contact");

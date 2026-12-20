@@ -33,6 +33,7 @@ python3 -B "$tests/check_outlines.py" "$work/run"
 python3 -B "$tests/check_body_motion.py" "$work/run"
 python3 -B "$tests/check_materials.py" "$work/run"
 python3 -B "$tests/check_snapshots.py" "$work/run"
+python3 -B "$tests/check_profile.py" "$work/run"
 if [[ " $* " == *" --bench "* ]]; then
     python3 -B "$tests/bench_rigid.py" "$work/run"
 fi

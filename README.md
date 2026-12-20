@@ -27,7 +27,27 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.14 · Advanced constraints
+## v0.8.15 · Performance profiling and memory reuse
+
+Measure step latency, solver work and retained buffer capacity on your own
+machine. Run a single workload or inspect a mechanism in the viewer.
+
+```sh
+docker compose run --rm -T rattle bash /tests/bench.sh --scene gears --backend tree
+python3 tools/viewer/serve.py --demo wheel-suspension --profile
+```
+
+Worlds now reuse prediction, contact, solver and CCD buffers across ticks.
+Each joint stores five impulses inline. CCD trajectories refer to geometry
+by stable slot and reuse transformed polygon storage. Scratch storage stays
+out of snapshots, forks and state hashes. EVSN stays at format 2.
+
+Use `world.step_stats()` for deterministic work counts, `world.memory_stats()`
+for selected capacity totals and `world.release_scratch()` to discard spare
+step buffers after a large rollout. The [profiling guide](docs/performance.md)
+explains the timing boundary, benchmark workloads and memory accounting.
+
+## Advanced constraints
 
 Build a sprung axle, couple two shafts or release a load when its joint
 fails. The new [joint settings](#motors-servos-and-limits) include brakes,
@@ -1213,7 +1233,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.14` produces the tag `v0.8.14`. Unchanged versions
+commit. For example, `0.8.15` produces the tag `v0.8.15`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -1241,7 +1261,7 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+rigid [--profile] [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [--impact-threshold speed] [--substeps N] [--iterations N]
   [--broad-phase tree|exhaustive] [--limits events intervals]
   [--friction static_mu dynamic_mu]
@@ -1273,7 +1293,7 @@ rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [at T action args...]...
   [query T filters... operation args...]...
 
-rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+rigid [--profile] [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [--broad-phase tree|exhaustive] [rk4|euler] --load PATH ticks
   [at T action args...]... [query T filters... operation args...]...
 ```
@@ -1380,6 +1400,7 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | --- | --- |
 | `W` | tick, number of bodies active at the start of the step |
 | `HS` | with `--hashes`, local tick, absolute world tick, unsigned decimal state hash |
+| `PF`, `PW`, `PM` | with `--profile`, [timing, work and capacity](docs/performance.md#replay-rows) after each completed step, including in final-only mode |
 | `L` | tick where at least one island stopped early, omitted on complete ticks |
 | `D` | with `--stats`, tick, pair checks, interval visits, swept impacts, island event limits, pair search limits, time precision stops, limited body count |
 | `Q` | with `--stats`, tick, queries, visits, candidates, reinserts, rotations, body height, wall height, body perimeter ratio, wall perimeter ratio |
@@ -1603,8 +1624,8 @@ To include the optional 10,000-body workloads, run
 
 Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`
 for optional JSON benchmark results. Small scenes run on both backends.
-The 1,024 and 10,000 body grids use the tree and report final-tick counters
-to keep trace size bounded. The [engineering targets](docs/engine-direction.md)
+The 1,024 and 10,000 body grids use the tree. Profiles include every tick
+even when the replay only prints the final body poses. The [engineering targets](docs/engine-direction.md)
 describe how to evaluate each subsystem against Box2D and Rapier. No
 cross-engine performance comparison has been established.
 

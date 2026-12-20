@@ -205,7 +205,7 @@ pub(crate) fn world<B: SnapshotBackend>(w: &IndexedWorld<B>) -> Option<()> {
     if !w.index.backend.check_backend(proxies.as_slice(), fixed.as_slice()) { return None; }
     for j in w.joints.iter() {
         let d = &j.def;
-        if j.cache.len() != 5 || !d.valid() || (j.ramp.is_some() && d.motor.mode != 4) { return None; }
+        if !d.valid() || (j.ramp.is_some() && d.motor.mode != 4) { return None; }
         if j.live && !w.states.get(d.a)?.live { return None; }
         w.spins.get(d.a)?;
         if let Some(b) = d.b {

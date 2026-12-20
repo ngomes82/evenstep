@@ -336,8 +336,8 @@ fn step<B: BroadPhase>(world: &mut IndexedWorld<B>, euler: bool) {
 
 // Opt-in determinism diagnostic. Capture after commands, before integration,
 // so the restored rollout must also consume pending forces and edits.
-fn checked_step<B: SnapshotBackend>(world: &mut IndexedWorld<B>, euler: bool,
-                                    history: &mut Rollback<B>) -> Option<()> {
+fn expected_step<B: SnapshotBackend>(world: &IndexedWorld<B>, euler: bool,
+                                     history: &mut Rollback<B>) -> Option<Vec<u8>> {
     let before = world.tick();
     let bytes = world.snapshot();
     history.capture(world);
@@ -350,17 +350,35 @@ fn checked_step<B: SnapshotBackend>(world: &mut IndexedWorld<B>, euler: bool,
     if branch.snapshot() != bytes || history.branch(before.saturating_add(1)).is_some() { return None; }
     step(&mut branch, euler);
     if branch.snapshot() != expected { return None; }
-    world.restore(bytes.as_slice())?;
-    if world.snapshot() != bytes { return None; }
-    step(world, euler);
-    if world.snapshot() != expected { return None; }
-    Some(())
+    branch.release_scratch();
+    if branch.snapshot() != expected { return None; }
+    branch.restore(bytes.as_slice())?;
+    if branch.snapshot() != bytes { return None; }
+    step(&mut branch, euler);
+    if branch.snapshot() != expected { return None; }
+    // Keep the original world's buffers hot, compare against a cold restore.
+    Some(expected)
+}
+
+#[unconfined]
+fn report_profile<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, elapsed: u128) {
+    let p = world.step_stats();
+    println!("PF,{},{},{},{},{},{},{},{},{},{}", tick, elapsed, world.last_active(),
+             p.substeps, p.flights, p.refreshes, p.solves, p.contact_rows, p.joint_rows, p.row_visits);
+    let q = world.broad_phase_stats();
+    let c = world.ccd_stats();
+    println!("PW,{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, q.queries, q.visits,
+             q.candidates, q.reinserts, q.rotations, c.pairs, c.intervals, c.impacts, c.event_limits,
+             c.search_limits, c.precision_limits, c.sensor_limits, c.limited_bodies);
+    let m = world.memory_stats();
+    println!("PM,{},{},{},{},{},{},{},{}", tick, m.body_bytes, m.joint_bytes, m.contact_bytes,
+             m.flight_bytes, m.solver_bytes, m.ccd_bytes, m.other_bytes);
 }
 
 #[unconfined]
 pub fn run<B: SnapshotBackend>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Event],
                                requests: &[queries::Request], euler: bool, final_only: bool,
-                               stats: bool, report_events: bool, hashes: bool, verify: bool,
+                               stats: bool, report_events: bool, hashes: bool, verify: bool, profile: bool,
                                save: &Option<(u32, String)>, resumed: bool) -> Option<()> {
     checkpoint(world, 0, save)?;
     if !final_only || ticks == 0 {
@@ -379,14 +397,23 @@ pub fn run<B: SnapshotBackend>(world: &mut IndexedWorld<B>, ticks: u32, events: 
                 }
             }
         }
-        if verify { checked_step(world, euler, &mut history)?; }
-        else { step(world, euler); }
+        let expected = if verify { expected_step(world, euler, &mut history)? } else { Vec::new() };
+        let elapsed = if profile {
+            let start = std::time::Instant::now();
+            step(world, euler);
+            start.elapsed().as_nanos()
+        } else {
+            step(world, euler);
+            0u128
+        };
+        if verify && world.snapshot() != expected { return None; }
         checkpoint(world, tick, save)?;
         if !final_only || tick == ticks {
             frame(world, tick, stats, report_events, final_only || changed, changed, hashes);
             changed = false;
             queries::observe(world, tick, requests)?;
         }
+        if profile { report_profile(world, tick, elapsed); }
     }
     Some(())
 }

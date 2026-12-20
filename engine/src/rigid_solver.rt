@@ -8,6 +8,7 @@ use crate::joint::Joint;
 use crate::joint_solver;
 use crate::material::ImpactEvent;
 use crate::rotation::{self, ONE, Spin};
+use crate::profile::{bytes, StepStats};
 
 // K maps raw momentum into raw normal speed. Extra bits keep inverse
 // masses nonzero even at the upper end of the Q16.16 mass range.
@@ -40,6 +41,22 @@ struct Row {
     tangent: Tangent,
     roll_k: i128,
     roll: i128,
+}
+
+#[derive(Drop)]
+pub(crate) struct Rows {
+    contacts: Vec<Row>,
+    joints: Vec<joint_solver::Row>,
+}
+
+impl Rows {
+    pub(crate) fn new() -> Self {
+        Self { contacts: Vec::new(), joints: Vec::new() }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        bytes(&self.contacts).saturating_add(bytes(&self.joints))
+    }
 }
 
 fn arm(body: &Body, p: Pair, n: Pair) -> i128 {
@@ -416,9 +433,11 @@ fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128,
 pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                     contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool,
                     leaving: Option<&[bool]>, only_islands: Option<&[bool]>,
-                    joints: &mut [Joint], duration: i64) {
-    let mut joint_rows = joint_solver::prepare(bodies, spins, states, joints, duration, only_islands);
-    let mut rows = Vec::new();
+                    joints: &mut [Joint], duration: i64, scratch: &mut Rows, profile: &mut StepStats) {
+    let joint_rows = &mut scratch.joints;
+    joint_solver::prepare(bodies, spins, states, joints, duration, only_islands, joint_rows);
+    let rows = &mut scratch.contacts;
+    rows.clear();
     for (index, c) in contacts.iter_mut().enumerate() {
         let owner = states.get(c.participant(states)).expect("owner");
         if let Some(only) = only_islands {
@@ -436,6 +455,8 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
             rows.push(prepare(bodies, spins, c, index, threshold, warm));
         }
     }
+    profile.solve(rows.len(), joint_rows.len(), iterations);
+    if rows.is_empty() && joint_rows.is_empty() { return; }
     for row in rows.iter() {
         apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load,
               row.tangent.load);

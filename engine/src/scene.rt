@@ -16,6 +16,7 @@ use crate::joint::{self, Joint, JointBreak, JointDef, MotionLocks, Motor};
 use crate::joint_solver;
 use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
 use crate::obb;
+use crate::profile::{StepStats, Workspace};
 use crate::query::{CastHit, Query, QueryBox, QueryFilter, QueryTarget};
 use crate::rigid;
 use crate::rigid_solver;
@@ -42,6 +43,8 @@ pub type World = IndexedWorld<DynamicTree>;
 
 #[derive(Drop)]
 pub struct IndexedWorld<B: BroadPhase> {
+    pub(crate) work: Workspace,
+    pub(crate) profile: StepStats,
     pub(crate) tick: u64,
     pub(crate) index: Index<B>,
     pub(crate) bodies: Vec<Body>,
@@ -155,6 +158,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             for _ in solids.iter() { solid_friction.push(Friction::zero()); }
         }
         let mut world = Self {
+            work: Workspace::new(), profile: StepStats::empty(),
             tick: 0, index, bodies, spins, solids, body_friction, solid_friction, states,
             default_friction: Friction::zero(),
             colliders, tracker: Tracker::new(),
@@ -171,26 +175,27 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     fn refresh(&mut self) {
-        let next = if !self.colliders.rigid {
-            let contacts = contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
-                                             self.states.as_mut_slice(), self.contacts.as_slice());
-            let mut pairs = Vec::new();
-            for c in contacts.iter() {
-                pairs.push(ContactPair { a: c.a, b: c.b, collider_a: c.a, collider_b: c.b,
-                                         wall: c.wall, sensor: false });
+        let work = &mut self.work.refresh;
+        if !self.colliders.rigid {
+            contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(), self.states.as_mut_slice(),
+                              self.contacts.as_slice(), &mut work.contacts);
+            work.pairs.clear();
+            for c in work.contacts.iter() {
+                work.pairs.push(ContactPair { a: c.a, b: c.b, collider_a: c.a, collider_b: c.b,
+                                              wall: c.wall, sensor: false });
             }
-            self.tracker.reconcile(pairs);
-            contacts
+            self.tracker.reconcile(&mut work.pairs);
         } else {
             obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
                          self.states.as_mut_slice(), self.contacts.as_slice(), &mut self.index,
-                         &self.colliders, &mut self.tracker)
-        };
-        self.install(next);
+                         &self.colliders, &mut self.tracker, work);
+        }
+        self.install();
     }
 
-    fn install(&mut self, next: Vec<Contact>) {
-        self.contacts = next;
+    fn install(&mut self) {
+        self.work.refresh.count = self.work.refresh.count.saturating_add(1);
+        std::mem::swap(&mut self.contacts, &mut self.work.refresh.contacts);
         self.mix_friction(false);
         contacts::islands(self.states.as_mut_slice(), self.contacts.as_slice(), self.joints.as_slice());
         self.activate(None);
@@ -201,7 +206,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
     fn activate(&mut self, edited: Option<usize>) {
         // A newly touching awake box and a sleeping tower must already
         // share one activation state before the next constraint pass.
-        let mut changed = Vec::new();
+        let changed = &mut self.work.changed;
+        changed.clear();
         for _ in self.states.iter() {
             changed.push(false);
         }
@@ -224,11 +230,11 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         if platforms {
             for c in self.contacts.iter() {
-                if !c.wall { self.wake_rider(c.a, c.b, changed.as_mut_slice()); }
+                if !c.wall { Self::wake_rider(self.states.as_slice(), c.a, c.b, changed.as_mut_slice()); }
             }
             for j in self.joints.iter() {
                 if !j.live { continue; }
-                if let Some(b) = j.def.b { self.wake_rider(j.def.a, b, changed.as_mut_slice()); }
+                if let Some(b) = j.def.b { Self::wake_rider(self.states.as_slice(), j.def.a, b, changed.as_mut_slice()); }
             }
         }
         for s in self.states.iter_mut() {
@@ -241,9 +247,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
     }
 
-    fn wake_rider(&self, a: usize, b: usize, changed: &mut [bool]) {
-        let first = self.states.get(a).expect("first");
-        let second = self.states.get(b).expect("second");
+    fn wake_rider(states: &[Control], a: usize, b: usize, changed: &mut [bool]) {
+        let first = states.get(a).expect("first");
+        let second = states.get(b).expect("second");
         if first.dynamic() == second.dynamic() { return; }
         let (base, rider) = if first.dynamic() { (b, first.island) } else { (a, second.island) };
         if *changed.get(base).expect("support") { *changed.get_mut(rider).expect("rider") = true; }
@@ -483,8 +489,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
         } else { Some(&self.collider(id)?.filter) }
     }
 
-    // The primary CCD path takes its geometry from Spin. Keep its topology
-    // synchronized with the live collider used by contacts and queries.
+    // Keep the primary body's geometry synchronized with the collider
+    // store used by CCD, contacts and queries.
     fn refresh_outline(&mut self, id: usize) {
         self.colliders.rebuild_seams(id).expect("bound outline");
         let root = self.colliders.get(self.colliders.root(id)).expect("primary");
@@ -1347,6 +1353,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
+        self.profile = StepStats::empty();
+        self.work.refresh.count = 0;
         self.tick = self.tick.saturating_add(1);
         self.tracker.step();
         self.breaks.clear();
@@ -1357,54 +1365,59 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if !self.awake {
             return;
         }
-        let mut previous = Vec::new();
-        let mut normals = Vec::new();
+        self.work.previous.clear();
         for (body, s) in self.bodies.iter().zip(self.states.iter()) {
-            previous.push(body.position);
-            normals.push((0i32, 0i32));
+            self.work.previous.push(body.position);
             if s.live && !s.sleeping {
                 self.last_active = self.last_active.saturating_add(1);
             }
         }
         if self.colliders.rigid {
             self.step_rigid(integrator);
-            self.update_sleep(previous.as_slice());
+            self.update_sleep();
             return;
         }
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
-        let mut order = Vec::new();
+        self.profile.substeps = 1;
+        self.work.normals.clear();
+        for _ in self.bodies.iter() { self.work.normals.push((0i32, 0i32)); }
+        self.work.order.clear();
         constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
-                           &mut order, false, 0, integrator, iterations, threshold);
+                           &mut self.work.order, false, 0, integrator, iterations, threshold,
+                           &mut self.work.axes, &mut self.work.active, &mut self.profile);
         dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
-                            false, 0, normals.as_mut_slice(), self.states.as_mut_slice(), threshold);
+                            false, 0, self.work.normals.as_mut_slice(), self.states.as_mut_slice(),
+                            threshold, &mut self.work.paths);
         // A platform may have slid out from under a box on this very tick.
-        if self.moved(previous.as_slice(), false) {
+        if self.moved(self.work.previous.as_slice(), false) {
             self.refresh();
         }
-        order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+        contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity, &mut self.work.order);
         constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
-                           &mut order, true, self.gravity, integrator, iterations, threshold);
+                           &mut self.work.order, true, self.gravity, integrator, iterations, threshold,
+                           &mut self.work.axes, &mut self.work.active, &mut self.profile);
         dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
-                            true, self.gravity, normals.as_mut_slice(), self.states.as_mut_slice(), threshold);
-        for (s, n) in self.states.iter_mut().zip(normals.iter()) {
+                            true, self.gravity, self.work.normals.as_mut_slice(), self.states.as_mut_slice(),
+                            threshold, &mut self.work.paths);
+        for (s, n) in self.states.iter_mut().zip(self.work.normals.iter()) {
             if s.live && !s.sleeping && (s.quiet == self.settings.sleep_ticks || n.0 != 0 || n.1 != 0) {
                 s.disturbed = true;
             }
         }
-        if self.moved(previous.as_slice(), true) {
+        if self.moved(self.work.previous.as_slice(), true) {
             self.refresh();
-            let _order = contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity);
+            contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity, &mut self.work.order);
         }
-        self.update_sleep(previous.as_slice());
+        self.update_sleep();
     }
 
     // Include every impact pass in the fixed substep's net reaction. Mark
     // both ends before the single refresh so every detached island wakes,
     // even if several links in a chain fail together.
-    fn check_breaks(&mut self, watched: &[(usize, (i128, i128), i128)], step: u32, duration: i64) {
+    fn check_breaks(&mut self, step: u32, duration: i64) {
         let before = self.breaks.len();
-        for entry in watched.iter() {
+        for entry in self.work.watched.iter() {
             let j = self.joints.get_mut(entry.0).expect("watched joint");
             if let Some(event) = j.failure(entry.0, step, duration, entry.1, entry.2) {
                 self.states.get_mut(j.def.a).expect("joint A").disturbed = true;
@@ -1419,27 +1432,27 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if self.breaks.len() != before {
             joint::link(self.joints.as_slice(), self.spins.as_mut_slice(), &mut self.colliders);
             self.refresh();
-            ccd::propagate(self.states.as_mut_slice());
+            ccd::propagate(self.states.as_mut_slice(), &mut self.work.ccd);
         }
     }
 
     fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
-        let mut flights = rigid::Flights::new();
+        self.work.flights.begin_tick();
         for state in self.states.iter_mut() {
             state.frozen = false;
             state.ccd_events = 0;
         }
         let count = self.substeps();
-        let mut watched = Vec::new();
+        self.profile.substeps = count as u64;
         let mut start = 0i64;
         for i in 1..=count {
             let end = TICK.saturating_mul(i as i64).checked_div(count as i64).expect("positive substeps");
             let duration = end.saturating_sub(start);
-            watched.clear();
+            self.work.watched.clear();
             for (id, j) in self.joints.iter_mut().enumerate() {
                 if !j.live { continue; }
                 if j.def.break_force > 0 || j.def.break_torque > 0 {
-                    watched.push((id, j.linear, j.angular));
+                    self.work.watched.push((id, j.linear, j.angular));
                 }
                 if j.def.motor.mode == 4 {
                     let s = self.states.get(j.participant(self.states.as_slice())).expect("motor body");
@@ -1448,9 +1461,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
                     }
                 }
             }
-            flights.restart();
-            self.substep(integrator, &mut flights, duration, TICK.saturating_sub(end));
-            self.check_breaks(watched.as_slice(), i, duration);
+            self.work.flights.restart();
+            self.substep(integrator, duration, TICK.saturating_sub(end));
+            self.check_breaks(i, duration);
             start = end;
         }
         for s in self.states.iter() {
@@ -1468,7 +1481,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
         }
         joint::support(self.joints.as_slice(), self.spins.as_slice(), self.states.as_mut_slice(),
-                       self.contacts.as_slice(), self.gravity);
+                       self.contacts.as_slice(), self.gravity, &mut self.work.loads);
         for c in self.contacts.iter() {
             if c.belt_speed != 0 && c.friction.static_mu > 0 {
                 let id = c.participant(self.states.as_slice());
@@ -1483,29 +1496,30 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
     }
 
-    fn substep<I: Integrator>(&mut self, integrator: &I, flights: &mut rigid::Flights,
+    fn substep<I: Integrator>(&mut self, integrator: &I,
                               mut remaining: i64, later: i64) {
         let iterations = self.settings.iterations;
         let threshold = self.settings.bounce_threshold;
         // Each pass either consumes time or freezes the unresolved pair's
         // islands. A stopped island never re-enters this tick's active set.
         while remaining > 0 {
-            let (hit, shapes) = rigid::advance(
+            let elapsed = rigid::advance(
                 self.bodies.as_mut_slice(), self.spins.as_mut_slice(), self.states.as_mut_slice(),
-                self.solids.as_slice(), self.contacts.as_mut_slice(), flights,
+                self.solids.as_slice(), self.contacts.as_mut_slice(), &mut self.work,
                 self.gravity, remaining, integrator, iterations, threshold,
                 &self.ccd_limits, &mut self.ccd_stats, &mut self.index, &self.colliders,
-                &mut self.tracker, self.joints.as_mut_slice(),
+                &mut self.tracker, self.joints.as_mut_slice(), &mut self.profile,
             );
-            remaining = remaining.saturating_sub(hit.time);
+            remaining = remaining.saturating_sub(elapsed);
             // Build all simultaneous contacts at the swept pose, before
             // rounding the centers and angles for the public frame.
-            let next = obb::refresh_shapes(shapes.as_slice(), self.solids.as_slice(),
-                                           self.states.as_mut_slice(), self.contacts.as_slice(),
-                                           &mut self.index, &self.colliders, &mut self.tracker);
-            self.install(next);
-            ccd::propagate(self.states.as_mut_slice());
-            let mut impacts = Vec::new();
+            obb::refresh_shapes(&mut self.work.refresh, self.solids.as_slice(),
+                                self.states.as_mut_slice(), self.contacts.as_slice(),
+                                &mut self.index, &self.colliders, &mut self.tracker);
+            self.install();
+            ccd::propagate(self.states.as_mut_slice(), &mut self.work.ccd);
+            let impacts = &mut self.work.flights.impacts;
+            impacts.clear();
             for (i, c) in self.contacts.iter().enumerate() {
                 let incoming = rigid_solver::motion(self.bodies.as_slice(), self.spins.as_slice(), c);
                 if incoming.2 > self.tracker.impact_threshold as i128 {
@@ -1514,9 +1528,10 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
             rigid_solver::solve(self.bodies.as_mut_slice(), self.spins.as_mut_slice(),
                                 self.states.as_slice(), self.contacts.as_mut_slice(),
-                                iterations, threshold, false, None, None, self.joints.as_mut_slice(), 0);
+                                iterations, threshold, false, None, None, self.joints.as_mut_slice(), 0,
+                                &mut self.work.solver, &mut self.profile);
             rigid_solver::report(self.contacts.as_slice(), impacts.as_slice(), &mut self.tracker.impacts);
-            ccd::charge(&hit, self.states.as_mut_slice(), remaining.saturating_add(later),
+            ccd::charge(&mut self.work.ccd, self.states.as_mut_slice(), remaining.saturating_add(later),
                         &self.ccd_limits, &mut self.ccd_stats);
         }
         // Reconcile the final quantized pose with the contact cache.
@@ -1539,10 +1554,13 @@ impl<B: BroadPhase> IndexedWorld<B> {
         false
     }
 
-    fn update_sleep(&mut self, previous: &[(i32, i32)]) {
+    fn update_sleep(&mut self) {
+        self.profile.refreshes = self.work.refresh.count;
+        let previous = self.work.previous.as_slice();
         let limit = self.settings.sleep_speed as i64;
         let delay = self.settings.sleep_ticks;
-        let mut quiet = Vec::new();
+        let quiet = &mut self.work.quiet;
+        quiet.clear();
         for _ in self.states.iter() {
             quiet.push(delay);
         }

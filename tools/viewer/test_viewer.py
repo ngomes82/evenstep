@@ -17,6 +17,17 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_step_profile(self):
+        meta = scene(f"rigid --profile 0 1 1 {BOX} 0 0".split())
+        stream = ("W,0,0\n" + BODY + ROTATION + "W,1,1\n"
+                  + BODY.replace("B,0,", "B,1,") + ROTATION.replace("R,0,", "R,1,")
+                  + "PF,1,12345,1,1,1,2,2,0,0,0\nPW,1,1,0,0,0,0,0,0,0,0,0,0,0,0\n")
+        with self.assertRaisesRegex(ValueError, "incomplete profile"):
+            list(frames(io.StringIO(stream), meta))
+        _, last = frames(io.StringIO(stream + "PM,1,256,0,0,2048,0,0,128\n"), meta)
+        self.assertEqual(last["PF"][0], 12345)
+        self.assertEqual(sum(last["PM"]), 2432)
+
     def test_advanced_joints(self):
         for name, kind in (("wheel-suspension", "wheel"), ("gear-train", "gear"),
                            ("breakaway", "rope"), ("motor-controls", "prismatic")):

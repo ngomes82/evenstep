@@ -8,6 +8,7 @@ use crate::dynamics::Control;
 use crate::material;
 use crate::obb::{self, Rect};
 use crate::polygon::Polygon;
+use crate::profile::bytes;
 use crate::terrain::Edge;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
@@ -57,8 +58,10 @@ pub(crate) struct Path {
     w: i128,
     h: i128,
     round: i128,
-    polygon: Option<Polygon>,
-    edge: Option<Edge>,
+    // The collider store is immutable for a flight. Keep stable handles
+    // here instead of cloning geometry into every trajectory.
+    polygon: Option<usize>,
+    edge: Option<usize>,
     duration: i64,
 }
 
@@ -93,7 +96,7 @@ fn curvature(slope: i32, first: i32, duration: i64) -> i128 {
 
 impl Path {
     pub(crate) fn new(b: &Body, s: &Spin, carry: Pose, slope: (i32, i32, i32),
-                      first: (i32, i32, i32), duration: i64, offset: (i32, i32)) -> Self {
+                      first: (i32, i32, i32), duration: i64, offset: (i32, i32), slot: usize) -> Self {
         let x = wide(b.position.0).saturating_add(carry.0);
         let y = wide(b.position.1).saturating_add(carry.1);
         let angle = wide(s.angle).saturating_add(carry.2);
@@ -107,13 +110,14 @@ impl Path {
                     curvature(slope.2, first.2, duration)),
             elapsed: 0,
             w: wide(b.half_size.0).saturating_sub(round),
-            h: wide(b.half_size.1).saturating_sub(round), round, duration, polygon: s.copy_polygon(),
+            h: wide(b.half_size.1).saturating_sub(round), round, duration,
+            polygon: if s.polygon().is_some() { Some(slot) } else { None },
         }
     }
 
     // Copy only the parent's COM trajectory. Evaluating the rotated offset
     // at every sample keeps an orbiting part on its arc between endpoints.
-    pub(crate) fn part(&self, c: &Collider) -> Self {
+    pub(crate) fn part(&self, c: &Collider, slot: usize) -> Self {
         let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
         Self {
             start: self.start, edge: None, turns: self.turns, delta: self.delta, curve: self.curve,
@@ -121,7 +125,7 @@ impl Path {
             offset: c.offset, local_angle: wide(c.angle),
             w: wide(c.size.0).saturating_sub(round),
             h: wide(c.size.1).saturating_sub(round), round,
-            polygon: if let Some(p) = c.geometry() { Some(p.duplicate()) } else { None },
+            polygon: if c.geometry().is_some() { Some(slot) } else { None },
         }
     }
 
@@ -130,9 +134,10 @@ impl Path {
             .saturating_add(abs(wide(self.offset.0))).saturating_add(abs(wide(self.offset.1)))
     }
 
-    fn wall(s: &Aabb, duration: i64, segment: Option<&Edge>) -> Self {
+    fn wall(s: &Aabb, duration: i64, slot: usize, colliders: &Colliders) -> Self {
+        let segment = colliders.edge(slot);
         let r = if let Some(e) = segment { e.rect() } else { obb::fixed(s) };
-        let edge = if let Some(e) = segment { Some(e.duplicate(e.first)) } else { None };
+        let edge = if segment.is_some() { Some(slot) } else { None };
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
                offset: (0, 0), local_angle: 0,
                elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration, edge, polygon: None }
@@ -145,37 +150,42 @@ impl Path {
          self.start.2.saturating_add(offset(self.delta.2, self.curve.2, time, self.duration)))
     }
 
-    pub(crate) fn shape(&self, t: i64) -> Rect {
-        if let Some(edge) = self.edge.as_ref() { return edge.rect(); }
-        let p = self.pose(t);
-        let center = obb::local_center((p.0, p.1), p.2, self.offset);
-        let mut r = obb::oriented(center, p.2.saturating_add(self.local_angle), self.w, self.h);
-        r.round = self.round;
-        r.attach(self.polygon.as_ref());
+    fn geometry<'a>(&self, colliders: &'a Colliders) -> Option<&'a Polygon> {
+        colliders.get(self.polygon?)?.geometry()
+    }
+
+    fn segment<'a>(&self, colliders: &'a Colliders) -> Option<&'a Edge> {
+        colliders.edge(self.edge?)
+    }
+
+    fn shape(&self, t: i64, colliders: &Colliders) -> Rect {
+        if let Some(edge) = self.segment(colliders) { return edge.rect(); }
+        let mut r = Rect::empty();
+        self.resample(t, &mut r, colliders);
         r
     }
 
     // Keep the endpoint's vertex allocation when bisecting or advancing.
-    fn resample(&self, t: i64, r: &mut Rect) {
+    pub(crate) fn resample(&self, t: i64, r: &mut Rect, colliders: &Colliders) {
         if self.edge.is_some() { return; }
         let p = self.pose(t);
-        r.center = obb::local_center((p.0, p.1), p.2, self.offset);
-        r.u = rotation::axis_at(p.2.saturating_add(self.local_angle));
-        r.v = obb::tangent(r.u);
-        r.edges.clear();
-        r.attach(self.polygon.as_ref());
+        let center = obb::local_center((p.0, p.1), p.2, self.offset);
+        r.set(center, rotation::axis_at(p.2.saturating_add(self.local_angle)),
+              self.w, self.h, self.round, self.geometry(colliders));
     }
 
     // Bound each corner's departure from its endpoint chord with the
     // same translation and rotation error bounds as the interval search.
     // pose() includes elapsed time on flights reused across impact splits.
-    fn swept(&self, span: i64) -> Bounds {
-        let start = obb::bounds(&self.shape(0));
+    fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect) -> Bounds {
+        self.resample(0, r, colliders);
+        let start = obb::bounds(r);
         if self.delta.0 == 0 && self.delta.1 == 0 && self.delta.2 == 0
             && self.curve.0 == 0 && self.curve.1 == 0 && self.curve.2 == 0 {
             return start;
         }
-        let end = obb::bounds(&self.shape(span));
+        self.resample(span, r, colliders);
+        let end = obb::bounds(r);
         let bend = self.angular_bound(span).saturating_add(12);
         let x = bend.saturating_add(abs(self.deviation(self.curve.0, span)));
         let y = bend.saturating_add(abs(self.deviation(self.curve.1, span)));
@@ -275,7 +285,7 @@ fn nearest(x: i128) -> i32 {
 }
 
 #[derive(Drop)]
-pub(crate) struct Sweep {
+struct Sweep {
     pub time: i64,
     events: Vec<Event>,
 }
@@ -296,7 +306,7 @@ struct Event {
 fn record(best: &mut Sweep, pair: (usize, usize), time: i64, kind: u32) {
     if time < best.time {
         best.time = time;
-        best.events = Vec::new();
+        best.events.clear();
     }
     best.events.push(Event { a: pair.0, b: pair.1, kind });
 }
@@ -311,7 +321,8 @@ fn outside(start: i128, delta: i128, reach: i128) -> bool {
 // Try the cheap fixed-axis bounds first. When a face turns under a
 // sliding contact, a moving axis can certify much longer intervals.
 fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
-          limits: &CcdLimits, stats: &mut CcdStats, sides: (bool, bool)) {
+          limits: &CcdLimits, stats: &mut CcdStats, sides: (bool, bool),
+          pending: &mut Vec<(i64, i64)>, colliders: &Colliders) {
     if best.time == 0 { return; }
     stats.pairs = stats.pairs.saturating_add(1);
     let p = a.pose(0);
@@ -334,8 +345,8 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     if outside(x, dx, reach) || outside(y, dy, reach) {
         return;
     }
-    let mut a0 = a.shape(0);
-    let mut b0 = b.shape(0);
+    let mut a0 = a.shape(0, colliders);
+    let mut b0 = b.shape(0, colliders);
     let mut from = 0i64;
     if !material::front(&a0, &b0, sides) {
         // A jump can clear the entire deck and land again in the same
@@ -350,11 +361,11 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
             .checked_div(bend.saturating_mul(2)).expect("positive curvature");
         if peak <= 0 || peak >= best.time as i128 { return; }
         from = peak as i64;
-        a.resample(from, &mut a0);
-        b.resample(from, &mut b0);
+        a.resample(from, &mut a0, colliders);
+        b.resample(from, &mut b0, colliders);
         if !material::front(&a0, &b0, sides) { return; }
     }
-    if let Some(edge) = b.edge.as_ref() {
+    if let Some(edge) = b.segment(colliders) {
         if !edge.front(a0.center) { return; }
     }
     let initial = obb::separation(&a0, &b0).0;
@@ -374,10 +385,11 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     let contact_limit = if initial <= UNIT / 2 {
         limit.saturating_add(uncertainty).saturating_add(12)
     } else { limit };
-    let mut pending = Vec::new();
+    // Early hits and budget stops can leave unfinished intervals.
+    pending.clear();
     pending.push((from, best.time));
-    let mut a1 = a.shape(best.time);
-    let mut b1 = b.shape(best.time);
+    let mut a1 = a.shape(best.time, colliders);
+    let mut b1 = b.shape(best.time, colliders);
     let mut to = best.time;
     let mut budget = limits.intervals;
     while let Some((lo, hi)) = pending.pop() {
@@ -390,13 +402,13 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         stats.intervals = stats.intervals.saturating_add(1);
         let span = hi.saturating_sub(lo);
         if lo != from {
-            a.resample(lo, &mut a0);
-            b.resample(lo, &mut b0);
+            a.resample(lo, &mut a0, colliders);
+            b.resample(lo, &mut b0, colliders);
             from = lo;
         }
         if hi != to {
-            a.resample(hi, &mut a1);
-            b.resample(hi, &mut b1);
+            a.resample(hi, &mut a1, colliders);
+            b.resample(hi, &mut b1, colliders);
             to = hi;
         }
         let (left, n) = obb::separation(&a0, &b0);
@@ -442,7 +454,7 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
             // endpoint SAT minimum can mistake an exit for an entry.
             // Use the same normal cone as the final manifold. An internal
             // endpoint must never stop a flight or consume an island event.
-            if let Some(edge) = b.edge.as_ref() {
+            if let Some(edge) = b.segment(colliders) {
                 if !edge.accepts(a1.center, m) { return; }
             }
             if !material::facing(&a1, &b1, sides, m) || !material::front(&a1, &b1, sides) { return; }
@@ -484,33 +496,66 @@ fn physical(colliders: &Colliders, sensors: &mut Vec<ContactPair>,
 }
 
 fn observe(a: &Path, b: &Path, pair: &ContactPair, span: i64,
-           limits: &CcdLimits, tracker: &mut Tracker, stats: &mut CcdStats) {
+           limits: &CcdLimits, tracker: &mut Tracker, stats: &mut CcdStats,
+           result: &mut Sweep, pending: &mut Vec<(i64, i64)>, colliders: &Colliders) {
     // Ordinary transitions are emitted by the endpoint cache. A transient
     // crossing has no overlap at either end and needs a separate sweep.
-    if span == 0 || obb::separation(&a.shape(0), &b.shape(0)).0 <= UNIT / 2
-        || obb::separation(&a.shape(span), &b.shape(span)).0 <= UNIT / 2 { return; }
-    let mut result = Sweep { time: span, events: Vec::new() };
+    if span == 0 || obb::separation(&a.shape(0, colliders), &b.shape(0, colliders)).0 <= UNIT / 2
+        || obb::separation(&a.shape(span, colliders), &b.shape(span, colliders)).0 <= UNIT / 2 { return; }
+    result.time = span;
+    result.events.clear();
     let mut work = CcdStats::empty();
-    search(a, b, (pair.a, pair.b), &mut result, limits, &mut work, (false, false));
+    search(a, b, (pair.a, pair.b), result, limits, &mut work, (false, false), pending, colliders);
     for event in result.events.iter() {
         if event.kind == IMPACT { tracker.crossing(pair); }
         else { stats.sensor_limits = stats.sensor_limits.saturating_add(1); }
     }
 }
 
+// One search stack per world. Sensor sweeps share that stack but must
+// never overwrite the physical hit list used to charge island budgets.
+#[derive(Drop)]
+pub(crate) struct Scratch {
+    best: Sweep,
+    observed: Sweep,
+    pending: Vec<(i64, i64)>,
+    sensors: Vec<ContactPair>,
+    stopped: Vec<bool>,
+    budgets: Vec<Budget>,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            best: Sweep { time: 0, events: Vec::new() },
+            observed: Sweep { time: 0, events: Vec::new() },
+            pending: Vec::new(), sensors: Vec::new(), stopped: Vec::new(), budgets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        bytes(&self.best.events).saturating_add(bytes(&self.observed.events))
+            .saturating_add(bytes(&self.pending)).saturating_add(bytes(&self.sensors))
+            .saturating_add(bytes(&self.stopped)).saturating_add(bytes(&self.budgets))
+    }
+}
+
 pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
                                       duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
                                       index: &mut Index<B>, colliders: &Colliders,
-                                      tracker: &mut Tracker) -> Sweep {
+                                      tracker: &mut Tracker, scratch: &mut Scratch, shapes: &mut [Rect]) -> i64 {
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
         if colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
-            index.update(false, id, path.swept(duration));
+            index.update(false, id, path.swept(duration, colliders, shapes.get_mut(id).expect("shape")));
         }
     }
-    let mut best = Sweep { time: duration, events: Vec::new() };
-    let mut sensors = Vec::new();
+    let best = &mut scratch.best;
+    best.time = duration;
+    best.events.clear();
+    let sensors = &mut scratch.sensors;
+    sensors.clear();
     for (id, a) in paths.iter().enumerate() {
         let owner = colliders.owner(id);
         let state = states.get(owner).expect("owner");
@@ -520,41 +565,41 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
             for b in index.query(true, area, solids.len()).iter() {
                 if let Some(edge) = colliders.edge(*b) {
                     if tracker.passes(id, *b) { continue; }
-                    if !edge.front(a.shape(0).center) {
+                    if !edge.front(a.shape(0, colliders).center) {
                         if crate::broad_phase::overlaps(area, obb::bounds(&edge.rect())) {
                             tracker.passing.push((id, *b));
                         }
                         continue;
                     }
                 }
-                if !physical(colliders, &mut sensors, id, true, *b) || !state.dynamic() { continue; }
+                if !physical(colliders, sensors, id, true, *b) || !state.dynamic() { continue; }
                 let wall = solids.get(*b).expect("wall");
-                search(a, &Path::wall(wall, duration, colliders.edge(*b)), (owner, owner), &mut best,
-                       limits, stats, colliders.sides(id, true, *b));
+                search(a, &Path::wall(wall, duration, *b, colliders), (owner, owner), best,
+                       limits, stats, colliders.sides(id, true, *b), &mut scratch.pending, colliders);
             }
         }
         for peer in index.query(false, area, id).iter() {
             let other = states.get(colliders.owner(*peer)).expect("peer");
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
-                if !physical(colliders, &mut sensors, id, false, *peer) { continue; }
+                if !physical(colliders, sensors, id, false, *peer) { continue; }
                 if !state.dynamic() && !other.dynamic() { continue; }
                 let b = paths.get(*peer).expect("peer path");
-                search(a, b, (owner, colliders.owner(*peer)), &mut best, limits, stats,
-                       colliders.sides(id, false, *peer));
+                search(a, b, (owner, colliders.owner(*peer)), best, limits, stats,
+                       colliders.sides(id, false, *peer), &mut scratch.pending, colliders);
             }
         }
     }
     for pair in sensors.iter() {
         let a = paths.get(pair.collider_a).expect("sensor owner");
         if pair.wall {
-            let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration, colliders.edge(pair.b));
-            observe(a, &wall, pair, best.time, limits, tracker, stats);
+            let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration, pair.b, colliders);
+            observe(a, &wall, pair, best.time, limits, tracker, stats, &mut scratch.observed, &mut scratch.pending, colliders);
         } else {
             let b = paths.get(pair.collider_b).expect("sensor peer");
-            observe(a, b, pair, best.time, limits, tracker, stats);
+            observe(a, b, pair, best.time, limits, tracker, stats, &mut scratch.observed, &mut scratch.pending, colliders);
         }
     }
-    best
+    best.time
 }
 
 #[derive(Drop)]
@@ -566,7 +611,7 @@ struct Budget {
 
 // A stopped island remains an obstacle. A new contact with it must not
 // apply impulses from a later time to bodies already held at a safe pose.
-pub(crate) fn propagate(states: &mut [Control]) {
+pub(crate) fn propagate(states: &mut [Control], scratch: &mut Scratch) {
     let mut any = false;
     for s in states.iter() {
         if s.live && s.frozen {
@@ -575,7 +620,8 @@ pub(crate) fn propagate(states: &mut [Control]) {
         }
     }
     if !any { return; }
-    let mut stopped = Vec::new();
+    let stopped = &mut scratch.stopped;
+    stopped.clear();
     for _ in states.iter() { stopped.push(false); }
     for s in states.iter() {
         if s.live && s.frozen {
@@ -602,10 +648,12 @@ fn mark(states: &[Control], budgets: &mut [Budget], id: usize, impact: bool) {
 
 // Simultaneous impacts consume one event per connected component. Merged
 // components inherit the highest use count. Split members keep that count.
-pub(crate) fn charge(hit: &Sweep, states: &mut [Control], remaining: i64,
+pub(crate) fn charge(scratch: &mut Scratch, states: &mut [Control], remaining: i64,
                      limits: &CcdLimits, stats: &mut CcdStats) {
+    let hit = &scratch.best;
     if hit.events.is_empty() { return; }
-    let mut budgets = Vec::new();
+    let budgets = &mut scratch.budgets;
+    budgets.clear();
     for _ in states.iter() {
         budgets.push(Budget { used: 0, hit: false, stop: false });
     }

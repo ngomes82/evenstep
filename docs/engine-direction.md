@@ -17,7 +17,7 @@ against other engines are still unmeasured.
 | Materials and joints | Restitution, angular inertia and two-coefficient Coulomb friction on rigid bodies and walls. [Replay checks](../tests/check_friction.py) cover breakaway, stopping distance and impact momentum. | Measure creep and breakaway on inclines once rotated static surfaces are available. Add joints with limits and motors using the same island graph. Track drift and motor work under mass ratios from 1 to 1000. |
 | Activation and events | Persistent contacts, stable IDs, island sleep and wake, local CCD limits | Profile incremental merges, deferred splits and separate sleeping storage. Require unaffected islands to finish each tick. Add ordered begin, end, impact and sensor events, including contacts that appear and vanish within a tick. |
 | Determinism and rollback | Stable pair traversal and independent process comparisons | Compare every tick across compiler versions, CPU types and worker counts before claiming portability. Snapshot poses, velocities, pending inputs, cached impulses, sleep state and ID allocation. Restore mid-impact sequences and require exact replay of the remaining ticks. |
-| Parallelism and hardware | Scalar CPU and repeated scans, with temporary allocations per sweep | Profile scratch reuse, contiguous active arrays and batching first. Use stable graph coloring for independent constraints. Require identical per-tick state before enabling parallel, SIMD or GPU backends. Measure sustained simulation steps per second and memory per active body. |
+| Parallelism and hardware | Scalar CPU, reusable world buffers, inline joint caches and [step profiles](performance.md) | Measure active-array compaction and batching before changing traversal order. Use stable graph coloring for independent constraints. Require identical per-tick state before enabling parallel, SIMD or GPU backends. Measure sustained simulation steps per second and memory per active body. |
 | Library and delivery | Public Rattle target, separate CLI consumer, proof-enabled builds and versioned source and library archives | Track data format and API changes explicitly. Exercise clean downstream builds, supported compiler revisions and replay compatibility. Report which numerical routines have formal contracts separately from the coverage of replay tests. |
 
 ## Reference points
@@ -49,13 +49,11 @@ against other engines are still unmeasured.
 
 1. Run `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`.
    The [benchmark scenes](../tests/bench_rigid.py) specify all initial
-   values in raw units. Each JSON row includes the backend, five measured
-   durations, their median, tree quality and broad-phase and CCD counts.
-   Small scenes also report the first tick when every body sleeps.
-   Large grids record the last tick's counters only, as indicated by
-   `counter_scope`.
-   The timing includes launcher startup and final CSV output. Use it to
-   detect changes to Evenstep on the same host.
+   values in raw units. Each JSON row includes separate end-to-end and
+   step-only timings, final tree quality, retained capacity and all-tick
+   broad-phase, CCD and solver counts. Small scenes also report the first
+   tick when every body sleeps. See the [profiling guide](performance.md)
+   for sampling, scope and repeatability checks.
 2. For cross-engine measurements, port those scenes to version-pinned
    Box2D and Rapier 2D runners. Divide physical inputs by 65,536. Match
    mass, center inertia, gravity, zero friction, restitution, bounce

@@ -57,11 +57,28 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
-    pub(crate) fn attach(&mut self, polygon: Option<&Polygon>) {
+    pub(crate) fn empty() -> Self {
+        Self { center: (0, 0), u: (UNIT, 0), v: (0, UNIT), w: 0, h: 0,
+               round: 0, edges: Vec::new(), seams: Vec::new() }
+    }
+
+    pub(crate) fn set(&mut self, center: V, u: V, w: i128, h: i128, round: i128,
+                      polygon: Option<&Polygon>) {
+        self.center = center;
+        self.u = u;
+        self.v = tangent(u);
+        self.w = w;
+        self.h = h;
+        self.round = round;
+        self.edges.clear();
+        self.seams.clear();
+        self.attach(polygon);
+    }
+
+    fn attach(&mut self, polygon: Option<&Polygon>) {
         if let Some(p) = polygon {
             self.round = wide(p.radius());
             p.transform(self.center, self.u, self.v, &mut self.edges);
-            self.seams.clear();
             for link in p.seams.iter() {
                 let n = (dot(link.2, (self.u.0, self.v.0)), dot(link.2, (self.u.1, self.v.1)));
                 self.seams.push((link.0, n));
@@ -75,15 +92,23 @@ pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
     Rect { center, u, v: tangent(u), w, h, round: 0, edges: Vec::new(), seams: Vec::new() }
 }
 
-pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
-    let u = rotation::axis(spin.angle);
+// Stable slots let the swept and quantized poses reuse the same vertex
+// and seam allocations. A restored or forked world starts with no slots.
+pub(crate) fn fit(shapes: &mut Vec<Rect>, count: usize) {
+    while shapes.len() < count { shapes.push(Rect::empty()); }
+    while shapes.len() > count { let _ = shapes.pop(); }
+}
+
+fn moving_into(r: &mut Rect, body: &Body, spin: &Spin) {
     let round = if spin.rounded { wide(body.half_size.1) } else { 0 };
-    let mut r = Rect {
-        center: (wide(body.position.0), wide(body.position.1)),
-        u, v: tangent(u), w: wide(body.half_size.0).saturating_sub(round),
-        h: wide(body.half_size.1).saturating_sub(round), round, edges: Vec::new(), seams: Vec::new(),
-    };
-    r.attach(spin.polygon());
+    r.set((wide(body.position.0), wide(body.position.1)), rotation::axis(spin.angle),
+          wide(body.half_size.0).saturating_sub(round), wide(body.half_size.1).saturating_sub(round),
+          round, spin.polygon());
+}
+
+pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
+    let mut r = Rect::empty();
+    moving_into(&mut r, body, spin);
     r
 }
 
@@ -120,13 +145,16 @@ pub(crate) fn placed(body: &Body, spin: &Spin, c: &Collider) -> Rect {
 }
 
 pub(crate) fn attached(position: (i32, i32), angle: i32, c: &Collider, offset: (i32, i32)) -> Rect {
+    let mut r = Rect::empty();
+    attached_into(&mut r, position, angle, c, offset);
+    r
+}
+
+fn attached_into(r: &mut Rect, position: (i32, i32), angle: i32, c: &Collider, offset: (i32, i32)) {
     let center = local_center((wide(position.0), wide(position.1)), wide(angle), offset);
     let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
-    let mut r = oriented(center, wide(angle).saturating_add(wide(c.angle)),
-                         wide(c.size.0).saturating_sub(round), wide(c.size.1).saturating_sub(round));
-    r.round = round;
-    r.attach(c.geometry());
-    r
+    r.set(center, rotation::axis_at(wide(angle).saturating_add(wide(c.angle))),
+          wide(c.size.0).saturating_sub(round), wide(c.size.1).saturating_sub(round), round, c.geometry());
 }
 
 pub(crate) fn at(id: usize, bodies: &[Body], spins: &[Spin], colliders: &Colliders) -> Rect {
@@ -417,22 +445,33 @@ pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, dyn
 pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[Aabb],
                                      states: &mut [Control], old: &[Contact],
                                      index: &mut Index<B>, colliders: &Colliders,
-                                     tracker: &mut Tracker) -> Vec<Contact> {
-    let boxes = shapes(bodies, spins, colliders);
-    refresh_shapes(boxes.as_slice(), solids, states, old, index, colliders, tracker)
+                                     tracker: &mut Tracker, work: &mut crate::profile::Refresh) {
+    fit(&mut work.shapes, colliders.slots());
+    for (id, r) in work.shapes.iter_mut().enumerate() {
+        let c = colliders.get(id).expect("collider");
+        let b = bodies.get(c.owner).expect("owner");
+        let s = spins.get(c.owner).expect("spin");
+        if s.compound.0 == 0 { moving_into(r, b, s); }
+        else { attached_into(r, b.position, s.angle, c, c.offset); }
+    }
+    refresh_shapes(work, solids, states, old, index, colliders, tracker);
 }
 
-pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], states: &mut [Control],
+pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, solids: &[Aabb], states: &mut [Control],
                                             old: &[Contact], index: &mut Index<B>,
-                                            colliders: &Colliders, tracker: &mut Tracker) -> Vec<Contact> {
+                                            colliders: &Colliders, tracker: &mut Tracker) {
+    let boxes = work.shapes.as_slice();
     // Refresh even sleeping and frozen proxies. Their contacts still
     // carry cached loads, connect islands and participate in wake-up.
     for (a, r) in boxes.iter().enumerate() {
         if colliders.live(a) && states.get(colliders.owner(a)).expect("owner").live { index.update(false, a, bounds(r)); }
     }
-    let mut next = Vec::new();
-    let mut pairs = Vec::new();
-    let mut passing = Vec::new();
+    let next = &mut work.contacts;
+    let pairs = &mut work.pairs;
+    let passing = &mut work.passing;
+    next.clear();
+    pairs.clear();
+    passing.clear();
     for (a, r) in boxes.iter().enumerate() {
         if !colliders.live(a) || !states.get(colliders.owner(a)).expect("owner").live { continue; }
         let dynamic = states.get(colliders.owner(a)).expect("owner").dynamic();
@@ -445,14 +484,14 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], sta
                     continue;
                 }
             }
-            detect(&mut next, &mut pairs, colliders, a, *b, true, r, &target, dynamic);
+            detect(next, pairs, colliders, a, *b, true, r, &target, dynamic);
         }
         for b in index.query(false, area, a).iter() {
             let responsive = dynamic || states.get(colliders.owner(*b)).expect("peer").dynamic();
-            detect(&mut next, &mut pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
+            detect(next, pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
         }
     }
-    tracker.passing = passing;
+    std::mem::swap(&mut tracker.passing, passing);
     tracker.reconcile(pairs);
-    contacts::cache(states, old, next)
+    contacts::cache(states, old, next.as_mut_slice());
 }

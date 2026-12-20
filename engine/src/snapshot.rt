@@ -208,6 +208,24 @@ macro_rules! record {
 type V = (i128, i128);
 type Point = (i32, i32);
 
+// Preserve EVSN's length-prefixed encoding even though the solver now
+// stores these slots inline. Reject a wrong length before reading loads.
+type JointCache = [i128; 5];
+
+impl Binary for JointCache {
+    fn put(&self, out: &mut Writer) {
+        5usize.put(out);
+        for load in self.iter() { load.put(out); }
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        if usize::read(input)? != 5 { return None; }
+        let mut slots = [0i128; 5];
+        for load in slots.iter_mut() { *load = i128::read(input)?; }
+        Some(slots)
+    }
+    fn replica(&self) -> Self { *self }
+}
+
 record!(BodyMotion {
     kind: u8,
     gravity_scale: i32,
@@ -405,7 +423,7 @@ record!(Joint {
     def: JointDef,
     live: bool,
     reference: i128,
-    cache: Vec<i128>,
+    cache: JointCache,
     linear: (i128, i128),
     angular: i128,
     motor_impulse: i128,
@@ -559,6 +577,8 @@ macro_rules! world_fields {
             pub fn fork(&self) -> Self {
                 Self {
                     $($key: self.$key.replica(),)*
+                    work: crate::profile::Workspace::new(),
+                    profile: crate::profile::StepStats::empty(),
                     ccd_stats: self.ccd_stats.replica(),
                     index: Index {
                         backend: self.index.backend.fork_backend(),
@@ -588,6 +608,8 @@ macro_rules! world_fields {
                 let backend = B::read_backend(input.bytes)?;
                 let result = Self {
                     $($key,)*
+                    work: crate::profile::Workspace::new(),
+                    profile: crate::profile::StepStats::empty(),
                     ccd_stats, index: Index { backend, bounds, stats, hits: Vec::new() },
                 };
                 snapshot_check::world(&result)?;

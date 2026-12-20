@@ -25,7 +25,8 @@ The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three stat
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
 To switch scenes, stop the server, start it with a different `--demo` name
-and reload the page. Try the [compound demos](#compound-demos),
+and reload the page. Try the [terrain and runtime demos](#terrain-and-runtime-demos),
+[compound demos](#compound-demos),
 [polygon demos](#polygon-demos) or [joint demos](#joint-demos).
 Use `--help` to list all available names.
 
@@ -47,6 +48,43 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Terrain and runtime demos
+
+Run one command at a time from the repository root.
+
+```sh
+python3 tools/viewer/serve.py --demo terrain-run
+python3 tools/viewer/serve.py --demo terrain-loop
+python3 tools/viewer/serve.py --demo runtime-workshop
+```
+
+Under **Display layers**, enable **Terrain normals and IDs**. Each blue
+arrow points toward the blocking side. Labels such as **W4** identify
+wall slots. The dots mark shared vertices. Use **Contact normals** to
+compare each impact direction with the terrain arrows.
+
+| Demo | What to inspect |
+| --- | --- |
+| [`terrain-run`](scenes/terrain-run.txt) | Follow disk 2 as it rises through W4 from below. Watch the other shapes cross the joint between ramps W2 and W3. At tick 0 the downward ray hits the ramp and the upward ray passes through the floor. |
+| [`terrain-loop`](scenes/terrain-loop.txt) | The outer boundary faces inward and the diamond faces outward. Step from tick 239 to 240 to see the entire inner loop disappear. |
+| [`runtime-workshop`](scenes/runtime-workshop.txt) | Select body 0 and enable **Centers of mass**. Step through the edits below and scrub backward to inspect earlier collider layouts. |
+
+### Runtime workshop timeline
+
+| Tick | Change |
+| --- | --- |
+| 45 | The shuttle gains circular sensor C1. Its mass and center stay fixed relative to the chassis. |
+| 80 and 90 | Static trigger W2 appears, then body 1 spawns with collider C2. |
+| 120 | Bumper C3 adds mass. The center shifts toward it while the original chassis continues along its path. |
+| 185 and 190 | The sensor retires, followed by the bumper. Select the chassis to compare the mass and inertia with tick 120. |
+| 210 and 280 | The trigger retires, then body 1 disappears. |
+| 300 and 320 | Body 2 spawns with capsule C4. Gravity switches on. |
+| 360 and 365 | Both floor segments disappear and a lower rectangular floor arrives. |
+
+Use [runtime edit commands](../../README.md#edit-a-running-world) to write
+your own timeline. The body menu follows the live body IDs. The collider
+menu lists that body's surviving parts in attachment order.
+
 ## Compound demos
 
 Start the hammer from the repository root and open
@@ -59,7 +97,7 @@ python3 tools/viewer/serve.py --demo compound-hammer
 Pause with **Space** and enable **Centers of mass**. Click the handle,
 then the head. The **Body inspector** stays on body 0 and shows one center
 of mass, velocity, mass and inertia. The **Collider inspector** changes
-from collider 0 to collider 7. Compare their offsets, initial masses,
+from collider 0 to collider 7. Compare their offsets, part masses,
 filters and surface coefficients. Use the collider menu to reach parts
 that overlap on screen.
 
@@ -195,6 +233,7 @@ for the scene syntax.
 | Click a shape or select a collider ID | Inspect that part's shape, transform, filter and surface |
 | Click an anchor or select a joint ID | Inspect endpoints, position, limits, drive and loads |
 | Joints and anchors / Limits and motors | Toggle joint geometry and drive overlays in Display layers |
+| Terrain normals and IDs | Show the solid side, shared vertices and wall IDs of chain segments |
 | Target icon | Follow the selected body |
 | Drag, scroll, F | Pan, zoom or fit the current scene |
 | Panel icon | Show or hide the inspector and display layers |
@@ -228,10 +267,15 @@ zero. The `rigid-final` and `scene-final` commands omit intermediate frames.
 ## Other sources
 
 Use a local replay executable, a captured CSV file, or a live pipe. Supply
-the **same scene arguments** that produced the stream. CSV rows omit box
-sizes, wall geometry, joint definitions, lock masks, scheduled edits and
+the **same scene arguments** that produced the stream. The viewer uses
+them for shape kinds, rectangle bounds, joint definitions, lock masks, scheduled edits and
 query shapes. A jointed replay needs one `J` row per live joint in each
 frame, including tick zero. Evenstep emits these rows automatically.
+
+Keep the `N` rows for terrain edges. For runtime edits keep the `Z`
+markers and the accompanying `M`, `I`, `G`, `V` and `N` rows. Each snapshot
+replaces the previous geometry. The server retains the applicable snapshot
+for a browser that connects after the first frame has left the buffer.
 
 For compound recordings, keep the tick-zero `I` rows for every collider.
 They map the replay IDs to body IDs and supply the centered transforms.

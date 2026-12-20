@@ -19,7 +19,8 @@ def stable_ids(launcher):
     for t, ids in enumerate(expected):
         assert list(trace[t]["I"]) == ids and trace[t]["queries"][t] == [(0, i) for i in ids]
     assert trace[1]["I"][2][0] == 1 and trace[3]["I"][3][0] == 2
-    assert trace[3]["M"] == {0: ONE, 2: ONE} and trace[4]["M"][0] == 2 * ONE
+    assert trace[3]["M"] == {0: ONE, 2: ONE}, trace[3]
+    assert trace[4]["M"][0] == 2 * ONE, trace[4]
     assert list(trace[4]["B"]) == [0, 2]
 
 

@@ -121,6 +121,16 @@ function decode(frame) {
 
 function current() { return history.get(tick) || preview; }
 
+// The size of a list can stay constant across a removal and an insertion.
+// Compare slot IDs too, including when scrubbing back across the edit.
+function syncOptions(menu, items, selectedId, label) {
+  if (menu.options.length !== items.length ||
+      items.some((item, i) => menu.options[i].value !== String(item.id))) {
+    menu.replaceChildren(...items.map(item => new Option(label(item), item.id)));
+  }
+  if (selectedId !== null && menu.value !== String(selectedId)) menu.value = String(selectedId);
+}
+
 function inspectJoint(frame) {
   const list = frame.joints;
   const steps = meta.substeps ?? (list.length || (frame === preview && meta.joints.length) ? 4 : 1);
@@ -131,10 +141,7 @@ function inspectJoint(frame) {
   const menu = el('joint');
   const j = list.find(item => item.id === selectedJoint) || list[0];
   selectedJoint = j.id;
-  if (menu.options.length !== list.length || menu.value !== String(j.id)) {
-    menu.replaceChildren(...list.map(item => new Option('Joint ' + item.id + ' · ' + item.kind, item.id)));
-    menu.value = String(j.id);
-  }
+  syncOptions(menu, list, j.id, item => 'Joint ' + item.id + ' · ' + item.kind);
   const angular = j.kind === 'revolute' || j.kind === 'weld';
   const measure = n => angular ? (n * 180 / Math.PI).toFixed(1) + '°' : n.toFixed(3) + ' u';
   text('ends', j.a + ' ↔ ' + (j.b < 0 ? 'World' : j.b));
@@ -179,20 +186,14 @@ function updateInspector(frame) {
     selected = bodies[0]?.id ?? null;
     setFollow(false);
   }
-  if (menu.options.length !== bodies.length || (selected !== null && menu.value !== String(selected))) {
-    const options = bodies.map(b => new Option('Body ' + String(b.id).padStart(2, '0'), b.id));
-    menu.replaceChildren(...options);
-    menu.value = String(selected);
-  }
+  syncOptions(menu, bodies, selected, b => 'Body ' + String(b.id).padStart(2, '0'));
   const body = frame.byId.get(selected);
   const parts = body?.parts ?? [];
   const part = parts.find(p => p.id === selectedCollider) ?? parts[0];
   selectedCollider = part?.id ?? null;
   const picker = el('collider');
-  if (picker.options.length !== parts.length || (part && picker.value !== String(part.id))) {
-    picker.replaceChildren(...parts.map(p => new Option('Collider ' + p.id + (p.id === meta.primary[p.owner] ? ' · primary' : ''), p.id)));
-    picker.value = String(selectedCollider);
-  }
+  syncOptions(picker, parts, selectedCollider, p =>
+    'Collider ' + p.id + (p.id === meta.primary[p.owner] ? ' · primary' : ''));
   picker.disabled = parts.length < 2;
   for (const node of document.querySelectorAll('.partInfo')) node.hidden = !part ||
     (parts.length === 1 && part.id === meta.primary[part.owner] && !part.localAngle);

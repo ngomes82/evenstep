@@ -109,7 +109,7 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick]["snapshot"] = True
         elif tag in ("M", "N"):
             assert len(row) == (2 if tag == "M" else 7) and row[0] not in frames[tick].get(tag, {}), line
-            frames[tick].setdefault(tag, {})[row[0]] = row[1:]
+            frames[tick].setdefault(tag, {})[row[0]] = row[1] if tag == "M" else row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
         elif tag in ("G", "I"):

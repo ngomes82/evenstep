@@ -7,6 +7,7 @@ use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
 use crate::polygon::Polygon;
+use crate::terrain::Edge;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
 /// Per-island impact times and per-pair interval visits, respectively.
@@ -56,6 +57,7 @@ pub(crate) struct Path {
     h: i128,
     round: i128,
     polygon: Option<Polygon>,
+    edge: Option<Edge>,
     duration: i64,
 }
 
@@ -96,7 +98,7 @@ impl Path {
         let angle = wide(s.angle).saturating_add(carry.2);
         let round = if s.rounded { wide(b.half_size.1) } else { 0 };
         Self {
-            start: (x, y, angle), offset, local_angle: 0,
+            start: (x, y, angle), edge: None, offset, local_angle: 0,
             turns: s.phase.saturating_sub(s.angle as i128),
             delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
                     (slope.2 as i128).saturating_mul(duration as i128)),
@@ -113,7 +115,7 @@ impl Path {
     pub(crate) fn part(&self, c: &Collider) -> Self {
         let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
         Self {
-            start: self.start, turns: self.turns, delta: self.delta, curve: self.curve,
+            start: self.start, edge: None, turns: self.turns, delta: self.delta, curve: self.curve,
             elapsed: self.elapsed, duration: self.duration,
             offset: c.offset, local_angle: wide(c.angle),
             w: wide(c.size.0).saturating_sub(round),
@@ -127,11 +129,12 @@ impl Path {
             .saturating_add(abs(wide(self.offset.0))).saturating_add(abs(wide(self.offset.1)))
     }
 
-    fn wall(s: &Aabb, duration: i64) -> Self {
-        let r = obb::fixed(s);
+    fn wall(s: &Aabb, duration: i64, segment: Option<&Edge>) -> Self {
+        let r = if let Some(e) = segment { e.rect() } else { obb::fixed(s) };
+        let edge = if let Some(e) = segment { Some(e.duplicate(e.first)) } else { None };
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
                offset: (0, 0), local_angle: 0,
-               elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration, polygon: None }
+               elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration, edge, polygon: None }
     }
 
     fn pose(&self, t: i64) -> Pose {
@@ -142,6 +145,7 @@ impl Path {
     }
 
     pub(crate) fn shape(&self, t: i64) -> Rect {
+        if let Some(edge) = self.edge.as_ref() { return edge.rect(); }
         let p = self.pose(t);
         let center = obb::local_center((p.0, p.1), p.2, self.offset);
         let mut r = obb::oriented(center, p.2.saturating_add(self.local_angle), self.w, self.h);
@@ -152,6 +156,7 @@ impl Path {
 
     // Keep the endpoint's vertex allocation when bisecting or advancing.
     fn resample(&self, t: i64, r: &mut Rect) {
+        if self.edge.is_some() { return; }
         let p = self.pose(t);
         r.center = obb::local_center((p.0, p.1), p.2, self.offset);
         r.u = rotation::axis_at(p.2.saturating_add(self.local_angle));
@@ -330,6 +335,9 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
     }
     let mut a0 = a.shape(0);
     let mut b0 = b.shape(0);
+    if let Some(edge) = b.edge.as_ref() {
+        if !edge.front(a0.center) { return; }
+    }
     let initial = obb::separation(&a0, &b0).0;
     // The velocity solver already handled an initial touching face.
     // Allow half a raw unit of compression before requesting another
@@ -414,6 +422,11 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
             // long rotating tip across a thin obstacle. Never skip it.
             // Check the *original* plane as well. Looking only at the
             // endpoint SAT minimum can mistake an exit for an entry.
+            // Use the same normal cone as the final manifold. An internal
+            // endpoint must never stop a flight or consume an island event.
+            if let Some(edge) = b.edge.as_ref() {
+                if !edge.accepts(a1.center, m) { return; }
+            }
             let entering = initial > UNIT / 2 && right < left && right <= UNIT / 2;
             if (right <= contact_limit || entering) && end_gap >= limit.saturating_sub(UNIT) {
                 record(best, pair, hi, IMPACT);
@@ -469,7 +482,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
-        if states.get(colliders.owner(id)).expect("body").live {
+        if colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
             index.update(false, id, path.swept(duration));
         }
     }
@@ -478,13 +491,22 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
     for (id, a) in paths.iter().enumerate() {
         let owner = colliders.owner(id);
         let state = states.get(owner).expect("owner");
-        if !state.live { continue; }
+        if !colliders.live(id) || !state.live { continue; }
         let area = index.body_bounds(id);
         if !state.sleeping && !state.frozen {
             for b in index.query(true, area, solids.len()).iter() {
+                if let Some(edge) = colliders.edge(*b) {
+                    if tracker.passes(id, *b) { continue; }
+                    if !edge.front(a.shape(0).center) {
+                        if crate::broad_phase::overlaps(area, obb::bounds(&edge.rect())) {
+                            tracker.passing.push((id, *b));
+                        }
+                        continue;
+                    }
+                }
                 if !physical(colliders, &mut sensors, id, true, *b) { continue; }
                 let wall = solids.get(*b).expect("wall");
-                search(a, &Path::wall(wall, duration), (owner, owner), &mut best, limits, stats);
+                search(a, &Path::wall(wall, duration, colliders.edge(*b)), (owner, owner), &mut best, limits, stats);
             }
         }
         for peer in index.query(false, area, id).iter() {
@@ -499,7 +521,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
     for pair in sensors.iter() {
         let a = paths.get(pair.collider_a).expect("sensor owner");
         if pair.wall {
-            let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration);
+            let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration, colliders.edge(pair.b));
             observe(a, &wall, pair, best.time, limits, tracker, stats);
         } else {
             let b = paths.get(pair.collider_b).expect("sensor peer");

@@ -43,20 +43,25 @@ class Session:
         self.demand = 0
         self.next_tick = 0
         self.geometry = None
-        self.lead = max(2, min(12, 24000 // len(meta["parts"])))
-        self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // len(meta["parts"]))))
+        size = max(1, len(meta["parts"]) + len(meta["walls"]))
+        self.lead = max(2, min(12, 24000 // size))
+        self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // size)))
 
     def read(self, stream):
         for frame in frames(stream, self.meta):
-            if frame["tick"] == 0 and (frame["G"] or frame["I"]):
-                # Keep canonical hulls and local transforms available for late readers.
-                self.geometry = {key: frame.pop(key) for key in ("I", "G", "V")}
+            if frame.get("snapshot") or (frame["tick"] == 0 and (frame["G"] or frame["I"] or frame["N"])):
+                # Share the applicable geometry across buffered frames. A late
+                # reader must get the snapshot for its first returned tick.
+                self.geometry = {key: frame[key] for key in ("I", "G", "V", "N", "M", "tick")}
+                if frame["tick"] == 0:
+                    for key in ("I", "G", "V", "N", "M"):
+                        frame.pop(key)
             data = encode(frame)
             with self.changed:
                 self.changed.wait_for(lambda: self.closed or self.next_tick < self.demand + self.lead)
                 if self.closed:
                     return
-                self.window.append(data)
+                self.window.append((data, self.geometry))
                 self.next_tick += 1
                 self.changed.notify_all()
 
@@ -106,9 +111,10 @@ class Session:
             oldest = self.next_tick - len(self.window)
             start = max(start, oldest)
             end = min(start + self.lead, self.next_tick)
-            payload = [self.window[i - oldest] for i in range(start, end)]
+            payload = [self.window[i - oldest][0] for i in range(start, end)]
+            geometry = self.window[start - oldest][1] if payload and (initial or start == oldest) else None
             status = encode({"done": self.done and end == self.next_tick,
-                             "geometry": self.geometry if initial and payload else None,
+                             "geometry": geometry,
                              "error": self.error if end == self.next_tick else None})
         return status[:-1] + b',"frames":[' + b','.join(payload) + b']}'
 

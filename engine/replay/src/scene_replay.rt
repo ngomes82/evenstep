@@ -2,7 +2,7 @@
 
 use crate::queries;
 use evenstep::integrator::SemiImplicitEuler;
-use evenstep::{Body, BroadPhase, CollisionFilter, Friction, IndexedWorld, MotionLocks, Motor, rotation};
+use evenstep::{Aabb, Body, Chain, Collider, Polygon, Spin, BroadPhase, CollisionFilter, Friction, IndexedWorld, MotionLocks, Motor, rotation};
 
 pub fn locks(bits: i32) -> Option<MotionLocks> {
     if bits < 0 || bits > 7 { return None; }
@@ -18,11 +18,54 @@ pub struct Event {
     pub y: i32,
     pub offset: (i32, i32),
     pub filter: Option<CollisionFilter>,
+    pub values: Vec<i32>,
+    pub points: Vec<(i32, i32)>,
+}
+
+fn geometry_edit(event: &Event) -> bool {
+    let a = event.action.as_str();
+    a == "spawn" || a == "attach" || a == "sensor" || a == "remove-collider"
+        || a == "remove-sensor" || a == "add-chain" || a == "remove-chain"
+        || a == "add-solid" || a == "add-trigger"
 }
 
 fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()> {
     let action = event.action.as_str();
     let id = event.id;
+    if action == "remove-collider" { return world.remove_collider(id); }
+    if action == "remove-sensor" { return world.remove_sensor(id); }
+    if action == "remove-chain" { return world.remove_chain(id); }
+    let v = &event.values;
+    if action == "add-chain" {
+        let chain = Chain::new(event.points.as_slice(), event.x != 0)?;
+        world.add_chain(&chain, CollisionFilter::standard())?;
+        return Some(());
+    }
+    if action == "add-solid" || action == "add-trigger" {
+        let mut filter = CollisionFilter::standard();
+        filter.sensor = action == "add-trigger";
+        let wall = Aabb { x: (*v.get(0)?, *v.get(2)?), y: (*v.get(1)?, *v.get(3)?) };
+        world.add_solid(wall, filter)?;
+        return Some(());
+    }
+    if action == "spawn" || action == "attach" || action == "sensor" {
+        let c = if event.x == 1 { Collider::circle() }
+            else if event.x == 2 { Collider::capsule() }
+            else if event.x == 3 { Collider::polygon(Polygon::hull(event.points.as_slice(), event.y)?) }
+            else { Collider::rectangle() };
+        let position = (*v.get(0)?, *v.get(1)?);
+        if action == "spawn" {
+            let b = Body { position, velocity: (*v.get(2)?, *v.get(3)?),
+                           half_size: (*v.get(4)?, *v.get(5)?), mass: *v.get(6)?, restitution: *v.get(7)? };
+            world.add_body(b, Spin::new(*v.get(8)?, *v.get(9)?), c)?;
+        } else {
+            let angle = *v.get(2)?;
+            let size = (*v.get(3)?, *v.get(4)?);
+            if action == "sensor" { world.add_sensor(id, c, position, angle, size)?; }
+            else { world.add_collider(id, c, position, angle, size, *v.get(5)?)?; }
+        }
+        return Some(());
+    }
     if action == "lock" { return world.set_locks(id, locks(event.x)?); }
     if action == "remove-joint" { return world.remove_joint(id); }
     if action == "limits" { return world.set_joint_limits(id, Some((event.x, event.y))); }
@@ -94,11 +137,11 @@ fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()
 }
 
 #[unconfined]
-fn emit_collider<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, id: usize) {
+fn emit_collider<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, id: usize, snapshot: bool) {
     if let Some(c) = world.collider(id) {
         let owner = world.collider_owner(id).expect("live owner");
         let mut mass = c.initial_mass();
-        if world.collider_slots() > world.slots() {
+        if snapshot || world.collider_slots() > world.slots() {
             let center = c.local_center();
             let size = c.half_size();
             println!("I,{},{},{},{},{},{},{},{},{}", tick, id, owner, center.0, center.1,
@@ -121,7 +164,7 @@ fn emit_collider<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, id: usize) {
 
 #[unconfined]
 fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_events: bool,
-                        geometry: bool) {
+                        geometry: bool, snapshot: bool) {
     println!("W,{},{}", tick, world.last_active());
     if stats {
         let c = world.ccd_stats();
@@ -136,6 +179,15 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
     if world.ccd_limited() {
         println!("L,{}", tick);
     }
+    if geometry {
+        if snapshot { println!("Z,{}", tick); }
+        for id in 0..world.solid_slots() {
+            if let Some(edge) = world.edge(id) {
+                println!("N,{},{},{},{},{},{},{},{}", tick, id, edge.first, edge.count,
+                         edge.start.0, edge.start.1, edge.end.0, edge.end.1);
+            }
+        }
+    }
     for id in 0..world.slots() {
         if let Some(b) = world.body(id) {
             if stats && world.body_ccd_limited(id).expect("live body") {
@@ -147,12 +199,14 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
                      b.velocity.0, b.velocity.1, island, quiet, flag);
             if let Some(spin) = world.spin(id) {
                 println!("R,{},{},{},{},{}", tick, id, spin.angle, spin.omega, rotation::shape_inertia(b, spin));
-                if geometry { emit_collider(world, tick, id); }
+                if geometry && !snapshot { emit_collider(world, tick, id, false); }
+                if snapshot { println!("M,{},{},{}", tick, id, b.mass); }
             }
         }
     }
     if geometry {
-        for id in world.slots()..world.collider_slots() { emit_collider(world, tick, id); }
+        let start = if snapshot { 0 } else { world.slots() };
+        for id in start..world.collider_slots() { emit_collider(world, tick, id, snapshot); }
     }
     for id in 0..world.joint_slots() {
         if let Some(j) = world.joint(id) {
@@ -212,13 +266,15 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
                           requests: &[queries::Request], euler: bool, final_only: bool,
                           stats: bool, report_events: bool) -> Option<()> {
     if !final_only || ticks == 0 {
-        frame(world, 0, stats, report_events, true);
+        frame(world, 0, stats, report_events, true, false);
         queries::observe(world, 0, requests)?;
     }
+    let mut changed = false;
     for tick in 1..=ticks {
         for event in events.iter() {
             if event.tick == tick {
                 apply(world, event)?;
+                if geometry_edit(event) { changed = true; }
             }
         }
         if euler {
@@ -227,7 +283,8 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
             world.step();
         }
         if !final_only || tick == ticks {
-            frame(world, tick, stats, report_events, final_only);
+            frame(world, tick, stats, report_events, final_only || changed, changed);
+            changed = false;
             queries::observe(world, tick, requests)?;
         }
     }

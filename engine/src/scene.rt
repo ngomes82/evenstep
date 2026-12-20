@@ -1,9 +1,10 @@
 //! Persistent simulation. Body and solid IDs are never reused.
 
-use crate::broad_phase::{BroadPhase, BroadPhaseStats, Index};
+use crate::terrain::{Chain, Edge};
+use crate::broad_phase::{wall_bounds, BroadPhase, BroadPhaseStats, Index};
 use crate::ccd::{self, CcdLimits, CcdStats};
 use crate::collision::{self, Aabb, Body};
-use crate::collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair, Tracker};
+use crate::collider::{narrow, Collider, Colliders, CollisionFilter, ContactEvent, ContactPair, Tracker};
 use crate::constraints;
 use crate::convex::{self, ShapeDistance};
 use crate::contacts::{self, Contact};
@@ -44,6 +45,7 @@ pub struct IndexedWorld<B: BroadPhase> {
     // Empty for axis-aligned worlds, otherwise indexed by stable body ID.
     spins: Vec<Spin>,
     solids: Vec<Aabb>,
+    default_friction: Friction,
     body_friction: Vec<Friction>,
     solid_friction: Vec<Friction>,
     states: Vec<Control>,
@@ -143,12 +145,13 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         let mut body_friction = Vec::new();
         let mut solid_friction = Vec::new();
-        if !spins.is_empty() {
+        if colliders.rigid {
             for _ in bodies.iter() { body_friction.push(Friction::zero()); }
             for _ in solids.iter() { solid_friction.push(Friction::zero()); }
         }
         let mut world = Self {
             index, bodies, spins, solids, body_friction, solid_friction, states,
+            default_friction: Friction::zero(),
             colliders, tracker: Tracker::new(),
             joints, substeps: 0,
             contacts: Vec::new(), gravity, settings,
@@ -163,7 +166,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     fn refresh(&mut self) {
-        let next = if self.spins.is_empty() {
+        let next = if !self.colliders.rigid {
             let contacts = contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(),
                                              self.states.as_mut_slice(), self.contacts.as_slice());
             let mut pairs = Vec::new();
@@ -284,7 +287,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     pub fn set_substeps(&mut self, count: u32) -> Option<()> {
-        if self.spins.is_empty() || count == 0 || count > 32 { return None; }
+        if !self.colliders.rigid || count == 0 || count > 32 { return None; }
         if self.substeps() != count {
             for c in self.contacts.iter_mut() { c.clear(); }
             for j in self.joints.iter_mut() { j.clear(); }
@@ -382,7 +385,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         Some(self.collider(id)?.owner)
     }
 
-    /// Index zero is the primary collider. Later indices follow attachment order.
+    /// Live colliders in attachment order, skipping retired slots.
     pub fn body_collider(&self, id: usize, index: usize) -> Option<usize> {
         self.spin(id)?;
         self.colliders.part(id, index)
@@ -390,7 +393,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn collider(&self, id: usize) -> Option<&Collider> {
         let c = self.colliders.get(id)?;
-        if !self.states.get(c.owner)?.live { return None; }
+        if !c.live || !self.states.get(c.owner)?.live { return None; }
         Some(c)
     }
 
@@ -407,22 +410,24 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.filter(wall, id)?;
         let old = self.colliders.filter(wall, id);
         if !filter.sensor {
-            let shape = if wall { obb::fixed(self.solids.get(id)?) }
+            let shape = if wall { obb::wall(id, self.solids.as_slice(), &self.colliders) }
                 else { obb::at(id, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders) };
             let area = obb::bounds(&shape);
             for slot in self.index.spatial(false, area, (0, 0), self.colliders.slots(), false).iter() {
                 if !wall && (*slot == id || self.colliders.excluded(id, *slot)) { continue; }
                 let peer = self.colliders.filter(false, *slot);
-                if !old.blocks(peer) && filter.blocks(peer)
-                    && obb::overlaps(&shape, &obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders)) {
-                    return None;
+                if !old.blocks(peer) && filter.blocks(peer) {
+                    let r = obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
+                    if wall {
+                        if obb::wall_overlap(&r, id, self.solids.as_slice(), &self.colliders) { return None; }
+                    } else if obb::overlaps(&shape, &r) { return None; }
                 }
             }
             if !wall {
                 for slot in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
                     let peer = self.colliders.filter(true, *slot);
                     if !old.blocks(peer) && filter.blocks(peer)
-                        && obb::overlaps(&shape, &obb::fixed(self.solids.get(*slot)?)) { return None; }
+                        && obb::wall_overlap(&shape, *slot, self.solids.as_slice(), &self.colliders) { return None; }
                 }
             }
         }
@@ -484,7 +489,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     fn mix_friction(&mut self, edited: bool) {
-        if self.spins.is_empty() { return; }
+        if !self.colliders.rigid { return; }
         for c in self.contacts.iter_mut() {
             let first = self.colliders.get(c.collider_a).expect("first collider");
             let mut e = self.bodies.get(c.a).expect("body").restitution;
@@ -543,7 +548,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     /// Assign one material to all rigid bodies and static rectangles.
     pub fn set_all_friction(&mut self, material: Friction) -> Option<()> {
-        if self.spins.is_empty() { return None; }
+        if !self.colliders.rigid { return None; }
+        self.default_friction = material.duplicate();
         let mut changed = false;
         for item in self.body_friction.iter_mut() {
             if !item.same(&material) {
@@ -622,7 +628,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     pub fn set_ccd_limits(&mut self, limits: CcdLimits) -> Option<()> {
-        if self.spins.is_empty() || limits.events == 0 || limits.intervals == 0 {
+        if !self.colliders.rigid || limits.events == 0 || limits.intervals == 0 {
             return None;
         }
         self.ccd_limits = limits;
@@ -728,6 +734,215 @@ impl<B: BroadPhase> IndexedWorld<B> {
         Some(())
     }
 
+    /// Spawn one rigid body and its initial collider. Resolve the collider ID
+    /// through body_collider: it can differ from the returned body ID.
+    pub fn add_body(&mut self, mut body: Body, mut spin: Spin, mut collider: Collider) -> Option<usize> {
+        if !self.colliders.rigid { return None; }
+        let id = self.slots();
+        collider.owner = id;
+        collider.offset = (0, 0);
+        collider.angle = 0;
+        collider.mass = body.mass;
+        collider.size = body.half_size;
+        collider.resolve()?;
+        body.mass = collider.mass;
+        body.half_size = collider.size;
+        if !collision::valid_body(&body) { return None; }
+        spin.rounded = collider.is_circle() || collider.is_capsule();
+        spin.polygon = if let Some(p) = collider.geometry() { Some(p.duplicate()) } else { None };
+        spin.compound = (0, 0);
+        spin.angle = rotation::wrap(spin.angle as i64);
+        spin.phase = spin.angle as i128;
+        spin.jointed = false;
+        spin.locks.enforce(&mut body, &mut spin.omega);
+        self.check_shape(&obb::moving(&body, &spin), &collider.filter, None)?;
+        self.bodies.push(body);
+        self.spins.push(spin);
+        self.body_friction.push(self.default_friction.duplicate());
+        self.states.push(Control {
+            live: true, sleeping: false, frozen: false, ccd_events: 0, island: id, quiet: 0,
+            supported: false, disturbed: true, x: None, y: None,
+        });
+        self.colliders.publish(collider, true);
+        self.tracker.edit();
+        self.awake = true;
+        self.refresh();
+        Some(id)
+    }
+
+    fn check_shape(&mut self, r: &obb::Rect, filter: &CollisionFilter, owner: Option<usize>) -> Option<()> {
+        if filter.sensor { return Some(()); }
+        let area = obb::bounds(r);
+        for wall in self.index.spatial(true, area, (0, 0), self.solids.len(), false).iter() {
+            if filter.blocks(self.colliders.filter(true, *wall))
+                && obb::wall_overlap(r, *wall, self.solids.as_slice(), &self.colliders) { return None; }
+        }
+        for slot in self.index.spatial(false, area, (0, 0), self.colliders.slots(), false).iter() {
+            if let Some(id) = owner {
+                if self.colliders.excluded(self.colliders.root(id), *slot) { continue; }
+            }
+            if filter.blocks(self.colliders.filter(false, *slot))
+                && obb::overlaps(r, &obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders)) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Runtime centers are offsets from the current COM, in body coordinates.
+    pub fn add_collider(&mut self, id: usize, mut c: Collider, center: (i32, i32), angle: i32,
+                        half_size: (i32, i32), mass: i32) -> Option<usize> {
+        if mass < 0 { return None; }
+        self.spin(id)?;
+        c.owner = id;
+        c.offset = center;
+        c.angle = rotation::wrap(angle as i64);
+        c.size = half_size;
+        c.mass = mass;
+        c.resolve()?;
+        let slot = self.collider_slots();
+        self.edit_parts(id, Some(c), None)?;
+        Some(slot)
+    }
+
+    pub fn add_sensor(&mut self, id: usize, mut c: Collider, center: (i32, i32), angle: i32,
+                      half_size: (i32, i32)) -> Option<usize> {
+        c.filter.sensor = true;
+        c.density = None;
+        self.add_collider(id, c, center, angle, half_size, 0)
+    }
+
+    pub fn remove_collider(&mut self, slot: usize) -> Option<()> {
+        let id = self.collider_owner(slot)?;
+        self.edit_parts(id, None, Some(slot))
+    }
+
+    pub fn remove_sensor(&mut self, slot: usize) -> Option<()> {
+        if !self.collider(slot)?.filter.sensor { return None; }
+        self.remove_collider(slot)
+    }
+
+    // Preflight every fallible operation before waking an island or allocating
+    // a slot. Rebase the COM, velocity and both types of joint endpoint together.
+    fn edit_parts(&mut self, id: usize, add: Option<Collider>, remove: Option<usize>) -> Option<()> {
+        let b = self.body(id)?;
+        let spin = self.spin(id)?;
+        let layout = self.colliders.layout(id, add.as_ref(), remove, b.mass)?;
+        let shift = layout.center;
+        let d = obb::local_center((0, 0), obb::wide(spin.angle), shift);
+        let dx = obb::raw(d.0);
+        let dy = obb::raw(d.1);
+        let position = (narrow((b.position.0 as i128).saturating_add(dx))?,
+                        narrow((b.position.1 as i128).saturating_add(dy))?);
+        let w = spin.omega as i128;
+        let velocity = (narrow((b.velocity.0 as i128).saturating_sub(w.saturating_mul(dy) / ONE))?,
+                        narrow((b.velocity.1 as i128).saturating_add(w.saturating_mul(dx) / ONE))?);
+        let mut moment = rotation::shape_moment(b, spin);
+        let mut mass = b.mass;
+        // A bare body or a body with only massless parts retains its inertia.
+        // A massless edit must not perturb an already scaled moment.
+        let mut change_mass = false;
+        if let Some(c) = add.as_ref() { change_mass = c.mass > 0; }
+        if let Some(slot) = remove { change_mass = self.collider(slot)?.mass > 0; }
+        if layout.mass > 0 && change_mass {
+            moment = layout.inertia;
+            mass = layout.mass;
+        }
+        let mut anchors = Vec::new();
+        for (i, j) in self.joints.iter().enumerate() {
+            if !j.live { continue; }
+            let peer = if let Some(other) = j.def.b { other == id } else { false };
+            if j.def.a != id && !peer { continue; }
+            let point = if peer { j.def.anchor_b } else { j.def.anchor_a };
+            let anchor = (narrow((point.0 as i128).saturating_sub(shift.0 as i128))?,
+                          narrow((point.1 as i128).saturating_sub(shift.1 as i128))?);
+            anchors.push((i, peer, anchor));
+        }
+        if let Some(c) = add.as_ref() {
+            let local = layout.parts.get(self.colliders.count(id))?.1;
+            let shape = obb::attached(position, spin.angle, c, local);
+            self.check_shape(&shape, &c.filter, Some(id))?;
+        }
+        self.invalidate(id)?;
+        self.tracker.edit();
+        if let Some(c) = add { self.colliders.publish(c, false); }
+        if let Some(slot) = remove {
+            self.index.remove(false, slot);
+            self.colliders.get_mut(slot).expect("validated collider").live = false;
+        }
+        self.colliders.commit_layout(id, &layout);
+        for entry in anchors.iter() {
+            let j = self.joints.get_mut(entry.0).expect("attached joint");
+            if entry.1 { j.def.anchor_b = entry.2; } else { j.def.anchor_a = entry.2; }
+        }
+        let body = self.bodies.get_mut(id).expect("owner");
+        let s = self.spins.get_mut(id).expect("spin");
+        body.position = position;
+        body.velocity = velocity;
+        body.mass = mass;
+        s.compound = (mass as i128, moment);
+        s.locks.enforce(body, &mut s.omega);
+        self.refresh();
+        Some(())
+    }
+
+    pub fn solid_slots(&self) -> usize { self.solids.len() }
+
+    pub fn edge(&self, wall: usize) -> Option<&Edge> { self.colliders.edge(wall) }
+
+    fn check_static(&mut self, r: &obb::Rect, segment: Option<&Edge>, filter: &CollisionFilter) -> Option<()> {
+        if !self.colliders.rigid { return None; }
+        if filter.sensor { return Some(()); }
+        for slot in self.index.spatial(false, obb::bounds(r), (0, 0), self.colliders.slots(), false).iter() {
+            if !filter.blocks(self.colliders.filter(false, *slot)) { continue; }
+            let shape = obb::at(*slot, self.bodies.as_slice(), self.spins.as_slice(), &self.colliders);
+            if let Some(edge) = segment {
+                if edge.penetrates(&shape) { return None; }
+            } else if obb::overlaps(&shape, r) { return None; }
+        }
+        Some(())
+    }
+
+    fn publish_static(&mut self, first: usize) {
+        for slot in first..self.solids.len() {
+            self.solid_friction.push(self.default_friction.duplicate());
+            let bounds = wall_bounds(self.solids.get(slot).expect("new wall"));
+            self.index.update(true, slot, bounds);
+        }
+        self.tracker.edit();
+        self.awake = true;
+        self.refresh();
+    }
+
+    pub fn add_solid(&mut self, wall: Aabb, filter: CollisionFilter) -> Option<usize> {
+        if wall.x.0 >= wall.x.1 || wall.y.0 >= wall.y.1 { return None; }
+        self.check_static(&obb::fixed(&wall), None, &filter)?;
+        let slot = self.solids.len();
+        self.solids.push(wall);
+        self.colliders.walls.push(filter);
+        self.colliders.fill_walls();
+        self.publish_static(slot);
+        Some(slot)
+    }
+
+    pub fn add_chain(&mut self, chain: &Chain, filter: CollisionFilter) -> Option<usize> {
+        for i in 0..chain.len() {
+            let edge = chain.edge(i)?;
+            self.check_static(&edge.rect(), Some(edge), &filter)?;
+        }
+        let first = self.colliders.append_chain(&mut self.solids, chain, filter)?;
+        self.publish_static(first);
+        Some(first)
+    }
+
+    /// Remove a chain as one unit so a surviving edge never has a stale neighbor.
+    pub fn remove_chain(&mut self, first: usize) -> Option<()> {
+        let edge = self.edge(first)?;
+        if edge.first != first { return None; }
+        let end = first.saturating_add(edge.count);
+        self.retire_static(first, end)
+    }
+
     pub fn remove_body(&mut self, id: usize) -> Option<()> {
         self.invalidate(id)?;
         self.tracker.edit();
@@ -737,7 +952,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             if j.def.a == id || peer { j.live = false; }
         }
         joint::link(self.joints.as_slice(), self.spins.as_mut_slice(), &mut self.colliders);
-        if !self.spins.is_empty() {
+        if self.colliders.rigid {
             for i in 0..self.colliders.count(id) {
                 self.index.remove(false, self.colliders.part(id, i)?);
             }
@@ -747,18 +962,25 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     pub fn remove_solid(&mut self, id: usize) -> Option<()> {
-        let solid = self.solids.get_mut(id)?;
-        if solid.x.0 >= solid.x.1 {
-            return None;
-        }
-        // Keep the slot so surviving wall contact IDs stay stable.
-        solid.x = (0, 0);
-        solid.y = (0, 0);
+        let solid = self.solids.get(id)?;
+        if solid.x.0 >= solid.x.1 || self.edge(id).is_some() { return None; }
+        self.retire_static(id, id.saturating_add(1))
+    }
+
+    fn retire_static(&mut self, first: usize, end: usize) -> Option<()> {
         self.tracker.edit();
-        if !self.spins.is_empty() { self.index.remove(true, id); }
+        for slot in first..end {
+            let solid = self.solids.get_mut(slot)?;
+            solid.x = (0, 0);
+            solid.y = (0, 0);
+            if self.colliders.rigid {
+                self.index.remove(true, slot);
+                *self.colliders.edges.get_mut(slot)? = None;
+            }
+        }
         let mut owners = Vec::new();
         for c in self.contacts.iter() {
-            if c.wall && c.b == id {
+            if c.wall && c.b >= first && c.b < end {
                 owners.push(c.a);
             }
         }
@@ -799,7 +1021,10 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.validate_edit(id, &body)?;
         self.invalidate(id)?;
         self.tracker.edit();
-        if let Some(c) = self.colliders.get_mut(id) { c.size = body.half_size; }
+        if self.colliders.rigid {
+            let root = self.colliders.root(id);
+            self.colliders.get_mut(root)?.size = body.half_size;
+        }
         *self.bodies.get_mut(id)? = body;
         if let Some(s) = self.spins.get_mut(id) {
             s.locks.enforce(self.bodies.get_mut(id)?, &mut s.omega);
@@ -830,7 +1055,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 self.last_active = self.last_active.saturating_add(1);
             }
         }
-        if !self.spins.is_empty() {
+        if self.colliders.rigid {
             self.step_rigid(integrator);
             self.update_sleep(previous.as_slice());
             return;

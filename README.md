@@ -27,7 +27,118 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.8 · Compound bodies and multiple colliders
+## v0.8.9 · Static terrain and runtime editing
+
+Use directed edge chains for ramps, platforms and boundaries. A rigid
+world can now start empty. Between steps you can spawn bodies, fit or
+remove individual colliders and sensors, and change the static terrain.
+
+```sh
+python3 tools/viewer/serve.py --demo terrain-run
+```
+
+Enable **Terrain normals and IDs** to see the blocking side of each edge.
+Try [the loop and runtime demos](tools/viewer/README.md#terrain-and-runtime-demos)
+to inspect closed boundaries and step through geometry changes.
+
+### Build a chain
+
+```text
+chain open|loop count (x y)...
+```
+
+Use absolute Q16.16 coordinates. An open chain needs at least two vertices,
+and a loop needs at least three. A loop closes automatically. Omit the
+repeated first vertex. Avoid zero-length edges, immediate reversals and
+self-intersections. Each segment gets a consecutive wall ID in input order.
+
+- **The left side blocks motion.** Draw a floor from left to right. Use
+  counterclockwise loops to keep objects inside a boundary, or clockwise
+  loops to let objects collide with its exterior. The interior is hollow.
+- **Connect adjacent edges in one chain.** Each segment knows its neighbors.
+  The [terrain code](engine/src/terrain.rt) rejects endpoint normals pointing
+  into a seam or valley. At a convex peak the adjacent edges share the
+  allowed directions and assign the vertex to one edge. The same rule
+  applies to continuous impacts and contact generation.
+- **Queries** use the wall ID of each segment. Rays and box casts approach
+  from the front. Overlap queries include either side. Wall filters,
+  sensors and friction work per segment. Use the first segment's ID to
+  remove a whole chain and preserve adjacency.
+
+For example, start with an empty world, spawn a disk over a platform,
+add a massless sensor and remove the platform after two seconds.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid --events -642908 150 0 \
+  chain open 3 -327680 0 0 0 327680 0 \
+  at 1 spawn circle -65536 196608 0 0 32768 32768 65536 0 0 0 \
+  at 30 sensor 0 circle 0 -32768 0 16384 16384 \
+  at 90 remove-sensor 1 \
+  at 120 remove-chain 0
+```
+
+### Edit a running world
+
+Replay edits run in input order before the specified tick. Body, collider
+and wall IDs advance independently and are never reused. A spawn allocates
+one body ID and one collider ID. After the first attachment these IDs
+can differ. Use the [geometry records](#replay-records) to map them.
+
+| Rigid replay command | Effect |
+| --- | --- |
+| `at T spawn SHAPE x y vx vy hx hy mass restitution angle omega` | Create a body and its first collider |
+| `at T attach BODY SHAPE x y angle hx hy mass` | Add a collider in the current center-of-mass frame |
+| `at T sensor BODY SHAPE x y angle hx hy` | Add a massless overlap sensor in the same frame |
+| `at T remove-collider ID` | Retire any live collider, including the primary |
+| `at T remove-sensor ID` | Retire a collider only if its sensor flag is set |
+| `at T remove BODY` | Retire the body, its colliders and its joints |
+| `at T add-solid left bottom right top` | Add a static rectangle |
+| `at T add-trigger left bottom right top` | Add a static rectangular sensor |
+| `at T remove-solid ID` | Remove a rectangle or trigger |
+| `at T add-chain open\|loop count (x y)...` | Add a connected sequence of static edges |
+| `at T remove-chain FIRST` | Remove the entire chain beginning at wall ID FIRST |
+
+`SHAPE` is `box`, `circle`, `capsule` or `polygon radius count (x y)...`.
+Supply positive half sizes even for polygon previews. A new physical
+collider may touch another solid but cannot start inside it. A sensor
+may overlap existing geometry. Use `at T filter` to switch an existing
+collider between sensor and physical response without changing its mass.
+
+Adding or removing a massive part recalculates the center of mass and
+inertia. Evenstep shifts the surviving parts and joint anchors into the
+new frame and adjusts linear velocity for the center's rotational motion.
+The world-space geometry stays in place to fixed-point rounding accuracy.
+When no massive collider remains, a body keeps its previous mass and
+inertia. A bare body can still move and participate in joints. Adding a
+massive part gives it a new mass distribution.
+
+### Runtime edits in Rattle
+
+```rust
+use evenstep::{Chain, Collider, CollisionFilter, World};
+
+fn install(world: &mut World, body: usize) -> Option<(usize, usize)> {
+    let mut points = Vec::new();
+    points.push((-327680, 0));
+    points.push((0, 0));
+    points.push((327680, 65536));
+    let chain = Chain::new(points.as_slice(), false)?;
+    let first = world.add_chain(&chain, CollisionFilter::standard())?;
+    let sensor = world.add_sensor(body, Collider::circle(), (65536, 0), 0, (8192, 8192))?;
+    Some((first, sensor))
+}
+```
+
+Use [`world.add_body(body, spin, collider)`](engine/src/scene.rt) to get a
+body ID and `world.body_collider(id, 0)` to find its first live collider.
+`add_collider(body, shape, center, angle, half_size, mass)` and `add_sensor`
+return collider IDs. Call `remove_collider`, `remove_sensor` or `remove_body`
+between steps. For terrain, `world.edge(id)` exposes both endpoints and
+the chain's first ID and segment count. `add_solid` takes an `Aabb` and
+filter. The matching removal methods are `remove_solid` and `remove_chain`.
+
+## Compound bodies and multiple colliders
 
 Build a rigid body from boxes, circles, capsules and convex polygons. All
 parts share one pose, velocity, mass, inertia and sleep state. Each collider
@@ -66,12 +177,12 @@ part BODY x y angle half_width half_height mass
 surface COLLIDER restitution static_mu dynamic_mu
 ```
 
-- **IDs** start at zero. With N bodies, primary collider IDs are 0 through
+- **IDs** start at zero. With N initial bodies, primary collider IDs are 0 through
   N−1. Added colliders start at N in declaration order across all bodies.
   Use `shape`, polygon `density`, `filter` and `surface` with a collider ID
   after declaring it. Each part initially has a box shape and the standard
   collision filter. Wall IDs are separate.
-- **Placement** uses the primary collider's center as the local origin for
+- **Initial placement** uses the primary collider's center as the local origin for
   every `part`. Supply the new collider's center and local angle in Q16.16.
   Evenstep subtracts the mass-weighted center from all parts, including
   the primary. The body row places the resulting **center of mass** in
@@ -88,8 +199,8 @@ surface COLLIDER restitution static_mu dynamic_mu
   the contact point. CCD sweeps each offset around the body's center.
 - **Materials** default to the parent body's restitution and friction.
   A `surface` override stays with that collider across body material edits.
-  You can edit filters and surface properties at runtime. Define the set
-  of parts at construction. Removing a body retires all its collider IDs.
+  You can [edit parts at runtime](#edit-a-running-world). Removing a body
+  retires all its collider IDs.
 
 ### Compound bodies in Rattle
 
@@ -355,7 +466,8 @@ groups override both masks. A positive group always allows the pair and
 a negative group excludes it. The default is `1 4294967295 0 0`.
 The last flag is 0 for a solid and 1 for a sensor. If either collider
 is a sensor, the pair reports overlaps without applying impulses,
-supporting stacks or connecting sleep islands. Static walls remain AABBs.
+supporting stacks or connecting sleep islands. Static walls can be
+rectangles or directed chain segments.
 
 ### Contact events
 
@@ -618,7 +730,7 @@ fn reference(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>)
 ```
 
 Implement [`BroadPhase`](engine/src/broad_phase.rt) to replace the index.
-Keep body and wall IDs separate. `update` inserts or replaces a proxy,
+Keep collider and wall IDs separate. `update` inserts or replaces a proxy,
 `remove` retires it, and `query` appends live IDs below an exclusive upper
 bound. Include every overlap, even exact edge contact. False positives are
 safe. `Bounds` uses inclusive left, bottom, right and top coordinates in
@@ -634,7 +746,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.8` produces the tag `v0.8.8`. Unchanged versions
+commit. For example, `0.8.9` produces the tag `v0.8.9`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -668,6 +780,7 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
+  [chain open|loop count (x y)...]...
   [part BODY x y angle half_width half_height mass]...
   [shape ID box|circle|capsule]...
   [shape ID polygon radius count (x y)...]...
@@ -683,7 +796,7 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [query T filters... operation args...]...
 ```
 
-Supply one group per body, then optional axis-aligned static rectangles.
+Supply one group per initial body, then optional static rectangles and chains.
 Ticks, counts and IDs are integers. Physical inputs are signed Q16.16
 integers, so `65536` means one unit.
 
@@ -704,7 +817,8 @@ integers, so `65536` means one unit.
 
 ### Commands
 
-Body, wall and joint IDs each start at zero in input order and survive removals.
+Body, collider, wall and joint IDs each start at zero in input order and survive removals.
+See [runtime edits](#edit-a-running-world) for creation and removal commands.
 List events in tick order starting at tick 1. Events on the same tick run
 in input order before integration.
 
@@ -776,7 +890,10 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
-| `I` | tick, collider ID, body ID, COM-relative local x and y, local angle, half-width, half-height, initial mass |
+| `N` | tick, wall ID, first wall ID of chain, segment count, start x and y, end x and y |
+| `Z` | tick with a replacement geometry snapshot |
+| `M` | tick, body ID, total body mass at the snapshot |
+| `I` | tick, collider ID, body ID, COM-relative local x and y, local angle, half-width, half-height, part mass |
 | `G` | tick, polygon collider ID, area, mass, original centroid x and y, radius, hull vertex count |
 | `V` | tick, polygon collider ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
@@ -791,12 +908,16 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `O` | tick, query index, wall flag (0/1), ID of overlapping target |
 | `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
 
-Scenes with added parts emit one `I` row per live collider in the first
-printed frame, including primary colliders. In these scenes `G` also uses
-the initial part mass. `B`, `R` and `F` use body IDs. `E`, `S`, `P`, `K`,
-`T`, `O` and `H` use collider IDs for dynamic targets and wall IDs for
-static targets. Without added parts, collider IDs equal body IDs and
-the replay omits `I`.
+The first frame includes `N` for each chain segment and, for compounds,
+`I` for each collider. A spawn, collider edit or static geometry addition
+or chain removal emits a `Z` snapshot after that tick's edits. Replace
+the previous geometry with all live `I`, `G`, `V` and `N` records from the
+frame, even when a list is empty. `M` gives the mass of each live body,
+including those with no shapes. Ordinary body and rectangle removals
+remain visible through the original scene commands and live body rows.
+
+`B`, `M`, `R` and `F` use body IDs. `E`, `S`, `P`, `K`, `T`, `O` and `H`
+use collider IDs for dynamic targets and wall IDs for static targets.
 
 Each polygon emits one `G` row and one `V` row per hull vertex in the first
 printed frame. This is tick zero for `rigid` and the final tick for
@@ -953,6 +1074,9 @@ and inertia, corner distances, contact IDs, casts and continuous sweeps.
 The [compound checks](tests/check_compounds.py) cover parallel-axis inertia,
 sibling exclusion, independent contacts and materials, slot removal,
 queries and rotating attachments.
+The [terrain checks](tests/check_terrain.py) cover seams, peaks, back-face
+passage and casts. The [runtime checks](tests/check_runtime.py) cover
+ID stability, mass changes, joint anchors, sensor events and static edits.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

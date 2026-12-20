@@ -10,8 +10,12 @@ const history = new Map();
 let meta, view, preview, selected = 0, follow = false, capacity;
 let selectedJoint = 0, selectedCollider = 0;
 const polygons = new Map();
+let massTick = -1, massSnapshot = new Map();
 
-function geometry({G, V, I}) {
+function geometry({G, V, I, M, tick}) {
+  polygons.clear();
+  massTick = tick;
+  massSnapshot = new Map(M);
   for (const [id, ...part] of I) meta.parts[id] = part;
   for (const [id, area, mass, cx, cy, radius] of G) {
     meta.parts[id][6] = mass;
@@ -35,11 +39,12 @@ function time(t) {
 }
 
 function decode(frame) {
+  if (frame.snapshot) geometry(frame);
   const rotation = new Map(frame.R.map(r => [r[0], r]));
   const frozen = new Set(frame.F.flat());
   frame.bodies = frame.B.map(([id, x, y, vx, vy, island, quiet, sleep]) => {
     const [, a, spin, inertia] = rotation.get(id) || [id, 0, 0];
-    const poly = polygons.get(id);
+    const poly = polygons.get(meta.primary[id]);
     const [, , , , w, h, , restitution] = meta.bodies[id];
     return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
             a: a / ONE, spin: spin / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
@@ -50,6 +55,7 @@ function decode(frame) {
   frame.byId = new Map(frame.bodies.map(b => [b.id, b]));
   frame.colliders = [];
   meta.parts.forEach(([owner, ox, oy, angle, w, h, mass], id) => {
+    if (meta.partBirth[id] > frame.tick || meta.partEnd[id] <= frame.tick) return;
     const body = frame.byId.get(owner);
     if (!body) return;
     const c = Math.cos(body.a), s = Math.sin(body.a);
@@ -64,6 +70,9 @@ function decode(frame) {
     frame.colliders.push(part);
   });
   frame.byCollider = new Map(frame.colliders.map(c => [c.id, c]));
+  for (const body of frame.bodies) {
+    if (massSnapshot.has(body.id)) body.mass = massSnapshot.get(body.id) / ONE;
+  }
   frame.joints = frame.J.map(([id, ...row]) => {
     const [ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort] = row.map(v => v / ONE);
     return {...meta.joints[id], id, ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort};
@@ -90,7 +99,7 @@ function decode(frame) {
     }
     const body = frame.byId.get(id), part = frame.byCollider.get(id);
     if (action === 'material' && body) {
-      body.mass = args[0] / ONE;
+      if (t > massTick) body.mass = args[0] / ONE;
       body.restitution = args[1];
     }
     if (action === 'friction' && body) body.friction = args;
@@ -112,6 +121,16 @@ function decode(frame) {
 
 function current() { return history.get(tick) || preview; }
 
+// The size of a list can stay constant across a removal and an insertion.
+// Compare slot IDs too, including when scrubbing back across the edit.
+function syncOptions(menu, items, selectedId, label) {
+  if (menu.options.length !== items.length ||
+      items.some((item, i) => menu.options[i].value !== String(item.id))) {
+    menu.replaceChildren(...items.map(item => new Option(label(item), item.id)));
+  }
+  if (selectedId !== null && menu.value !== String(selectedId)) menu.value = String(selectedId);
+}
+
 function inspectJoint(frame) {
   const list = frame.joints;
   const steps = meta.substeps ?? (list.length || (frame === preview && meta.joints.length) ? 4 : 1);
@@ -122,10 +141,7 @@ function inspectJoint(frame) {
   const menu = el('joint');
   const j = list.find(item => item.id === selectedJoint) || list[0];
   selectedJoint = j.id;
-  if (menu.options.length !== list.length || menu.value !== String(j.id)) {
-    menu.replaceChildren(...list.map(item => new Option('Joint ' + item.id + ' · ' + item.kind, item.id)));
-    menu.value = String(j.id);
-  }
+  syncOptions(menu, list, j.id, item => 'Joint ' + item.id + ' · ' + item.kind);
   const angular = j.kind === 'revolute' || j.kind === 'weld';
   const measure = n => angular ? (n * 180 / Math.PI).toFixed(1) + '°' : n.toFixed(3) + ' u';
   text('ends', j.a + ' ↔ ' + (j.b < 0 ? 'World' : j.b));
@@ -170,22 +186,17 @@ function updateInspector(frame) {
     selected = bodies[0]?.id ?? null;
     setFollow(false);
   }
-  if (menu.options.length !== bodies.length || (selected !== null && menu.value !== String(selected))) {
-    const options = bodies.map(b => new Option('Body ' + String(b.id).padStart(2, '0'), b.id));
-    menu.replaceChildren(...options);
-    menu.value = String(selected);
-  }
+  syncOptions(menu, bodies, selected, b => 'Body ' + String(b.id).padStart(2, '0'));
   const body = frame.byId.get(selected);
   const parts = body?.parts ?? [];
   const part = parts.find(p => p.id === selectedCollider) ?? parts[0];
   selectedCollider = part?.id ?? null;
   const picker = el('collider');
-  if (picker.options.length !== parts.length || (part && picker.value !== String(part.id))) {
-    picker.replaceChildren(...parts.map(p => new Option('Collider ' + p.id + (p.id === p.owner ? ' · primary' : ''), p.id)));
-    picker.value = String(selectedCollider);
-  }
+  syncOptions(picker, parts, selectedCollider, p =>
+    'Collider ' + p.id + (p.id === meta.primary[p.owner] ? ' · primary' : ''));
   picker.disabled = parts.length < 2;
-  for (const node of document.querySelectorAll('.partInfo')) node.hidden = parts.length < 2;
+  for (const node of document.querySelectorAll('.partInfo')) node.hidden = !part ||
+    (parts.length === 1 && part.id === meta.primary[part.owner] && !part.localAngle);
   menu.disabled = el('follow').disabled = !body;
   el('swatch').style.background = part ? color(part) : 'transparent';
   text('state', !body ? 'No bodies' : frame === preview ? 'Initial' : body.frozen ? 'Limited' : body.sleep ? 'Sleeping' : 'Awake');
@@ -431,11 +442,12 @@ async function main() {
   text('source', meta.source);
   text('total', '/ ' + meta.ticks.toLocaleString('en-US'));
   text('duration', time(meta.ticks));
-  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / (meta.parts.length + meta.joints.length))));
+  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / Math.max(1, meta.parts.length + meta.joints.length))));
   // Approximate the preview from the supplied masses until I rows arrive.
   // Density and rounding are resolved exclusively by the engine.
   const sums = meta.bodies.map(() => [0, 0, 0]);
-  for (const [owner, x, y, , , , m] of meta.parts) {
+  for (const [slot, [owner, x, y, , , , m]] of meta.parts.entries()) {
+    if (meta.partBirth[slot]) continue;
     sums[owner][0] += x * m;
     sums[owner][1] += y * m;
     sums[owner][2] += m;
@@ -447,8 +459,8 @@ async function main() {
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
   preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [],
-    B: meta.bodies.map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
-    R: meta.bodies.map((b, id) => [id, b[8], b[9]])});
+    B: meta.bodies.slice(0, meta.initialCount).map(([x, y, vx, vy], id) => [id, x, y, vx, vy, id, 0, 0]),
+    R: meta.bodies.slice(0, meta.initialCount).map((b, id) => [id, b[8], b[9]])});
   view = new Viewport(el('world'), meta);
   view.fit(preview);
   controls();

@@ -17,6 +17,39 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_terrain_and_runtime_scenes(self):
+        def demo(name):
+            return scene(shlex.split(DEMOS[name].read_text(), comments=True))
+
+        self.assertEqual(len(demo("terrain-run")["edges"]), 8)
+        loop = demo("terrain-loop")
+        self.assertEqual(loop["edges"][7][:2], [4, 4])
+        self.assertEqual(loop["wallEnd"][4:], [240] * 4)
+        workshop = demo("runtime-workshop")
+        self.assertEqual(workshop["bodyBirth"], [0, 90, 300])
+        self.assertEqual(workshop["primary"], [0, 2, 4])
+        self.assertEqual(workshop["partEnd"][1:4:2], [185, 190])
+        self.assertEqual(workshop["wallBirth"], [0, 0, 80, 365])
+
+    def test_spawn_and_retire_from_empty_world(self):
+        meta = scene((f"rigid 0 3 0 chain open 2 -65536 0 65536 0 "
+                      f"at 1 spawn box {BOX} 0 0 at 2 remove-collider 0 at 3 remove 0").split())
+        rows = ["W,0,0", "N,0,0,0,1,-65536,0,65536,0"]
+        for t in (1, 2):
+            rows.extend([f"W,{t},1", f"Z,{t}", f"N,{t},0,0,1,-65536,0,65536,0",
+                         f"B,{t},0,0,65536,0,0,0,0,0", f"R,{t},0,0,0,10922", f"M,{t},0,65536"])
+            if t == 1:
+                rows.append("I,1,0,0,0,0,0,32768,32768,65536")
+        rows.append("W,3,0")
+        stream = "\n".join(rows)
+        trace = list(frames(io.StringIO(stream), meta))
+        self.assertEqual([len(f["B"]) for f in trace], [0, 1, 1, 0])
+        self.assertEqual([len(f["I"]) for f in trace], [0, 1, 0, 0])
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            list(frames(io.StringIO(stream.replace("Z,2\n", "")), meta))
+        with self.assertRaisesRegex(ValueError, "chain edges"):
+            list(frames(io.StringIO(stream.replace("N,1,0,0,1", "N,1,0,0,2")), meta))
+
     def test_polygon_scenes(self):
         for name in ("polygon-avalanche", "hexagon-stack", "spinning-blade", "polygon-pinball",
                      "inclined-ramps", "compound-hammer", "compound-vehicle", "mechanical-claw"):

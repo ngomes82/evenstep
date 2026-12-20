@@ -17,6 +17,14 @@ ROTATION = "R,0,0,0,0,9223372036854775809\n"
 
 
 class ReplayTests(unittest.TestCase):
+    def test_state_hash(self):
+        meta = scene(f"rigid --hashes 0 0 1 {BOX} 0 0".split())
+        stream = "W,0,0\nHS,0,0,18446744073709551615\n" + BODY + ROTATION
+        frame, = frames(io.StringIO(stream), meta)
+        self.assertEqual(frame["stateHash"], "ffffffffffffffff")
+        with self.assertRaisesRegex(ValueError, "missing state hash"):
+            list(frames(io.StringIO("W,0,0\n" + BODY + ROTATION), meta))
+
     def test_contact_materials(self):
         for name in ("conveyor-transfer", "impact-gallery", "jump-through", "rolling-race"):
             with self.subTest(name=name):

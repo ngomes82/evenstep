@@ -139,6 +139,11 @@ fn run() -> Option<()> {
     let mut euler = false;
     let mut stats = false;
     let mut report_events = false;
+    let mut hashes = false;
+    let mut verify = false;
+    let mut save = None;
+    let mut load = None;
+    let mut configured = false;
     let mut impact_threshold = 65536i32;
     let mut substeps = 0u32;
     let mut settings = evenstep::Settings::standard();
@@ -155,16 +160,31 @@ fn run() -> Option<()> {
             report_events = true;
             setting = args.next()?;
         }
+        if persistent && setting.as_str() == "--hashes" {
+            hashes = true;
+            setting = args.next()?;
+        }
+        if persistent && setting.as_str() == "--check-rollback" {
+            verify = true;
+            setting = args.next()?;
+        }
+        if persistent && setting.as_str() == "--save" {
+            save = Some((args.next()?.parse::<u32>().ok()?, args.next()?));
+            setting = args.next()?;
+        }
         if rigid && setting.as_str() == "--impact-threshold" {
+            configured = true;
             impact_threshold = args.next()?.parse::<i32>().ok()?;
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--substeps" {
+            configured = true;
             substeps = args.next()?.parse::<u32>().ok()?;
             if substeps == 0 || substeps > 32 { return None; }
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--iterations" {
+            configured = true;
             settings.iterations = args.next()?.parse::<u32>().ok()?;
             if settings.iterations == 0 { return None; }
             setting = args.next()?;
@@ -176,25 +196,33 @@ fn run() -> Option<()> {
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--limits" {
+            configured = true;
             limits.events = args.next()?.parse::<u32>().ok()?;
             limits.intervals = args.next()?.parse::<u32>().ok()?;
             setting = args.next()?;
         }
         if rigid && setting.as_str() == "--friction" {
+            configured = true;
             let static_mu = args.next()?.parse::<i32>().ok()?;
             let dynamic_mu = args.next()?.parse::<i32>().ok()?;
             friction = evenstep::Friction::new(static_mu, dynamic_mu)?;
             setting = args.next()?;
         }
-        let gravity = if simulate && (setting.as_str() == "rk4" || setting.as_str() == "euler") {
+        if simulate && (setting.as_str() == "rk4" || setting.as_str() == "euler") {
             euler = setting.as_str() == "euler";
-            args.next()?.parse::<i32>().ok()?
+            setting = args.next()?;
+        }
+        if persistent && setting.as_str() == "--load" {
+            if configured { return None; }
+            load = Some(args.next()?);
+            let ticks = args.next()?.parse::<u32>().ok()?;
+            (0usize, Some((0i32, ticks)))
         } else {
-            setting.parse::<i32>().ok()?
-        };
-        let ticks = args.next()?.parse::<u32>().ok()?;
-        let count = args.next()?.parse::<usize>().ok()?;
-        (count, Some((gravity, ticks)))
+            let gravity = setting.parse::<i32>().ok()?;
+            let ticks = args.next()?.parse::<u32>().ok()?;
+            let count = args.next()?.parse::<usize>().ok()?;
+            (count, Some((gravity, ticks)))
+        }
     } else {
         (1, None)
     };
@@ -231,6 +259,7 @@ fn run() -> Option<()> {
     let mut requests = Vec::new();
     let mut last_tick = 0u32;
     while let Some(left) = args.next() {
+        if load.is_some() && left.as_str() != "at" && left.as_str() != "query" { return None; }
         if persistent && left.as_str() == "query" {
             let tick = args.next()?.parse::<u32>().ok()?;
             if tick > ticks || (final_only && tick != ticks) { return None; }
@@ -578,6 +607,22 @@ fn run() -> Option<()> {
         if rigid { colliders.walls.push(CollisionFilter::standard()); }
     }
     if persistent {
+        if let Some(target) = save.as_ref() {
+            if target.0 > ticks { return None; }
+        }
+        if let Some(path) = load.as_ref() {
+            let bytes = std::fs::read(path).ok()?;
+            if exhaustive {
+                let mut restored = evenstep::IndexedWorld::<evenstep::Exhaustive>::from_snapshot(bytes.as_slice())?;
+                if !restored.is_rigid() { return None; }
+                return scene_replay::run(&mut restored, ticks, events.as_slice(), requests.as_slice(),
+                                         euler, final_only, stats, report_events, hashes, verify, &save, true);
+            }
+            let mut restored = world::World::from_snapshot(bytes.as_slice())?;
+            if restored.is_rigid() != rigid { return None; }
+            return scene_replay::run(&mut restored, ticks, events.as_slice(), requests.as_slice(),
+                                     euler, final_only, stats, report_events, hashes, verify, &save, true);
+        }
         if exhaustive {
             let mut scene = evenstep::IndexedWorld::rigid_with_joints(
                 bodies, spins, solids, gravity, settings, evenstep::Exhaustive::new(), colliders, joints,
@@ -587,7 +632,7 @@ fn run() -> Option<()> {
             scene.set_impact_threshold(impact_threshold)?;
             scene.set_all_friction(friction)?;
             return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
-                                     euler, final_only, stats, report_events);
+                                     euler, final_only, stats, report_events, hashes, verify, &save, false);
         }
         let mut scene = if rigid {
             world::World::rigid_with_joints(bodies, spins, solids, gravity, settings,
@@ -602,7 +647,7 @@ fn run() -> Option<()> {
             scene.set_all_friction(friction)?;
         }
         return scene_replay::run(&mut scene, ticks, events.as_slice(), requests.as_slice(),
-                                 euler, final_only, stats, report_events);
+                                 euler, final_only, stats, report_events, hashes, verify, &save, false);
     }
     if !world::valid_scene(bodies.as_slice(), solids.as_slice()) {
         return None;
@@ -632,6 +677,7 @@ fn main() -> u8 {
         eprintln!("       at tick remove-collider|remove-sensor id | add-solid|add-trigger left bottom right top");
         eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
         eprintln!("       [--impact-threshold speed] before --substeps. [at tick] contact-material|wall-material id belt_speed rolling_length one_way");
+        eprintln!("       after --events: [--hashes] [--check-rollback] [--save tick path]. Use --load path ticks to branch.");
         eprintln!("       [at tick] rule|wall-rule collider peer ignore|default|surface restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
         eprintln!("       outline body [simplify tolerance] count (x y)...  Ordered simple boundary, 3..64 local points. Body mass applies to the whole outline.");

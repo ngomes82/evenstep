@@ -21,7 +21,7 @@ CONTACT_EDITS = {"contact-material", "wall-material", "rule", "wall-rule"}
 FIELDS = {"W": 1, "B": 8, "BM": 5, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
           "N": 7, "Z": 0, "M": 2, "I": 8, "X": 3, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1,
-          "IM": 9, "RM": 6}
+          "IM": 9, "RM": 6, "HS": 2}
 GEOMETRY_EDITS = {"spawn", "attach", "sensor", "remove-collider", "remove-sensor",
                   "add-solid", "add-trigger", "add-chain", "remove-chain"}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
@@ -49,6 +49,11 @@ def scene(args, piece_counts=None):
         head = take()
     report = head == "--events"
     if report:
+        head = take()
+    hashes = head == "--hashes"
+    if hashes:
+        head = take()
+    if head == "--check-rollback":
         head = take()
     substeps, iterations = None, 8
     friction = [0, 0]
@@ -381,7 +386,7 @@ def scene(args, piece_counts=None):
     return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies, motion=motion,
                 outlines=outlines, generated=generated,
                 outlineArgs=source_args if outlines and piece_counts is None else None,
-                walls=walls, events=events, queries=queries, shapes=shapes, report=report,
+                walls=walls, events=events, queries=queries, shapes=shapes, report=report, hashes=hashes,
                 initialCount=count, bodyBirth=body_birth, primary=primary, edges=edges,
                 wallBirth=wall_birth, wallEnd=wall_end, partBirth=part_birth, partEnd=part_end,
                 parts=parts, surfaces=surfaces, friction=friction,
@@ -415,6 +420,8 @@ def frames(stream, meta):
     def validate():
         nonlocal meta
         tick = frame["tick"]
+        if meta["hashes"] and "stateHash" not in frame:
+            raise ValueError(f"missing state hash at tick {tick}")
         if tick == 0 and meta["outlineArgs"]:
             counts = Counter(owner for _, owner, _ in frame["X"])
             if set(counts) != set(meta["outlines"]) or max(counts.values(), default=0) > 62:
@@ -534,7 +541,12 @@ def frames(stream, meta):
                 raise ValueError(f"invalid impact on line {line}")
             if tag == "RM" and values[-2] < 0:
                 raise ValueError(f"invalid rolling resistance on line {line}")
-        if tag in ("D", "Q"):
+        if tag == "HS":
+            absolute, value = values
+            if "stateHash" in frame or absolute != tick or not 0 <= value < 1 << 64:
+                raise ValueError(f"invalid state hash at tick {tick}")
+            frame["stateHash"] = f"{value:016x}"
+        elif tag in ("D", "Q"):
             frame[tag] = values
         elif tag == "Y":
             frame["sensorLimits"] = values[0]

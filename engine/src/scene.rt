@@ -42,26 +42,27 @@ pub type World = IndexedWorld<DynamicTree>;
 
 #[derive(Drop)]
 pub struct IndexedWorld<B: BroadPhase> {
-    index: Index<B>,
-    bodies: Vec<Body>,
+    pub(crate) tick: u64,
+    pub(crate) index: Index<B>,
+    pub(crate) bodies: Vec<Body>,
     // Empty for axis-aligned worlds, otherwise indexed by stable body ID.
-    spins: Vec<Spin>,
-    solids: Vec<Aabb>,
-    default_friction: Friction,
-    body_friction: Vec<Friction>,
-    solid_friction: Vec<Friction>,
-    states: Vec<Control>,
-    contacts: Vec<Contact>,
-    colliders: Colliders,
-    joints: Vec<Joint>,
-    substeps: u32,
-    tracker: Tracker,
-    gravity: i32,
-    settings: Settings,
-    awake: bool,
-    last_active: usize,
-    ccd_limits: CcdLimits,
-    ccd_stats: CcdStats,
+    pub(crate) spins: Vec<Spin>,
+    pub(crate) solids: Vec<Aabb>,
+    pub(crate) default_friction: Friction,
+    pub(crate) body_friction: Vec<Friction>,
+    pub(crate) solid_friction: Vec<Friction>,
+    pub(crate) states: Vec<Control>,
+    pub(crate) contacts: Vec<Contact>,
+    pub(crate) colliders: Colliders,
+    pub(crate) joints: Vec<Joint>,
+    pub(crate) substeps: u32,
+    pub(crate) tracker: Tracker,
+    pub(crate) gravity: i32,
+    pub(crate) settings: Settings,
+    pub(crate) awake: bool,
+    pub(crate) last_active: usize,
+    pub(crate) ccd_limits: CcdLimits,
+    pub(crate) ccd_stats: CcdStats,
 }
 
 impl IndexedWorld<DynamicTree> {
@@ -153,7 +154,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             for _ in solids.iter() { solid_friction.push(Friction::zero()); }
         }
         let mut world = Self {
-            index, bodies, spins, solids, body_friction, solid_friction, states,
+            tick: 0, index, bodies, spins, solids, body_friction, solid_friction, states,
             default_friction: Friction::zero(),
             colliders, tracker: Tracker::new(),
             joints, substeps: 0,
@@ -1306,11 +1307,17 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.invalidate(id)
     }
 
+    /// Number of completed public ticks, including ticks spent asleep.
+    pub fn tick(&self) -> u64 { self.tick }
+
+    pub fn is_rigid(&self) -> bool { self.colliders.rigid }
+
     pub fn step(&mut self) {
         self.step_with(&Rk4 {});
     }
 
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
+        self.tick = self.tick.saturating_add(1);
         self.tracker.step();
         for j in self.joints.iter_mut() { j.reset(); }
         self.last_active = 0;

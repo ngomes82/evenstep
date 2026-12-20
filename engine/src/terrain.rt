@@ -24,9 +24,9 @@ pub struct Edge {
     pub count: usize,
     pub(crate) u: V,
     pub(crate) n: V,
-    previous: Option<V>,
-    next: Option<V>,
-    half: i128,
+    pub(crate) previous: Option<V>,
+    pub(crate) next: Option<V>,
+    pub(crate) half: i128,
 }
 
 impl Chain {

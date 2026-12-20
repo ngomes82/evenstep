@@ -217,6 +217,8 @@ function updateInspector(frame) {
   text('impacts', frame.D?.[2] ?? '—');
   text('hitCount', meta.report && frame !== preview ? frame.IM.length : '—');
   text('sensorCount', meta.report && frame !== preview ? frame.S.length : '—');
+  el('hashLabel').hidden = el('stateHash').hidden = !frame.stateHash;
+  text('stateHash', frame.stateHash ?? '');
   let message = '';
   for (let t = tick; t >= Math.max(oldest, tick - 44); --t) {
     const items = history.get(t)?.activity;

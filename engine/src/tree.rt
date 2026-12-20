@@ -29,13 +29,13 @@ fn crosses(start: Bounds, node: Bounds, delta: (i128, i128)) -> bool {
 }
 
 #[derive(Drop)]
-struct Node {
-    bounds: Bounds,
-    parent: usize,
-    left: usize,
-    right: usize,
-    height: usize,
-    id: usize,
+pub(crate) struct Node {
+    pub(crate) bounds: Bounds,
+    pub(crate) parent: usize,
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+    pub(crate) height: usize,
+    pub(crate) id: usize,
 }
 
 impl Node {
@@ -45,12 +45,12 @@ impl Node {
 }
 
 #[derive(Drop)]
-struct Tree {
-    root: usize,
-    nodes: Vec<Node>,
-    free: Vec<usize>,
-    leaves: Vec<usize>,
-    stack: Vec<usize>,
+pub(crate) struct Tree {
+    pub(crate) root: usize,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) free: Vec<usize>,
+    pub(crate) leaves: Vec<usize>,
+    pub(crate) stack: Vec<usize>,
 }
 
 impl Tree {
@@ -272,8 +272,8 @@ impl Tree {
 /// padding of 1/16 world unit on each side to absorb small movements.
 #[derive(Drop)]
 pub struct DynamicTree {
-    bodies: Tree,
-    walls: Tree,
+    pub(crate) bodies: Tree,
+    pub(crate) walls: Tree,
 }
 
 impl DynamicTree {

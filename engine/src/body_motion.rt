@@ -12,10 +12,10 @@ pub const KINEMATIC: u8 = 2;
 
 #[derive(Drop)]
 pub struct BodyMotion {
-    kind: u8,
+    pub(crate) kind: u8,
     pub gravity_scale: i32,
-    linear: i32,
-    angular: i32,
+    pub(crate) linear: i32,
+    pub(crate) angular: i32,
     pub(crate) force: (i128, i128),
     pub(crate) target: bool,
 }

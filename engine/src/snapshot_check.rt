@@ -1,0 +1,239 @@
+//! Structural checks before a decoded world may be stepped. Never follow
+//! an unchecked index or traverse a potentially cyclic tree recursively.
+
+use crate::broad_phase::{self, Bounds, Exhaustive};
+use crate::collider::Colliders;
+use crate::collision;
+use crate::friction::Friction;
+use crate::joint;
+use crate::polygon::{self, Polygon};
+use crate::scene::IndexedWorld;
+use crate::snapshot::SnapshotBackend;
+use crate::tree::{DynamicTree, Tree};
+
+const NONE: usize = usize::MAX;
+
+fn contains(a: Bounds, b: Bounds) -> bool {
+    a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
+}
+
+fn tree(t: &Tree, expected: &[Option<Bounds>]) -> Option<()> {
+    if t.leaves.len() != expected.len() { return None; }
+    let mut used = Vec::new();
+    for _ in t.nodes.iter() { used.push(false); }
+    for index in t.free.iter() {
+        if *used.get(*index)? || t.nodes.get(*index)?.height != NONE { return None; }
+        *used.get_mut(*index)? = true;
+    }
+    let mut pending = Vec::new();
+    if t.root != NONE { pending.push((t.root, NONE)); }
+    while let Some((index, parent)) = pending.pop() {
+        if *used.get(index)? { return None; }
+        *used.get_mut(index)? = true;
+        let n = t.nodes.get(index)?;
+        if n.parent != parent || n.height == NONE { return None; }
+        if n.left == NONE {
+            if n.right != NONE || n.height != 0 || *t.leaves.get(n.id)? != index
+                || !contains(n.bounds, *expected.get(n.id)?.as_ref()?) { return None; }
+        } else {
+            let a = t.nodes.get(n.left)?;
+            let b = t.nodes.get(n.right)?;
+            let height = if a.height > b.height { a.height } else { b.height };
+            if n.id != NONE || n.height != height.saturating_add(1)
+                || !contains(n.bounds, a.bounds) || !contains(n.bounds, b.bounds) { return None; }
+            pending.push((n.left, index));
+            pending.push((n.right, index));
+        }
+    }
+    for seen in used.iter() { if !*seen { return None; } }
+    for (id, leaf) in t.leaves.iter().enumerate() {
+        if (*leaf == NONE) != expected.get(id)?.is_none() { return None; }
+        if *leaf != NONE {
+            let node = t.nodes.get(*leaf)?;
+            if node.id != id || node.height != 0 { return None; }
+        }
+    }
+    Some(())
+}
+
+pub(crate) fn dynamic(index: &DynamicTree, bodies: &[Option<Bounds>], walls: &[Option<Bounds>]) -> bool {
+    tree(&index.bodies, bodies).is_some() && tree(&index.walls, walls).is_some()
+}
+
+fn matches_slots(flags: &[bool], expected: &[Option<Bounds>]) -> bool {
+    if flags.len() != expected.len() { return false; }
+    for (flag, bounds) in flags.iter().zip(expected.iter()) {
+        if *flag != bounds.is_some() { return false; }
+    }
+    true
+}
+
+pub(crate) fn exhaustive(index: &Exhaustive, bodies: &[Option<Bounds>], walls: &[Option<Bounds>]) -> bool {
+    matches_slots(index.bodies.as_slice(), bodies) && matches_slots(index.walls.as_slice(), walls)
+}
+
+fn friction(f: &Friction) -> bool { f.dynamic_mu >= 0 && f.static_mu >= f.dynamic_mu }
+
+fn valid_polygon(p: &Polygon, slots: usize) -> bool {
+    if p.count() < 3 || p.count() > polygon::MAX_VERTICES || p.radius < 0
+        || p.extent.0 <= 0 || p.extent.1 <= 0 || p.area <= 0 || p.polar <= 0 { return false; }
+    for link in p.seams.iter() {
+        if link.0 >= p.count() || link.1 >= slots { return false; }
+    }
+    true
+}
+
+fn members(c: &Colliders, bodies: usize) -> Option<()> {
+    if c.roots.len() != bodies || c.bodies.len() > bodies { return None; }
+    let mut seen = Vec::new();
+    for _ in 0..c.slots() { seen.push(false); }
+    for (owner, id) in c.roots.iter().enumerate() {
+        let root = c.get(*id)?;
+        if root.owner != owner { return None; }
+        for slot in root.children.iter() {
+            let child = c.get(*slot)?;
+            if *seen.get(*slot)? || !child.live || child.owner != owner { return None; }
+            *seen.get_mut(*slot)? = true;
+        }
+        for peer in root.excluded.iter() { if *peer >= bodies { return None; } }
+    }
+    for (slot, listed) in seen.iter().enumerate() {
+        let part = c.get(slot)?;
+        if part.owner >= bodies || part.live != *listed || part.mass < 0 || part.kind > 3
+            || part.size.0 <= 0 || part.size.1 <= 0 || !part.valid(part.size)
+            || (part.kind == 3) != part.polygon.is_some() || part.material.rolling < 0
+            || part.surface.is_some() != part.bounce.is_some() { return None; }
+        if let Some(p) = part.polygon.as_ref() {
+            if !valid_polygon(p, c.slots()) { return None; }
+        } else if part.generated { return None; }
+        if let Some(f) = part.surface.as_ref() {
+            let e = *part.bounce.as_ref()?;
+            if !friction(f) || e < 0 || e > 65536 { return None; }
+        }
+        for item in part.rules.iter() {
+            if item.0 { c.walls.get(item.1)?; }
+            else if item.1 >= slot || c.get(item.1)?.owner == part.owner { return None; }
+            if let Some(s) = item.2.material() {
+                if !item.2.enabled() || s.0 < 0 || s.0 > 65536 || !friction(&s.1) { return None; }
+            }
+        }
+    }
+    Some(())
+}
+
+// Historical events can name a retired slot. Current pairs must be live.
+fn pair<B: SnapshotBackend>(w: &IndexedWorld<B>, a: usize, b: usize, ca: usize, cb: usize,
+                            wall: bool, current: bool) -> Option<()> {
+    let c = &w.colliders;
+    let owner = w.states.get(a)?;
+    if current && !owner.live { return None; }
+    if c.rigid {
+        let part = c.get(ca)?;
+        if part.owner != a || (current && !part.live) { return None; }
+    } else if ca != a { return None; }
+    if wall {
+        let rect = w.solids.get(b)?;
+        if b != cb || (current && rect.x.0 >= rect.x.1) { return None; }
+    } else {
+        let peer = w.states.get(b)?;
+        if a == b || (current && !peer.live) { return None; }
+        if c.rigid {
+            let part = c.get(cb)?;
+            if part.owner != b || (current && !part.live) { return None; }
+        } else if cb != b { return None; }
+    }
+    Some(())
+}
+
+pub(crate) fn world<B: SnapshotBackend>(w: &IndexedWorld<B>) -> Option<()> {
+    let count = w.bodies.len();
+    let walls = w.solids.len();
+    let c = &w.colliders;
+    let s = &w.settings;
+    if w.states.len() != count || w.last_active > count || w.substeps > 32
+        || s.iterations == 0 || s.sleep_ticks == 0 || s.sleep_speed < 0 || s.bounce_threshold < 0
+        || w.ccd_limits.events == 0 || w.ccd_limits.intervals == 0 || w.tracker.impact_threshold < 0
+        || !friction(&w.default_friction) { return None; }
+    let rigid_count = if c.rigid { count } else { 0 };
+    let rigid_walls = if c.rigid { walls } else { 0 };
+    if w.spins.len() != rigid_count || w.body_friction.len() != rigid_count
+        || w.solid_friction.len() != rigid_walls || c.walls.len() != rigid_walls
+        || c.edges.len() != rigid_walls || c.wall_materials.len() != rigid_walls
+        || w.index.bounds.len() != c.slots() || (!c.rigid && (!w.joints.is_empty() || c.slots() != 0)) {
+        return None;
+    }
+    members(c, rigid_count)?;
+    for (id, body) in w.bodies.iter().enumerate() {
+        let state = w.states.get(id)?;
+        if !collision::valid_body(body) || state.island > id
+            || w.states.get(state.island)?.island != state.island { return None; }
+        if !c.rigid {
+            if !state.dynamic() { return None; }
+            continue;
+        }
+        let spin = w.spins.get(id)?;
+        let m = &spin.motion;
+        if m.kind > 2 || m.kind != state.kind || m.linear < 0 || m.angular < 0
+            || (m.target && !m.kinematic()) || spin.compound.0 < 0 || spin.compound.1 < 0
+            || !friction(w.body_friction.get(id)?) { return None; }
+        if let Some(p) = spin.polygon.as_ref() {
+            if !valid_polygon(p, c.slots()) { return None; }
+        }
+    }
+    let mut proxies = Vec::new();
+    for (slot, bounds) in w.index.bounds.iter().enumerate() {
+        let part = c.get(slot)?;
+        if part.live && w.states.get(part.owner)?.live {
+            if bounds.0 > bounds.2 || bounds.1 > bounds.3 { return None; }
+            proxies.push(Some(*bounds));
+        } else { proxies.push(None); }
+    }
+    let mut fixed = Vec::new();
+    for (id, rect) in w.solids.iter().enumerate() {
+        let live = rect.x.0 < rect.x.1 && rect.y.0 < rect.y.1;
+        if !live && (rect.x.0 != 0 || rect.x.1 != 0 || rect.y.0 != 0 || rect.y.1 != 0) { return None; }
+        if !c.rigid { continue; }
+        let material = c.wall_materials.get(id)?;
+        if material.rolling < 0 || !friction(w.solid_friction.get(id)?) { return None; }
+        if let Some(edge) = c.edge(id) {
+            if !live || material.one_way || edge.first > id || edge.count > walls.saturating_sub(edge.first)
+                || id.saturating_sub(edge.first) >= edge.count || edge.half <= 0 { return None; }
+            let root = c.edge(edge.first)?;
+            if root.first != edge.first || root.count != edge.count { return None; }
+        }
+        fixed.push(if live { Some(broad_phase::wall_bounds(rect)) } else { None });
+    }
+    if !w.index.backend.check_backend(proxies.as_slice(), fixed.as_slice()) { return None; }
+    for j in w.joints.iter() {
+        let d = &j.def;
+        if j.cache.len() != 5 || d.kind < joint::DISTANCE || d.kind > joint::ROPE
+            || !d.motor.valid(d.kind) || !d.valid_limits(d.limits) { return None; }
+        if j.live && !w.states.get(d.a)?.live { return None; }
+        w.spins.get(d.a)?;
+        if let Some(b) = d.b {
+            if d.a == b || (j.live && !w.states.get(b)?.live) { return None; }
+            w.spins.get(b)?;
+        }
+    }
+    for contact in w.contacts.iter() {
+        pair(w, contact.a, contact.b, contact.collider_a, contact.collider_b, contact.wall, true)?;
+        if contact.manifold.is_some() != c.rigid || !friction(&contact.friction)
+            || contact.rolling_resistance < 0 || contact.impulse < 0 || contact.impulse2 < 0 { return None; }
+    }
+    for p in w.tracker.pairs.iter() {
+        pair(w, p.a, p.b, p.collider_a, p.collider_b, p.wall, true)?;
+    }
+    for e in w.tracker.events.iter() {
+        let p = &e.pair;
+        pair(w, p.a, p.b, p.collider_a, p.collider_b, p.wall, false)?;
+    }
+    for hit in w.tracker.impacts.iter() {
+        pair(w, hit.a, hit.b, hit.collider_a, hit.collider_b, hit.wall, false)?;
+        if hit.speed <= 0 || hit.impulse <= 0 { return None; }
+    }
+    for p in w.tracker.passing.iter() {
+        c.get(p.0)?;
+        c.edge(p.1)?;
+    }
+    Some(())
+}

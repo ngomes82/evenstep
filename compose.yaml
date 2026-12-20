@@ -14,6 +14,7 @@ services:
     volumes:
       - ./engine:/opt/rattle/rattle/evenstep:ro
       - ./tests:/tests:ro
+      - ./tools:/tools:ro
       - bazel-cache:/home/ubuntu/.cache
 
 volumes:

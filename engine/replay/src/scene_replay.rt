@@ -1,6 +1,7 @@
 //! Deterministic commands applied before integration in input order.
 
 use crate::queries;
+use evenstep::{Rollback, SnapshotBackend};
 use evenstep::integrator::SemiImplicitEuler;
 use evenstep::{Aabb, Body, Chain, Collider, Polygon, Spin, BroadPhase, CollisionFilter, Friction, IndexedWorld, MotionLocks, Motor, rotation};
 
@@ -190,9 +191,10 @@ fn emit_collider<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, id: usize, s
 }
 
 #[unconfined]
-fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_events: bool,
-                        geometry: bool, snapshot: bool) {
+fn frame<B: SnapshotBackend>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_events: bool,
+                             geometry: bool, snapshot: bool, hashes: bool) {
     println!("W,{},{}", tick, world.last_active());
+    if hashes { println!("HS,{},{},{}", tick, world.tick(), world.state_hash()); }
     if stats {
         let c = world.ccd_stats();
         println!("D,{},{},{},{},{},{},{},{}", tick, c.pairs, c.intervals, c.impacts,
@@ -303,14 +305,57 @@ fn frame<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, stats: bool, report_
 }
 
 #[unconfined]
-pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Event],
-                          requests: &[queries::Request], euler: bool, final_only: bool,
-                          stats: bool, report_events: bool) -> Option<()> {
+fn checkpoint<B: SnapshotBackend>(world: &IndexedWorld<B>, tick: u32,
+                                  save: &Option<(u32, String)>) -> Option<()> {
+    if let Some(target) = save.as_ref() {
+        if target.0 == tick {
+            let bytes = world.snapshot();
+            std::fs::write(&target.1, bytes.as_slice()).ok()?;
+        }
+    }
+    Some(())
+}
+
+fn step<B: BroadPhase>(world: &mut IndexedWorld<B>, euler: bool) {
+    if euler { world.step_with(&SemiImplicitEuler {}); }
+    else { world.step(); }
+}
+
+// Opt-in determinism diagnostic. Capture after commands, before integration,
+// so the restored rollout must also consume pending forces and edits.
+fn checked_step<B: SnapshotBackend>(world: &mut IndexedWorld<B>, euler: bool,
+                                    history: &mut Rollback<B>) -> Option<()> {
+    let before = world.tick();
+    let bytes = world.snapshot();
+    history.capture(world);
+    let mut branch = history.branch(before)?;
+    step(&mut branch, euler);
+    let expected = branch.snapshot();
+    if world.snapshot() != bytes { return None; }
+    history.capture(&branch);
+    history.rewind(&mut branch, before)?;
+    if branch.snapshot() != bytes || history.branch(before.saturating_add(1)).is_some() { return None; }
+    step(&mut branch, euler);
+    if branch.snapshot() != expected { return None; }
+    world.restore(bytes.as_slice())?;
+    if world.snapshot() != bytes { return None; }
+    step(world, euler);
+    if world.snapshot() != expected { return None; }
+    Some(())
+}
+
+#[unconfined]
+pub fn run<B: SnapshotBackend>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Event],
+                               requests: &[queries::Request], euler: bool, final_only: bool,
+                               stats: bool, report_events: bool, hashes: bool, verify: bool,
+                               save: &Option<(u32, String)>, resumed: bool) -> Option<()> {
+    checkpoint(world, 0, save)?;
     if !final_only || ticks == 0 {
-        frame(world, 0, stats, report_events, true, false);
+        frame(world, 0, stats, report_events, true, resumed && world.is_rigid(), hashes);
         queries::observe(world, 0, requests)?;
     }
-    let mut changed = false;
+    let mut changed = resumed && final_only && world.is_rigid();
+    let mut history = Rollback::<B>::new(2)?;
     for tick in 1..=ticks {
         for event in events.iter() {
             if event.tick == tick {
@@ -321,13 +366,11 @@ pub fn run<B: BroadPhase>(world: &mut IndexedWorld<B>, ticks: u32, events: &[Eve
                 }
             }
         }
-        if euler {
-            world.step_with(&SemiImplicitEuler {});
-        } else {
-            world.step();
-        }
+        if verify { checked_step(world, euler, &mut history)?; }
+        else { step(world, euler); }
+        checkpoint(world, tick, save)?;
         if !final_only || tick == ticks {
-            frame(world, tick, stats, report_events, final_only || changed, changed);
+            frame(world, tick, stats, report_events, final_only || changed, changed, hashes);
             changed = false;
             queries::observe(world, tick, requests)?;
         }

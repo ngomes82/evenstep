@@ -1,0 +1,695 @@
+//! EVSN format 1. All integers are little-endian. The field lists below
+//! define the binary schema, the in-memory copy and the inspector's layout.
+//! No object addresses, allocator state or platform-width integers on disk.
+
+use crate::body_motion::BodyMotion;
+use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Exhaustive, Index};
+use crate::ccd::{CcdLimits, CcdStats};
+use crate::collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair, Tracker};
+use crate::collision::{Aabb, Body};
+use crate::contacts::{Contact, Manifold};
+use crate::dynamics::Control;
+use crate::friction::Friction;
+use crate::joint::{Joint, JointDef, MotionLocks, Motor};
+use crate::material::{ContactMaterial, ImpactEvent, PreSolve};
+use crate::polygon::Polygon;
+use crate::rotation::Spin;
+use crate::scene::{IndexedWorld, Settings};
+use crate::snapshot_check;
+use crate::terrain::Edge;
+use crate::tree::{DynamicTree, Node, Tree};
+
+pub const SNAPSHOT_VERSION: u32 = 1;
+const MAGIC: u32 = 0x4e535645;
+const BASIS: u64 = 0xcbf29ce484222325;
+
+// FNV-1a is a deterministic divergence check. Snapshots are trusted inputs,
+// like replay commands. The checksum is not an authentication mechanism.
+fn digest(mut h: u64, bytes: &[u8]) -> u64 {
+    for b in bytes.iter() { h = (h ^ (*b as u64)).wrapping_mul(0x100000001b3); }
+    h
+}
+
+#[derive(Drop)]
+struct Writer {
+    bytes: Vec<u8>,
+    hash: u64,
+    hashing: bool,
+}
+
+impl Writer {
+    fn raw(&mut self, bytes: &[u8]) {
+        if self.hashing { self.hash = digest(self.hash, bytes); }
+        else { self.bytes.extend_from_slice(bytes); }
+    }
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, tail) = self.bytes.split_at_checked(N)?;
+        self.bytes = tail;
+        let mut result = [0u8; N];
+        result.copy_from_slice(head);
+        Some(result)
+    }
+}
+
+trait Binary: Drop {
+    fn put(&self, out: &mut Writer);
+    fn read(input: &mut Reader<'_>) -> Option<Self>;
+    fn replica(&self) -> Self;
+}
+
+macro_rules! integer {
+    ($kind:ident) => {
+        impl Binary for $kind {
+            fn put(&self, out: &mut Writer) { out.raw(&self.to_le_bytes()); }
+            fn read(input: &mut Reader<'_>) -> Option<Self> {
+                Some($kind::from_le_bytes(input.take()?))
+            }
+            fn replica(&self) -> Self { *self }
+        }
+    };
+}
+
+integer!(u8);
+integer!(u32);
+integer!(u64);
+integer!(i32);
+integer!(i128);
+
+impl Binary for bool {
+    fn put(&self, out: &mut Writer) { (*self as u8).put(out); }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let v = u8::read(input)?;
+        if v > 1 { return None; }
+        Some(v == 1)
+    }
+    fn replica(&self) -> Self { *self }
+}
+
+impl Binary for usize {
+    fn put(&self, out: &mut Writer) {
+        if *self == usize::MAX { u64::MAX.put(out); }
+        else { (*self as u64).put(out); }
+    }
+
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let n = u64::read(input)?;
+        if n == u64::MAX { return Some(usize::MAX); }
+        if n >= usize::MAX as u64 { return None; }
+        Some(n as usize)
+    }
+
+    fn replica(&self) -> Self { *self }
+}
+
+impl<T: Binary> Binary for Option<T> {
+    fn put(&self, out: &mut Writer) {
+        self.is_some().put(out);
+        if let Some(t) = self.as_ref() { t.put(out); }
+    }
+
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        if bool::read(input)? { Some(Some(T::read(input)?)) } else { Some(None) }
+    }
+
+    fn replica(&self) -> Self {
+        if let Some(t) = self.as_ref() { Some(t.replica()) } else { None }
+    }
+}
+
+impl<T: Binary> Binary for Vec<T> {
+    fn put(&self, out: &mut Writer) {
+        self.len().put(out);
+        for item in self.iter() { item.put(out); }
+    }
+
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let n = usize::read(input)?;
+        // Every supported element consumes at least one byte. Grow only
+        // as bytes are consumed, never reserve an unchecked declared length.
+        if n > input.bytes.len() { return None; }
+        let mut result = Vec::new();
+        for _ in 0..n { result.push(T::read(input)?); }
+        Some(result)
+    }
+
+    fn replica(&self) -> Self {
+        let mut result = Vec::new();
+        for item in self.iter() { result.push(item.replica()); }
+        result
+    }
+}
+
+impl<A: Binary, B: Binary> Binary for (A, B) {
+    fn put(&self, out: &mut Writer) { self.0.put(out); self.1.put(out); }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some((A::read(input)?, B::read(input)?))
+    }
+    fn replica(&self) -> Self {
+        (self.0.replica(), self.1.replica())
+    }
+}
+
+impl<A: Binary, B: Binary, C: Binary> Binary for (A, B, C) {
+    fn put(&self, out: &mut Writer) { self.0.put(out); self.1.put(out); self.2.put(out); }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some((A::read(input)?, B::read(input)?, C::read(input)?))
+    }
+    fn replica(&self) -> Self {
+        (self.0.replica(), self.1.replica(), self.2.replica())
+    }
+}
+
+impl<A: Binary, B: Binary, C: Binary, D: Binary> Binary for (A, B, C, D) {
+    fn put(&self, out: &mut Writer) { self.0.put(out); self.1.put(out); self.2.put(out); self.3.put(out); }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        Some((A::read(input)?, B::read(input)?, C::read(input)?, D::read(input)?))
+    }
+    fn replica(&self) -> Self {
+        (self.0.replica(), self.1.replica(), self.2.replica(), self.3.replica())
+    }
+}
+
+fn field<T: Binary>(input: &mut Reader<'_>) -> Option<T> { T::read(input) }
+
+// A field listed after the closing brace is transient scratch. Requiring
+// struct literals on both paths makes a newly added field a compile error.
+macro_rules! record {
+    ($name:ident { $($key:ident: $ty:ty,)* } $($scratch:ident),*) => {
+        impl Binary for $name {
+            fn put(&self, out: &mut Writer) { $(self.$key.put(out);)* }
+            fn read(input: &mut Reader<'_>) -> Option<Self> {
+                Some(Self { $($key: field::<$ty>(input)?,)* $($scratch: Vec::new(),)* })
+            }
+            fn replica(&self) -> Self {
+                Self { $($key: self.$key.replica(),)* $($scratch: Vec::new(),)* }
+            }
+        }
+    };
+}
+
+type V = (i128, i128);
+type Point = (i32, i32);
+
+record!(BodyMotion {
+    kind: u8,
+    gravity_scale: i32,
+    linear: i32,
+    angular: i32,
+    force: (i128, i128),
+    target: bool,
+});
+
+record!(BroadPhaseStats {
+    queries: u64,
+    visits: u64,
+    candidates: u64,
+    reinserts: u64,
+    rotations: u64,
+});
+
+record!(Exhaustive {
+    bodies: Vec<bool>,
+    walls: Vec<bool>,
+});
+
+record!(CcdLimits {
+    events: u32,
+    intervals: u32,
+});
+
+record!(CcdStats {
+    pairs: u64,
+    intervals: u64,
+    impacts: u64,
+    event_limits: u64,
+    search_limits: u64,
+    precision_limits: u64,
+    sensor_limits: u64,
+    limited_bodies: usize,
+});
+
+record!(CollisionFilter {
+    category: u32,
+    mask: u32,
+    group: i32,
+    sensor: bool,
+});
+
+record!(Collider {
+    filter: CollisionFilter,
+    kind: u8,
+    polygon: Option<Polygon>,
+    generated: bool,
+    density: Option<i32>,
+    owner: usize,
+    live: bool,
+    offset: (i32, i32),
+    angle: i32,
+    size: (i32, i32),
+    mass: i32,
+    children: Vec<usize>,
+    surface: Option<Friction>,
+    material: ContactMaterial,
+    rules: Vec<(bool, usize, PreSolve)>,
+    bounce: Option<i32>,
+    excluded: Vec<usize>,
+});
+
+record!(Colliders {
+    bodies: Vec<Collider>,
+    walls: Vec<CollisionFilter>,
+    wall_materials: Vec<ContactMaterial>,
+    parts: Vec<Collider>,
+    roots: Vec<usize>,
+    edges: Vec<Option<Edge>>,
+    rigid: bool,
+} outlines);
+
+record!(ContactPair {
+    a: usize,
+    b: usize,
+    collider_a: usize,
+    collider_b: usize,
+    wall: bool,
+    sensor: bool,
+});
+
+record!(ContactEvent {
+    pair: ContactPair,
+    begin: bool,
+});
+
+record!(Tracker {
+    pairs: Vec<ContactPair>,
+    events: Vec<ContactEvent>,
+    impacts: Vec<ImpactEvent>,
+    impact_threshold: i32,
+    passing: Vec<(usize, usize)>,
+    edited: bool,
+});
+
+record!(Aabb {
+    x: (i32, i32),
+    y: (i32, i32),
+});
+
+record!(Body {
+    position: (i32, i32),
+    velocity: (i32, i32),
+    half_size: (i32, i32),
+    mass: i32,
+    restitution: i32,
+});
+
+record!(Manifold {
+    direction: (i128, i128),
+    point: (i128, i128),
+    second: Option<(i128, i128)>,
+    depth: i128,
+    feature: i32,
+    second_feature: i32,
+});
+
+record!(Contact {
+    a: usize,
+    b: usize,
+    collider_a: usize,
+    collider_b: usize,
+    restitution: i32,
+    wall: bool,
+    vertical: bool,
+    normal: i32,
+    impulse: i128,
+    impulse2: i128,
+    tangent_impulse: i128,
+    belt_speed: i128,
+    rolling_resistance: i32,
+    rolling_impulse: i128,
+    solved_load: i128,
+    sliding: bool,
+    friction: Friction,
+    manifold: Option<Manifold>,
+});
+
+record!(Control {
+    kind: u8,
+    live: bool,
+    sleeping: bool,
+    frozen: bool,
+    ccd_events: u32,
+    island: usize,
+    quiet: u32,
+    supported: bool,
+    disturbed: bool,
+    x: Option<i32>,
+    y: Option<i32>,
+});
+
+record!(Friction {
+    static_mu: i32,
+    dynamic_mu: i32,
+});
+
+record!(MotionLocks {
+    x: bool,
+    y: bool,
+    rotation: bool,
+});
+
+record!(Motor {
+    mode: u8,
+    target: i32,
+    maximum: i32,
+    hertz: i32,
+    damping: i32,
+});
+
+record!(JointDef {
+    kind: u8,
+    a: usize,
+    b: Option<usize>,
+    anchor_a: (i32, i32),
+    anchor_b: (i32, i32),
+    axis_angle: i32,
+    length: i32,
+    hertz: i32,
+    damping: i32,
+    limits: Option<(i32, i32)>,
+    motor: Motor,
+    collide_connected: bool,
+});
+
+record!(Joint {
+    def: JointDef,
+    live: bool,
+    reference: i128,
+    cache: Vec<i128>,
+    linear: (i128, i128),
+    angular: i128,
+    motor_impulse: i128,
+});
+
+record!(ContactMaterial {
+    speed: i32,
+    rolling: i32,
+    one_way: bool,
+});
+
+record!(PreSolve {
+    enabled: bool,
+    surface: Option<(i32, Friction)>,
+});
+
+record!(ImpactEvent {
+    a: usize,
+    b: usize,
+    collider_a: usize,
+    collider_b: usize,
+    wall: bool,
+    point: (i128, i128),
+    normal: (i128, i128),
+    speed: i128,
+    impulse: i128,
+});
+
+record!(Polygon {
+    vertices: Vec<(V, V)>,
+    seams: Vec<(usize, usize, V)>,
+    radius: i32,
+    center: V,
+    extent: (i32, i32),
+    area: i128,
+    polar: i128,
+});
+
+record!(Spin {
+    motion: BodyMotion,
+    angle: i32,
+    omega: i32,
+    torque: i128,
+    rounded: bool,
+    polygon: Option<Polygon>,
+    compound: (i128, i128),
+    locks: MotionLocks,
+    jointed: bool,
+    phase: i128,
+});
+
+record!(Settings {
+    iterations: u32,
+    sleep_ticks: u32,
+    sleep_speed: i32,
+    bounce_threshold: i32,
+});
+
+record!(Edge {
+    start: Point,
+    end: Point,
+    first: usize,
+    count: usize,
+    u: V,
+    n: V,
+    previous: Option<V>,
+    next: Option<V>,
+    half: i128,
+});
+
+record!(Node {
+    bounds: Bounds,
+    parent: usize,
+    left: usize,
+    right: usize,
+    height: usize,
+    id: usize,
+});
+
+record!(Tree {
+    root: usize,
+    nodes: Vec<Node>,
+    free: Vec<usize>,
+    leaves: Vec<usize>,
+} stack);
+
+record!(DynamicTree {
+    bodies: Tree,
+    walls: Tree,
+});
+
+/// A custom broad phase opts into persistence by preserving its own proxy
+/// state and defining a unique format tag. Its bytes are outside state_hash.
+pub trait SnapshotBackend: BroadPhase {
+    fn snapshot_tag() -> u32;
+    fn append_backend(&self, prefix: Vec<u8>) -> Vec<u8>;
+    fn read_backend(bytes: &[u8]) -> Option<Self>;
+    fn fork_backend(&self) -> Self;
+    fn check_backend(&self, bodies: &[Option<Bounds>], walls: &[Option<Bounds>]) -> bool;
+}
+
+macro_rules! backend {
+    ($name:ident, $id:literal, $check:ident) => {
+        impl SnapshotBackend for $name {
+            fn snapshot_tag() -> u32 { $id }
+
+            fn append_backend(&self, prefix: Vec<u8>) -> Vec<u8> {
+                let mut out = Writer { bytes: prefix, hash: BASIS, hashing: false };
+                self.put(&mut out);
+                out.bytes
+            }
+
+            fn read_backend(bytes: &[u8]) -> Option<Self> {
+                let mut input = Reader { bytes };
+                let result = Self::read(&mut input)?;
+                if !input.bytes.is_empty() { return None; }
+                Some(result)
+            }
+
+            fn fork_backend(&self) -> Self { self.replica() }
+
+            fn check_backend(&self, bodies: &[Option<Bounds>], walls: &[Option<Bounds>]) -> bool {
+                snapshot_check::$check(self, bodies, walls)
+            }
+        }
+    };
+}
+
+backend!(DynamicTree, 1, dynamic);
+backend!(Exhaustive, 2, exhaustive);
+
+macro_rules! world_fields {
+    ($($key:ident: $ty:ty,)*) => {
+        impl<B: SnapshotBackend> IndexedWorld<B> {
+            fn write_state(&self, out: &mut Writer) {
+                MAGIC.put(out);
+                SNAPSHOT_VERSION.put(out);
+                $(self.$key.put(out);)*
+            }
+
+            /// Independent in-memory branch. Includes pending edits, joint
+            /// reactions, warm starts, event queues and allocator ordering.
+            pub fn fork(&self) -> Self {
+                Self {
+                    $($key: self.$key.replica(),)*
+                    ccd_stats: self.ccd_stats.replica(),
+                    index: Index {
+                        backend: self.index.backend.fork_backend(),
+                        bounds: self.index.bounds.replica(),
+                        stats: self.index.stats.replica(),
+                        hits: Vec::new(),
+                    },
+                }
+            }
+
+            /// Decode into fresh storage. No refresh, wake or integration.
+            pub fn from_snapshot(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() < 16 { return None; }
+                let (payload, trailer) = bytes.split_at_checked(bytes.len().saturating_sub(8))?;
+                let mut tail = Reader { bytes: trailer };
+                if u64::read(&mut tail)? != digest(BASIS, payload) { return None; }
+                let mut input = Reader { bytes: payload };
+                if u32::read(&mut input)? != MAGIC || u32::read(&mut input)? != SNAPSHOT_VERSION {
+                    return None;
+                }
+                $(let $key = field::<$ty>(&mut input)?;)*
+                if u32::read(&mut input)? != B::snapshot_tag() { return None; }
+                let ccd_stats = CcdStats::read(&mut input)?;
+                let stats = BroadPhaseStats::read(&mut input)?;
+                let bounds = field::<Vec<Bounds>>(&mut input)?;
+                let backend = B::read_backend(input.bytes)?;
+                let result = Self {
+                    $($key,)*
+                    ccd_stats, index: Index { backend, bounds, stats, hits: Vec::new() },
+                };
+                snapshot_check::world(&result)?;
+                Some(result)
+            }
+        }
+    };
+}
+
+// The backend-independent prefix is also the exact input to state_hash.
+// Retired slots remain in their original positions. The suffix preserves
+// the implementation-specific work counters and the complete index.
+world_fields!(
+    tick: u64,
+    bodies: Vec<Body>,
+    spins: Vec<Spin>,
+    solids: Vec<Aabb>,
+    default_friction: Friction,
+    body_friction: Vec<Friction>,
+    solid_friction: Vec<Friction>,
+    states: Vec<Control>,
+    contacts: Vec<Contact>,
+    colliders: Colliders,
+    joints: Vec<Joint>,
+    substeps: u32,
+    tracker: Tracker,
+    gravity: i32,
+    settings: Settings,
+    awake: bool,
+    last_active: usize,
+    ccd_limits: CcdLimits,
+);
+
+impl<B: SnapshotBackend> IndexedWorld<B> {
+    /// Hash directly into the accumulator without allocating a snapshot.
+    pub fn state_hash(&self) -> u64 {
+        let mut out = Writer { bytes: Vec::new(), hash: BASIS, hashing: true };
+        self.write_state(&mut out);
+        out.hash
+    }
+
+    /// Portable bytes for checkpoint storage or a separate rollout worker.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = Writer { bytes: Vec::new(), hash: BASIS, hashing: false };
+        self.write_state(&mut out);
+        B::snapshot_tag().put(&mut out);
+        self.ccd_stats.put(&mut out);
+        self.index.stats.put(&mut out);
+        self.index.bounds.put(&mut out);
+        let mut bytes = self.index.backend.append_backend(out.bytes);
+        let checksum = digest(BASIS, bytes.as_slice());
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// Atomic replacement. A rejected snapshot leaves this world untouched.
+    pub fn restore(&mut self, bytes: &[u8]) -> Option<()> {
+        let replacement = Self::from_snapshot(bytes)?;
+        *self = replacement;
+        Some(())
+    }
+}
+
+/// Bounded history of independent in-memory worlds. Capturing a repeated
+/// or older tick replaces that point and discards the abandoned future.
+#[derive(Drop)]
+pub struct Rollback<B: SnapshotBackend> {
+    slots: Vec<IndexedWorld<B>>,
+    capacity: usize,
+    first: usize,
+    count: usize,
+}
+
+impl<B: SnapshotBackend> Rollback<B> {
+    pub fn new(capacity: usize) -> Option<Self> {
+        if capacity == 0 { return None; }
+        Some(Self { slots: Vec::new(), capacity, first: 0, count: 0 })
+    }
+
+    pub fn len(&self) -> usize { self.count }
+
+    fn slot(&self, offset: usize) -> usize {
+        let remaining = self.capacity.saturating_sub(self.first);
+        if offset >= remaining { offset.saturating_sub(remaining) }
+        else { self.first.saturating_add(offset) }
+    }
+
+    fn position(&self, tick: u64) -> Option<usize> {
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+            let t = self.slots.get(self.slot(mid))?.tick();
+            if t == tick { return Some(mid); }
+            if t < tick { lo = mid.saturating_add(1); } else { hi = mid; }
+        }
+        None
+    }
+
+    pub fn capture(&mut self, world: &IndexedWorld<B>) {
+        while self.count > 0 {
+            let last = self.slot(self.count.saturating_sub(1));
+            if self.slots.get(last).expect("history").tick() < world.tick() { break; }
+            self.count = self.count.saturating_sub(1);
+        }
+        if self.count == self.capacity {
+            self.first = self.slot(1);
+            self.count = self.count.saturating_sub(1);
+        }
+        let at = self.slot(self.count);
+        if at == self.slots.len() { self.slots.push(world.fork()); }
+        else { *self.slots.get_mut(at).expect("history") = world.fork(); }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Leave the original timeline available for additional branches.
+    pub fn branch(&self, tick: u64) -> Option<IndexedWorld<B>> {
+        Some(self.slots.get(self.slot(self.position(tick)?))?.fork())
+    }
+
+    /// Commit a rewind. Older checkpoints remain available.
+    pub fn rewind(&mut self, world: &mut IndexedWorld<B>, tick: u64) -> Option<()> {
+        let offset = self.position(tick)?;
+        *world = self.slots.get(self.slot(offset))?.fork();
+        self.count = offset.saturating_add(1);
+        Some(())
+    }
+}

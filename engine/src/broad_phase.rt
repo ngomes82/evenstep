@@ -71,8 +71,8 @@ pub trait BroadPhase: Drop {
 /// Independent reference path. Deliberately ignore *all* geometric bounds.
 #[derive(Drop)]
 pub struct Exhaustive {
-    bodies: Vec<bool>,
-    walls: Vec<bool>,
+    pub(crate) bodies: Vec<bool>,
+    pub(crate) walls: Vec<bool>,
 }
 
 impl Exhaustive {
@@ -177,8 +177,8 @@ fn canonical(ids: &mut Vec<usize>, end: usize) {
 pub(crate) struct Index<B: BroadPhase> {
     pub backend: B,
     pub stats: BroadPhaseStats,
-    hits: Vec<usize>,
-    bounds: Vec<Bounds>,
+    pub(crate) hits: Vec<usize>,
+    pub(crate) bounds: Vec<Bounds>,
 }
 
 impl<B: BroadPhase> Index<B> {

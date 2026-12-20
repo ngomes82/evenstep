@@ -27,6 +27,102 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
+## v0.8.13 · Snapshots and rollback
+
+Save a decision point once and try different actions from it. For AI
+rollouts, use `fork()` in the same process and send a binary `.evs` snapshot
+to another worker when needed. The [snapshot tool](tools/snapshot.py)
+reads that same file as a body table, an observation matrix or full JSON.
+No compiler or replay is needed for inspection.
+
+### Branch a world in Rattle
+
+```rust
+use evenstep::{DynamicTree, Rollback, World};
+
+fn rollout(world: &mut World) -> Option<()> {
+    let tick = world.tick();
+    let mut history = Rollback::<DynamicTree>::new(120)?;
+    history.capture(world);
+
+    let mut left = history.branch(tick)?;
+    let mut right = world.fork();
+    left.impulse(0, -65536, 0)?;
+    right.impulse(0, 65536, 0)?;
+    left.step();
+    right.step();
+
+    let bytes = right.snapshot();
+    let worker = World::from_snapshot(bytes.as_slice())?;
+    if worker.state_hash() != right.state_hash() { return None; }
+
+    world.restore(bytes.as_slice())?;
+    history.capture(world);
+    history.rewind(world, tick)
+}
+```
+
+| Operation | Behavior |
+| --- | --- |
+| `world.tick()` | Counts completed public ticks, including sleeping ticks. Substeps share one tick. |
+| `world.fork()` | Deep-copy the world directly, with independent caches, IDs and events. |
+| `world.snapshot()` | Return a versioned, little-endian byte vector. |
+| `World::from_snapshot(bytes)` | Construct an independent world without stepping or rebuilding contacts. |
+| `world.restore(bytes)` | Replace the world only after decoding and structural checks succeed. |
+| `world.state_hash()` | Compute a 64-bit fingerprint of the simulation state without building a byte vector. |
+| `history.capture(world)` | Keep up to the requested number of checkpoints. Replacing a tick discards its later history. |
+| `history.branch(tick)` | Copy an exact saved tick and keep the original timeline. |
+| `history.rewind(world, tick)` | Restore an exact saved tick and discard checkpoints after it. A missing tick returns `None`. |
+
+Capture between public calls, including after applying a force or scheduling
+a kinematic target. Pending inputs are part of the checkpoint. Reapply
+only commands that follow it. Future replay commands, the integrator passed
+to `step_with`, agent memory and external RNG state belong to the caller.
+
+### Save once, try two actions
+
+From WSL, save tick 60 of the [branch point demo](tools/viewer/scenes/branch-point.txt)
+and try two different impulses. The extra volume makes the files survive
+the temporary container.
+
+```sh
+mkdir -p build
+run_evenstep() {
+  docker compose run --rm -T -v "$PWD/build:/snapshots" rattle \
+    bazel --batch run //evenstep/replay -- "$@"
+}
+
+run_evenstep rigid-final --hashes --save 60 /snapshots/base.evs \
+  --substeps 4 --friction 49152 32768 -642908 60 4 \
+  -262144 32768 0 0 32768 32768 65536 0 0 0 \
+  0 32768 0 0 32768 32768 65536 0 0 0 \
+  0 98304 0 0 32768 32768 65536 0 0 0 \
+  0 163840 0 0 32768 32768 65536 0 0 0 \
+  -589824 -32768 589824 0 shape 0 circle
+
+run_evenstep rigid-final --hashes --save 120 /snapshots/fast.evs \
+  --load /snapshots/base.evs 120 at 1 impulse 0 786432 0
+run_evenstep rigid-final --hashes --save 120 /snapshots/slow.evs \
+  --load /snapshots/base.evs 120 at 1 impulse 0 131072 0
+
+python3 tools/snapshot.py build/base.evs
+python3 tools/snapshot.py build/fast.evs --observations
+python3 tools/snapshot.py build/slow.evs --json > build/slow.json
+python3 tools/snapshot.py build/fast.evs --diff build/slow.evs
+```
+
+The two branches start at the same world tick. Replay commands and queries
+use local ticks starting at zero, so `at 1` acts on world tick 61.
+`--save T PATH` writes after local tick T, including tick zero, and works
+with final-only output. `--load PATH ticks` replaces the initial gravity,
+body records and geometry. Use the original scene mode, broad phase and
+integration method. Solver settings and materials come from the file.
+
+Use `--check-rollback` for a slower diagnostic that checks byte equality
+across in-memory branches, rewinds and restored steps. The
+[format and inspection guide](tools/SNAPSHOTS.md) covers the saved state,
+hash boundaries, Python API and file compatibility.
+
 ## v0.8.12 · Advanced contacts and physics materials
 
 Ride a conveyor, jump up through a moving deck, or let just one collider
@@ -1031,7 +1127,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.12` produces the tag `v0.8.12`. Unchanged versions
+commit. For example, `0.8.13` produces the tag `v0.8.13`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -1059,7 +1155,8 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--events] [--impact-threshold speed] [--substeps N] [--iterations N]
+rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+  [--impact-threshold speed] [--substeps N] [--iterations N]
   [--broad-phase tree|exhaustive] [--limits events intervals]
   [--friction static_mu dynamic_mu]
   [rk4|euler] ay ticks count
@@ -1086,6 +1183,10 @@ rigid [--stats] [--events] [--impact-threshold speed] [--substeps N] [--iteratio
   [motor J speed maximum | servo J target maximum hertz damping | drive J effort]...
   [at T action args...]...
   [query T filters... operation args...]...
+
+rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+  [--broad-phase tree|exhaustive] [rk4|euler] --load PATH ticks
+  [at T action args...]... [query T filters... operation args...]...
 ```
 
 Supply one group per initial body, then optional static rectangles and chains.
@@ -1188,6 +1289,7 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | Tag | Fields after the tag |
 | --- | --- |
 | `W` | tick, number of bodies active at the start of the step |
+| `HS` | with `--hashes`, local tick, absolute world tick, unsigned decimal state hash |
 | `L` | tick where at least one island stopped early, omitted on complete ticks |
 | `D` | with `--stats`, tick, pair checks, interval visits, swept impacts, island event limits, pair search limits, time precision stops, limited body count |
 | `Q` | with `--stats`, tick, queries, visits, candidates, reinserts, rotations, body height, wall height, body perimeter ratio, wall perimeter ratio |

@@ -47,8 +47,8 @@ impl CollisionFilter {
 pub struct Collider {
     pub filter: CollisionFilter,
     pub(crate) kind: u8,
-    polygon: Option<Polygon>,
-    generated: bool,
+    pub(crate) polygon: Option<Polygon>,
+    pub(crate) generated: bool,
     pub(crate) density: Option<i32>,
     pub(crate) owner: usize,
     pub(crate) live: bool,
@@ -58,8 +58,8 @@ pub struct Collider {
     pub(crate) mass: i32,
     pub(crate) children: Vec<usize>,
     pub(crate) surface: Option<Friction>,
-    material: ContactMaterial,
-    rules: Vec<(bool, usize, PreSolve)>,
+    pub(crate) material: ContactMaterial,
+    pub(crate) rules: Vec<(bool, usize, PreSolve)>,
     pub(crate) bounce: Option<i32>,
     pub(crate) excluded: Vec<usize>,
 }
@@ -143,11 +143,11 @@ impl Collider {
 pub struct Colliders {
     pub bodies: Vec<Collider>,
     pub walls: Vec<CollisionFilter>,
-    wall_materials: Vec<ContactMaterial>,
-    parts: Vec<Collider>,
-    outlines: Vec<(usize, Outline)>,
+    pub(crate) wall_materials: Vec<ContactMaterial>,
+    pub(crate) parts: Vec<Collider>,
+    pub(crate) outlines: Vec<(usize, Outline)>,
     // A retired primary still holds its body's membership and joint exclusions.
-    roots: Vec<usize>,
+    pub(crate) roots: Vec<usize>,
     pub(crate) edges: Vec<Option<Edge>>,
     pub(crate) rigid: bool,
 }
@@ -619,7 +619,7 @@ pub(crate) struct Tracker {
     // A part crossing from the back stays nonblocking until it clears
     // the segment completely, even if its center crosses on an earlier tick.
     pub passing: Vec<(usize, usize)>,
-    edited: bool,
+    pub(crate) edited: bool,
 }
 
 impl Tracker {

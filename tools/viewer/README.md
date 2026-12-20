@@ -51,6 +51,20 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Inspect a branch point
+
+```sh
+python3 tools/viewer/serve.py --demo branch-point
+```
+
+Pause at tick 60, just before the impulse. The inspector shows a 16-digit
+state hash for each frame when a scene uses `--hashes`. Compare it with
+`python3 tools/snapshot.py build/base.evs` from the
+[branching example](../../README.md#save-once-try-two-actions). The fast
+branch uses the same impulse as this demo. At world tick 180 their hashes
+should agree. Timeline scrubbing only changes the displayed frame. Use the
+replay CLI or the Rattle API to restore a checkpoint and change the inputs.
+
 ## Contact demos
 
 ```sh

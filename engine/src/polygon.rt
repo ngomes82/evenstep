@@ -18,15 +18,15 @@ const PI: i128 = 3373259426;
 
 #[derive(Drop)]
 pub struct Polygon {
-    vertices: Vec<(V, V)>,
+    pub(crate) vertices: Vec<(V, V)>,
     // Directed shared edges, adjacent collider slots and incoming boundary
     // normals at the far endpoint. Empty on standalone convex shapes.
     pub(crate) seams: Vec<(usize, usize, V)>,
-    radius: i32,
-    center: V,
-    extent: (i32, i32),
-    area: i128,
-    polar: i128,
+    pub(crate) radius: i32,
+    pub(crate) center: V,
+    pub(crate) extent: (i32, i32),
+    pub(crate) area: i128,
+    pub(crate) polar: i128,
 }
 
 fn cross(a: V, b: V) -> i128 {

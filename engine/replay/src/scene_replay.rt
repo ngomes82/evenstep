@@ -14,6 +14,7 @@ pub struct Event {
     pub tick: u32,
     pub action: String,
     pub id: usize,
+    pub motion_kind: u8,
     pub x: i32,
     pub y: i32,
     pub offset: (i32, i32),
@@ -58,7 +59,7 @@ fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()
             let b = Body { position, velocity: (*v.get(2)?, *v.get(3)?),
                            half_size: (*v.get(4)?, *v.get(5)?), mass: *v.get(6)?, restitution: *v.get(7)? };
             let mut spin = Spin::new(*v.get(8)?, *v.get(9)?);
-            spin.motion.set_kind(event.offset.0 as u8)?;
+            spin.motion.set_kind(event.motion_kind)?;
             world.add_body(b, spin, c)?;
         } else {
             let angle = *v.get(2)?;
@@ -68,7 +69,7 @@ fn apply<B: BroadPhase>(world: &mut IndexedWorld<B>, event: &Event) -> Option<()
         }
         return Some(());
     }
-    if action == "type" { return world.set_body_type(id, event.x as u8); }
+    if action == "type" { return world.set_body_type(id, event.motion_kind); }
     if action == "velocity" { return world.set_velocity(id, event.x, event.y, event.offset.0); }
     if action == "target" { return world.set_kinematic_target(id, event.x, event.y, event.offset.0); }
     if action == "gravity-scale" { return world.set_gravity_scale(id, event.x); }

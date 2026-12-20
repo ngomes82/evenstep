@@ -428,6 +428,7 @@ fn run() -> Option<()> {
             }
             last_tick = tick;
             let action = args.next()?;
+            let mut motion_kind = evenstep::body_motion::DYNAMIC;
             let mut values = Vec::new();
             let mut points = Vec::new();
             if rigid && (action.as_str() == "spawn" || action.as_str() == "attach"
@@ -437,7 +438,6 @@ fn run() -> Option<()> {
                 let mut x = 0i32;
                 let mut y = 0i32;
                 let mut vertices = 0usize;
-                let mut spawn_kind = 0i32;
                 let mut fields = 4usize;
                 if action.as_str() == "add-chain" {
                     let mode = args.next()?;
@@ -454,7 +454,7 @@ fn run() -> Option<()> {
                     let mut kind = args.next()?;
                     if action.as_str() == "spawn" {
                         if let Some(value) = body_kind(kind.as_str()) {
-                            spawn_kind = value as i32;
+                            motion_kind = value;
                             kind = args.next()?;
                         }
                     }
@@ -472,7 +472,7 @@ fn run() -> Option<()> {
                 }
                 for _ in 0..fields { values.push(args.next()?.parse::<i32>().ok()?); }
                 events.push(scene_replay::Event {
-                    tick, action, id, x, y, values, points, offset: (spawn_kind, 0), filter: None,
+                    tick, action, id, motion_kind, x, y, values, points, offset: (0, 0), filter: None,
                 });
                 continue;
             }
@@ -480,7 +480,7 @@ fn run() -> Option<()> {
                 let id = args.next()?.parse::<usize>().ok()?;
                 let filter = parse_filter(args.next()?, args.next()?, args.next()?, args.next()?)?;
                 events.push(scene_replay::Event {
-                    tick, action, id, values, points, x: 0, y: 0, offset: (0, 0), filter: Some(filter),
+                    tick, action, id, motion_kind, values, points, x: 0, y: 0, offset: (0, 0), filter: Some(filter),
                 });
                 continue;
             }
@@ -494,7 +494,8 @@ fn run() -> Option<()> {
                         || action.as_str() == "remove-chain" || action.as_str() == "remove-joint")) {
                     (id, 0, 0)
                 } else if rigid && action.as_str() == "type" {
-                    (id, body_kind(args.next()?.as_str())? as i32, 0)
+                    motion_kind = body_kind(args.next()?.as_str())?;
+                    (id, 0, 0)
                 } else if rigid && (action.as_str() == "torque" || action.as_str() == "drive"
                     || action.as_str() == "gravity-scale"
                     || action.as_str() == "length" || action.as_str() == "lock") {
@@ -519,7 +520,7 @@ fn run() -> Option<()> {
             } else if action.as_str() == "kick" || action.as_str() == "servo" || action.as_str() == "force-at" {
                 (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
             } else { (0, 0) };
-            events.push(scene_replay::Event { tick, action, id, x, y, values, points, offset, filter: None });
+            events.push(scene_replay::Event { tick, action, id, motion_kind, x, y, values, points, offset, filter: None });
             continue;
         }
         if last_tick != 0 {

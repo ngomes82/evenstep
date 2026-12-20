@@ -143,7 +143,10 @@ impl Joint {
 // Parallel joints suppress collision until the last exclusion disappears.
 pub(crate) fn link(joints: &[Joint], spins: &mut [Spin], colliders: &mut Colliders) {
     for spin in spins.iter_mut() { spin.jointed = false; }
-    for c in colliders.bodies.iter_mut() { c.excluded.clear(); }
+    for id in 0..spins.len() {
+        let root = colliders.root(id);
+        colliders.get_mut(root).expect("joint owner").excluded.clear();
+    }
     for joint in joints.iter() {
         if !joint.live { continue; }
         let d = &joint.def;
@@ -152,7 +155,8 @@ pub(crate) fn link(joints: &[Joint], spins: &mut [Spin], colliders: &mut Collide
             spins.get_mut(b).expect("joint B").jointed = true;
             if !d.collide_connected {
                 let (hi, lo) = if d.a > b { (d.a, b) } else { (b, d.a) };
-                colliders.bodies.get_mut(hi).expect("collider").excluded.push(lo);
+                let root = colliders.root(hi);
+                colliders.get_mut(root).expect("collider").excluded.push(lo);
             }
         }
     }

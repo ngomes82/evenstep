@@ -21,6 +21,7 @@ mod rigid_solver;
 pub mod rotation;
 mod rounded;
 mod scene;
+mod terrain;
 mod tree;
 pub mod world;
 
@@ -29,6 +30,7 @@ pub use collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPa
 pub use broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Exhaustive};
 pub use scene::IndexedWorld;
 pub use tree::DynamicTree;
+pub use terrain::{Chain, Edge};
 pub use ccd::{CcdLimits, CcdStats};
 pub use friction::Friction;
 pub use joint::{Joint, JointDef, MotionLocks, Motor};

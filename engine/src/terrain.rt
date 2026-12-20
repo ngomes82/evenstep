@@ -1,0 +1,127 @@
+//! Directed, zero-thickness static terrain. A left turn is a valley,
+//! a right turn exposes a convex vertex. Coordinates stay in Q16.16.
+
+use crate::collision::Aabb;
+use crate::obb::{self, Rect, add, dot, neg, reverse, sub, tangent, wide};
+use crate::rounded::normal;
+use crate::rotation::UNIT;
+
+type V = (i128, i128);
+type Point = (i32, i32);
+
+fn position(p: Point) -> V { (wide(p.0), wide(p.1)) }
+
+#[derive(Drop)]
+pub struct Chain {
+    edges: Vec<Edge>,
+}
+
+#[derive(Drop)]
+pub struct Edge {
+    pub start: Point,
+    pub end: Point,
+    pub first: usize,
+    pub count: usize,
+    pub(crate) u: V,
+    pub(crate) n: V,
+    previous: Option<V>,
+    next: Option<V>,
+    half: i128,
+}
+
+impl Chain {
+    /// Supply each vertex once. A loop adds the closing segment automatically.
+    pub fn new(points: &[Point], closed: bool) -> Option<Self> {
+        let n = points.len();
+        if n < 2 || (closed && n < 3) { return None; }
+        let count = if closed { n } else { n.saturating_sub(1) };
+        let mut directions = Vec::new();
+        for i in 0..count {
+            let j = if i.saturating_add(1) == n { 0 } else { i.saturating_add(1) };
+            let d = sub(position(*points.get(j)?), position(*points.get(i)?));
+            let (axis, length) = normal(d);
+            if length == 0 { return None; }
+            directions.push((axis, length));
+        }
+        let mut edges = Vec::new();
+        for i in 0..count {
+            let (u, length) = *directions.get(i)?;
+            let j = i.saturating_add(1);
+            let previous = if i > 0 { Some(directions.get(i.saturating_sub(1))?.0) }
+                else if closed { Some(directions.get(count.saturating_sub(1))?.0) } else { None };
+            let next = if j < count { Some(directions.get(j)?.0) }
+                else if closed { Some(directions.get(0)?.0) } else { None };
+            if let Some(v) = previous {
+                if u.0 == neg(v.0) && u.1 == neg(v.1) { return None; }
+            }
+            let end = if j == n { *points.get(0)? } else { *points.get(j)? };
+            edges.push(Edge { start: *points.get(i)?, end, first: 0, count,
+                              u, n: tangent(u), previous, next, half: length / 2 });
+        }
+        Some(Self { edges })
+    }
+
+    pub fn len(&self) -> usize { self.edges.len() }
+    pub fn edge(&self, index: usize) -> Option<&Edge> { self.edges.get(index) }
+}
+
+impl Edge {
+    pub(crate) fn duplicate(&self, first: usize) -> Self {
+        Self { start: self.start, end: self.end, first, count: self.count, u: self.u,
+               n: self.n, previous: self.previous, next: self.next, half: self.half }
+    }
+
+    // AABB is just the index proxy. Widen a zero span by one raw unit
+    // because empty rectangles are the persistent world's removal marker.
+    pub(crate) fn bounds(&self) -> Aabb {
+        Aabb { x: span(self.start.0, self.end.0), y: span(self.start.1, self.end.1) }
+    }
+
+    pub(crate) fn rect(&self) -> Rect {
+        let a = position(self.start);
+        let b = position(self.end);
+        let sum = add(a, b);
+        let mut edges = Vec::new();
+        // Both SAT faces of the segment use the exact endpoints. The
+        // adjacency test below decides which normals can apply impulses.
+        edges.push((a, reverse(self.n)));
+        edges.push((b, self.n));
+        Rect { center: (sum.0 / 2, sum.1 / 2), u: self.u, v: self.n,
+               w: self.half, h: 0, round: 0, edges }
+    }
+
+    pub(crate) fn front(&self, center: V) -> bool {
+        dot(sub(center, position(self.start)), self.n) >= neg(UNIT / 2)
+    }
+
+    /// Restrict endpoint axes to the exposed normal cone. At an interior
+    /// vertex both neighboring edges know the same cone. The nearer face
+    /// owns the vertex, with an exact bisector tie going to the incoming edge.
+    pub(crate) fn accepts(&self, center: V, axis: V) -> bool {
+        if !self.front(center) || dot(axis, self.n) < 0 { return false; }
+        let along = dot(axis, self.u);
+        if along > 4 {
+            if let Some(next) = self.next {
+                if dot(next, self.n) >= 0 || dot(axis, next) >= 0 { return false; }
+                return dot(axis, self.n) >= dot(axis, tangent(next));
+            }
+        } else if along < -4 {
+            if let Some(prev) = self.previous {
+                if dot(self.u, tangent(prev)) >= 0 || dot(axis, prev) <= 0 { return false; }
+                return dot(axis, self.n) > dot(axis, tangent(prev));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn penetrates(&self, shape: &Rect) -> bool {
+        let (gap, axis) = obb::separation(shape, &self.rect());
+        gap <= neg(UNIT / 2) && self.accepts(shape.center, axis)
+    }
+}
+
+fn span(a: i32, b: i32) -> (i32, i32) {
+    if a < b { (a, b) } else if a > b { (b, a) }
+    else if a == i32::MAX { (a.saturating_sub(1), a) }
+    else { (a, a.saturating_add(1)) }
+}

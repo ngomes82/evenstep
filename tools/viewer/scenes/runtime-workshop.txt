@@ -1,0 +1,19 @@
+# Two floor edges W0/W1. Watch the shuttle add C1, then the disk gets C2.
+rigid --stats --events rk4 0 420 1
+-393216 65536 131072 0 49152 32768 65536 32768 0 0
+chain open 3 -524288 0 0 0 524288 0
+at 45 sensor 0 circle 114688 0 0 24576 24576
+at 80 add-trigger 98304 0 131072 131072
+at 90 spawn circle 196608 65536 0 0 32768 32768 65536 49152 0 0
+at 120 attach 0 box 65536 0 0 16384 32768 65536
+at 120 surface 3 65536 0 0
+at 185 remove-sensor 1
+at 190 remove-collider 3
+at 210 remove-solid 2
+at 280 remove 1
+at 300 spawn capsule -327680 196608 131072 0 49152 16384 65536 32768 0 65536
+at 320 gravity -642908
+at 360 remove-chain 0
+at 365 add-solid -524288 -131072 524288 -98304
+query 120 bodies point -65536 65536
+query 185 bodies point 125610 65536

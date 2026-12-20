@@ -189,12 +189,24 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             *sliding.get_mut(island).expect("island") = true;
         }
     }
-    for (id, b) in bodies.iter().enumerate() {
+    // Every attachment follows its original primary in slot order. Even
+    // when that collider retires, its path carries the body's COM drift.
+    for slot in 0..colliders.slots() {
+        let c = colliders.get(slot).expect("collider");
+        let id = c.owner;
+        let root = colliders.root(id);
+        if slot != root {
+            let path = flights.paths.get(root).expect("parent path").part(c);
+            if warm { flights.paths.push(path); }
+            else { *flights.paths.get_mut(slot).expect("part path") = path; }
+            continue;
+        }
+        let b = bodies.get(id).expect("body");
         let state = states.get(id).expect("state");
         let spin = spins.get(id).expect("spin");
         let p = flights.predictions.get(id).expect("prediction");
         if p.reusable && p.duration > duration {
-            flights.paths.get_mut(id).expect("path").elapsed = p.duration.saturating_sub(duration);
+            flights.paths.get_mut(slot).expect("path").elapsed = p.duration.saturating_sub(duration);
             continue;
         }
         let (mut speed, mut first) = if state.live && !state.sleeping && !state.frozen && spin.jointed {
@@ -213,19 +225,12 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         if spin.locks.y { speed.1 = 0; first.1 = 0; }
         if spin.locks.rotation { speed.2 = 0; first.2 = 0; }
         let carry = *flights.carry.get(id).expect("carry");
-        let offset = colliders.get(id).expect("primary").offset;
-        let path = Path::new(b, spin, carry, speed, first, duration, offset);
+        let path = Path::new(b, spin, carry, speed, first, duration, c.offset);
         if warm {
             flights.paths.push(path);
         } else {
-            *flights.paths.get_mut(id).expect("path") = path;
+            *flights.paths.get_mut(slot).expect("path") = path;
         }
-    }
-    for slot in bodies.len()..colliders.slots() {
-        let c = colliders.get(slot).expect("attachment");
-        let path = flights.paths.get(c.owner).expect("parent path").part(c);
-        if warm { flights.paths.push(path); }
-        else { *flights.paths.get_mut(slot).expect("part path") = path; }
     }
     let hit = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats,
                             index, colliders, tracker);
@@ -258,7 +263,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     for path in flights.paths.iter() { shapes.push(path.shape(hit.time)); }
     for (id, b) in bodies.iter_mut().enumerate() {
         let state = states.get_mut(id).expect("state");
-        let path = flights.paths.get(id).expect("path");
+        let path = flights.paths.get(colliders.root(id)).expect("path");
         if !state.live || state.sleeping || state.frozen { continue; }
         let spin = spins.get_mut(id).expect("spin");
         let p = flights.predictions.get(id).expect("prediction");

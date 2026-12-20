@@ -1,0 +1,11 @@
+# The outer loop faces inward. The smaller clockwise diamond faces outward.
+rigid --stats --events --substeps 3 rk4 0 480 3
+-327680 65536 458752 196608 24576 24576 65536 65536 0 0
+327680 -65536 -393216 -262144 24576 24576 65536 65536 0 0
+0 196608 65536 -196608 32768 16384 65536 65536 0 131072
+chain loop 4 -458752 -262144 458752 -262144 458752 262144 -458752 262144
+chain loop 4 -131072 0 0 98304 131072 0 0 -98304
+shape 0 circle
+shape 1 circle
+shape 2 capsule
+at 240 remove-chain 4

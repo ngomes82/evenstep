@@ -100,10 +100,6 @@ export class Viewport {
     this.meta = meta;
     this.zoom = 1;
     this.cx = this.cy = 0;
-    this.removed = new Map();
-    for (const [tick, action, id] of meta.events) {
-      if (action === 'remove-solid') this.removed.set(id, tick);
-    }
     this.resize();
   }
 
@@ -130,7 +126,8 @@ export class Viewport {
       include(b.x - w, b.y - h, b.x + w, b.y + h);
     }
     this.meta.walls.forEach((wall, id) => {
-      if (!(this.removed.get(id) <= frame.tick)) include(...wall.map(x => x / ONE));
+      if (this.meta.wallBirth[id] <= frame.tick && this.meta.wallEnd[id] > frame.tick)
+        include(...wall.map(x => x / ONE));
     });
     for (const j of this.meta.joints) {
       if (j.b >= 0) continue;
@@ -225,6 +222,44 @@ export class Viewport {
     ctx.strokeStyle = '#92abb733';
     line(ctx, this.X(0), 0, this.X(0), this.height);
     line(ctx, 0, this.Y(0), this.width, this.Y(0));
+  }
+
+  segment(id, sensor, active, marked) {
+    const [, , ax, ay, bx, by] = this.meta.edges[id];
+    const x = this.X(ax / ONE), y = this.Y(ay / ONE);
+    const u = this.X(bx / ONE), v = this.Y(by / ONE);
+    const length = Math.hypot(u - x, v - y);
+    if (!length) return;
+    const nx = (v - y) / length, ny = (x - u) / length;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.lineCap = 'round';
+    if (!sensor && !marked) {
+      ctx.strokeStyle = '#34475c';
+      ctx.lineWidth = 5;
+      line(ctx, x - 3 * nx, y - 3 * ny, u - 3 * nx, v - 3 * ny);
+    }
+    if (sensor) ctx.setLineDash([6, 4]);
+    ctx.lineWidth = marked || active ? 3 : 2;
+    ctx.strokeStyle = marked ? '#f6df73' : sensor ? '#ccadff' : '#93bdde';
+    line(ctx, x, y, u, v);
+    if (!marked && on('terrain')) {
+      ctx.setLineDash([]);
+      const mx = (x + u) / 2, my = (y + v) / 2;
+      ctx.fillStyle = '#b7d8f1';
+      for (const [cx, cy] of [[x, y], [u, v]]) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.8, 0, TAU);
+        ctx.fill();
+      }
+      if (length > 24) arrow(ctx, mx, my, nx * 17, ny * 17, '#89d6ea');
+      if (length > 45) {
+        ctx.font = '11px Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('W' + id, mx + nx * 28, my + ny * 28 + 4);
+      }
+    }
+    ctx.restore();
   }
 
   wall(rect, sensor, active) {
@@ -567,13 +602,17 @@ export class Viewport {
       (wall ? walls : bodies).add(b);
     }
     this.meta.walls.forEach((r, id) => {
-      if (!(this.removed.get(id) <= frame.tick)) this.wall(r, frame.wallFilters[id][3], walls.has(id));
+      if (this.meta.wallBirth[id] > frame.tick || this.meta.wallEnd[id] <= frame.tick) return;
+      const sensor = frame.wallFilters[id][3];
+      if (this.meta.edges[id]) this.segment(id, sensor, walls.has(id), false);
+      else this.wall(r, sensor, walls.has(id));
     });
     if (on('trail')) this.trail(frame, history, selected);
     const marked = new Set();
     if (on('queries')) {
       for (const [, wall, id] of [...frame.O, ...frame.H]) {
         if (!wall) marked.add(id);
+        else if (this.meta.edges[id]) this.segment(id, false, false, true);
         else {
           const [l, b, r, t] = this.meta.walls[id].map(v => v / ONE);
           this.ctx.strokeStyle = '#f6df73';

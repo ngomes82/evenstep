@@ -1,7 +1,7 @@
 mod queries;
 mod scene_replay;
 
-use evenstep::{Aabb, Body, Collider, Colliders, CollisionFilter, JointDef, Motor, Polygon,
+use evenstep::{Aabb, Chain, Body, Collider, Colliders, CollisionFilter, JointDef, Motor, Polygon,
                collision, integrator, joint, motion, rotation, world};
 
 fn joint_kind(name: &str) -> Option<u8> {
@@ -269,6 +269,18 @@ fn run() -> Option<()> {
             continue;
         }
         if !requests.is_empty() { return None; }
+        if rigid && last_tick == 0 && left.as_str() == "chain" {
+            let mode = args.next()?;
+            if mode.as_str() != "open" && mode.as_str() != "loop" { return None; }
+            let n = args.next()?.parse::<usize>().ok()?;
+            let mut points = Vec::new();
+            for _ in 0..n {
+                points.push((args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?));
+            }
+            let chain = Chain::new(points.as_slice(), mode.as_str() == "loop")?;
+            colliders.append_chain(&mut solids, &chain, CollisionFilter::standard())?;
+            continue;
+        }
         if rigid && last_tick == 0 && left.as_str() == "part" {
             let owner = args.next()?.parse::<usize>().ok()?;
             let center = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
@@ -375,11 +387,52 @@ fn run() -> Option<()> {
             }
             last_tick = tick;
             let action = args.next()?;
+            let mut values = Vec::new();
+            let mut points = Vec::new();
+            if rigid && (action.as_str() == "spawn" || action.as_str() == "attach"
+                || action.as_str() == "sensor" || action.as_str() == "add-solid"
+                || action.as_str() == "add-trigger" || action.as_str() == "add-chain") {
+                let mut id = 0usize;
+                let mut x = 0i32;
+                let mut y = 0i32;
+                let mut vertices = 0usize;
+                let mut fields = 4usize;
+                if action.as_str() == "add-chain" {
+                    let mode = args.next()?;
+                    if mode.as_str() == "loop" { x = 1; }
+                    else if mode.as_str() != "open" { return None; }
+                    fields = 0;
+                    vertices = args.next()?.parse::<usize>().ok()?;
+                } else if action.as_str() != "add-solid" && action.as_str() != "add-trigger" {
+                    if action.as_str() == "spawn" { fields = 10; }
+                    else {
+                        id = args.next()?.parse::<usize>().ok()?;
+                        fields = if action.as_str() == "sensor" { 5 } else { 6 };
+                    }
+                    let kind = args.next()?;
+                    if kind.as_str() == "circle" { x = 1; }
+                    else if kind.as_str() == "capsule" { x = 2; }
+                    else if kind.as_str() == "polygon" {
+                        x = 3;
+                        y = args.next()?.parse::<i32>().ok()?;
+                        vertices = args.next()?.parse::<usize>().ok()?;
+                        if vertices > evenstep::polygon::MAX_SAMPLES { return None; }
+                    } else if kind.as_str() != "box" { return None; }
+                }
+                for _ in 0..vertices {
+                    points.push((args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?));
+                }
+                for _ in 0..fields { values.push(args.next()?.parse::<i32>().ok()?); }
+                events.push(scene_replay::Event {
+                    tick, action, id, x, y, values, points, offset: (0, 0), filter: None,
+                });
+                continue;
+            }
             if rigid && (action.as_str() == "filter" || action.as_str() == "wall-filter") {
                 let id = args.next()?.parse::<usize>().ok()?;
                 let filter = parse_filter(args.next()?, args.next()?, args.next()?, args.next()?)?;
                 events.push(scene_replay::Event {
-                    tick, action, id, x: 0, y: 0, offset: (0, 0), filter: Some(filter),
+                    tick, action, id, values, points, x: 0, y: 0, offset: (0, 0), filter: Some(filter),
                 });
                 continue;
             }
@@ -389,7 +442,8 @@ fn run() -> Option<()> {
                 let id = args.next()?.parse::<usize>().ok()?;
                 if action.as_str() == "wake" || action.as_str() == "remove" || action.as_str() == "remove-solid"
                     || (rigid && (action.as_str() == "stop" || action.as_str() == "unlimit"
-                        || action.as_str() == "remove-joint")) {
+                        || action.as_str() == "remove-collider" || action.as_str() == "remove-sensor"
+                        || action.as_str() == "remove-chain" || action.as_str() == "remove-joint")) {
                     (id, 0, 0)
                 } else if rigid && (action.as_str() == "torque" || action.as_str() == "drive"
                     || action.as_str() == "length" || action.as_str() == "lock") {
@@ -410,7 +464,7 @@ fn run() -> Option<()> {
             } else if action.as_str() == "kick" || action.as_str() == "servo" {
                 (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
             } else { (0, 0) };
-            events.push(scene_replay::Event { tick, action, id, x, y, offset, filter: None });
+            events.push(scene_replay::Event { tick, action, id, x, y, values, points, offset, filter: None });
             continue;
         }
         if last_tick != 0 {
@@ -469,6 +523,9 @@ fn main() -> u8 {
         eprintln!("       evenstep scene|scene-final [--events] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         eprintln!("       evenstep rigid|rigid-final [--stats] [--events] [--substeps N] [--iterations N] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [shape id box|circle|capsule]... [filter|wall-filter id category mask group sensor]... [lock body bits]... [joint kind A B ax ay bx by args...]... [at tick action args...]");
         eprintln!("       joint kinds: distance L, rope L, spring L Hz damping, revolute, weld, prismatic axisAngle. B = -1 anchors to world. Joint options: limits, motor, servo, drive, collide");
+        eprintln!("       chain open|loop count (x y)... | at tick add-chain open|loop count (x y)... | at tick remove-chain first_wall");
+        eprintln!("       at tick spawn shape x y vx vy hx hy mass restitution angle omega | attach body shape x y angle hx hy mass | sensor body shape x y angle hx hy");
+        eprintln!("       at tick remove-collider|remove-sensor id | add-solid|add-trigger left bottom right top");
         eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
         eprintln!("       append [query tick [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");

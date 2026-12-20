@@ -1,7 +1,8 @@
-//! Primary collider IDs match body IDs. Additional slots follow them in
-//! attachment order. The broad phase and contact cache use collider IDs.
+//! Initial primary collider IDs match body IDs. Subsequent additions
+//! append independently in each namespace. Removed IDs are never recycled.
 
-use crate::collision::Body;
+use crate::collision::{Aabb, Body};
+use crate::terrain::{Chain, Edge};
 use crate::friction::Friction;
 use crate::polygon::Polygon;
 use crate::rotation;
@@ -17,6 +18,10 @@ pub struct CollisionFilter {
 impl CollisionFilter {
     pub fn standard() -> Self {
         Self { category: 1, mask: u32::MAX, group: 0, sensor: false }
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self { category: self.category, mask: self.mask, group: self.group, sensor: self.sensor }
     }
 
     pub fn allows(&self, other: &Self) -> bool {
@@ -36,8 +41,9 @@ pub struct Collider {
     pub filter: CollisionFilter,
     pub(crate) kind: u8,
     polygon: Option<Polygon>,
-    density: Option<i32>,
+    pub(crate) density: Option<i32>,
     pub(crate) owner: usize,
+    pub(crate) live: bool,
     pub(crate) offset: (i32, i32),
     pub(crate) angle: i32,
     pub(crate) size: (i32, i32),
@@ -51,7 +57,7 @@ pub struct Collider {
 impl Collider {
     fn shape(kind: u8, polygon: Option<Polygon>) -> Self {
         Self { filter: CollisionFilter::standard(), kind, polygon, density: None, excluded: Vec::new(),
-               owner: 0, offset: (0, 0), angle: 0, size: (0, 0), mass: 0, children: Vec::new(),
+               owner: 0, live: true, offset: (0, 0), angle: 0, size: (0, 0), mass: 0, children: Vec::new(),
                surface: None, bounce: None }
     }
 
@@ -119,9 +125,21 @@ pub struct Colliders {
     pub bodies: Vec<Collider>,
     pub walls: Vec<CollisionFilter>,
     parts: Vec<Collider>,
+    // A retired primary still holds its body's membership and joint exclusions.
+    roots: Vec<usize>,
+    pub(crate) edges: Vec<Option<Edge>>,
+    pub(crate) rigid: bool,
 }
 
-fn narrow(x: i128) -> Option<i32> {
+#[derive(Drop)]
+pub(crate) struct Layout {
+    pub parts: Vec<(usize, (i32, i32), i32)>,
+    pub center: (i32, i32),
+    pub mass: i32,
+    pub inertia: i128,
+}
+
+pub(crate) fn narrow(x: i128) -> Option<i32> {
     if x < i32::MIN as i128 || x > i32::MAX as i128 { return None; }
     Some(x as i32)
 }
@@ -134,7 +152,8 @@ fn centroid(sum: i128, mass: i128) -> Option<i32> {
 
 impl Colliders {
     pub fn new(bodies: usize, walls: usize) -> Self {
-        let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new() };
+        let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new(),
+                                roots: Vec::new(), edges: Vec::new(), rigid: false };
         for _ in 0..bodies { result.bodies.push(Collider::rectangle()); }
         for _ in 0..walls { result.walls.push(CollisionFilter::standard()); }
         result
@@ -168,23 +187,57 @@ impl Colliders {
         if id < n { self.bodies.get_mut(id) } else { self.parts.get_mut(id.saturating_sub(n)) }
     }
 
-    pub(crate) fn owner(&self, id: usize) -> usize {
-        if id < self.bodies.len() { id } else { self.get(id).expect("collider").owner }
-    }
+    pub(crate) fn owner(&self, id: usize) -> usize { self.get(id).expect("collider").owner }
+    pub(crate) fn live(&self, id: usize) -> bool { self.get(id).expect("collider").live }
+    pub(crate) fn root(&self, body: usize) -> usize { *self.roots.get(body).expect("body slot") }
 
     pub(crate) fn part(&self, body: usize, index: usize) -> Option<usize> {
-        let root = self.bodies.get(body)?;
-        if index == 0 { Some(body) } else { Some(*root.children.get(index.saturating_sub(1))?) }
+        Some(*self.get(*self.roots.get(body)?)?.children.get(index)?)
     }
 
     pub(crate) fn count(&self, body: usize) -> usize {
-        self.bodies.get(body).expect("primary").children.len().saturating_add(1)
+        self.get(self.root(body)).expect("primary").children.len()
+    }
+
+    pub(crate) fn publish(&mut self, mut c: Collider, primary: bool) -> usize {
+        let id = self.slots();
+        if primary {
+            self.roots.push(id);
+            c.children.push(id);
+        }
+        self.parts.push(c);
+        id
+    }
+
+    pub(crate) fn edge(&self, wall: usize) -> Option<&Edge> {
+        self.edges.get(wall)?.as_ref()
+    }
+
+    pub(crate) fn fill_walls(&mut self) {
+        while self.edges.len() < self.walls.len() { self.edges.push(None); }
+    }
+
+    /// Construct one static proxy and filter per segment, in vertex order.
+    pub fn append_chain(&mut self, walls: &mut Vec<Aabb>, chain: &Chain, filter: CollisionFilter) -> Option<usize> {
+        if self.walls.len() != walls.len() { return None; }
+        self.fill_walls();
+        let first = walls.len();
+        for i in 0..chain.len() {
+            let edge = chain.edge(i)?.duplicate(first);
+            walls.push(edge.bounds());
+            self.walls.push(filter.duplicate());
+            self.edges.push(Some(edge));
+        }
+        Some(first)
     }
 
     /// Resolve each solid once, then translate the entire assembly into
     /// its center-of-mass frame. Body position and joint anchors use that frame.
     pub(crate) fn bind(&mut self, bodies: &mut [Body], spins: &mut [rotation::Spin]) -> Option<()> {
+        self.rigid = true;
+        self.fill_walls();
         for (id, primary) in self.bodies.iter_mut().enumerate() {
+            self.roots.push(id);
             let b = bodies.get(id)?;
             primary.owner = id;
             primary.offset = (0, 0);
@@ -192,6 +245,7 @@ impl Colliders {
             primary.size = b.half_size;
             primary.mass = b.mass;
             primary.children.clear();
+            primary.children.push(id);
             primary.resolve()?;
         }
         let start = self.bodies.len();
@@ -207,41 +261,88 @@ impl Colliders {
             spin.rounded = root.is_circle() || root.is_capsule();
             spin.polygon = if let Some(p) = root.geometry() { Some(p.duplicate()) } else { None };
             spin.compound = (0, 0);
-            if root.children.is_empty() { continue; }
-            let mut total = root.mass as i128;
-            let mut x = 0i128;
-            let mut y = 0i128;
-            for slot in root.children.iter() {
-                let c = self.get(*slot)?;
-                let m = c.mass as i128;
-                total = total.saturating_add(m);
-                if total > i32::MAX as i128 { return None; }
-                x = x.saturating_add(m.saturating_mul(c.offset.0 as i128));
-                y = y.saturating_add(m.saturating_mul(c.offset.1 as i128));
-            }
-            if total <= 0 { return None; }
-            body.mass = narrow(total)?;
-            let center = (centroid(x, total)?, centroid(y, total)?);
-            let mut inertia = 0i128;
-            for i in 0..self.count(id) {
-                let slot = self.part(id, i)?;
-                let c = self.get_mut(slot)?;
-                let dx = (c.offset.0 as i128).saturating_sub(center.0 as i128);
-                let dy = (c.offset.1 as i128).saturating_sub(center.1 as i128);
-                c.offset = (narrow(dx)?, narrow(dy)?);
-                if c.mass == 0 { continue; }
-                let local = Body { position: (0, 0), velocity: (0, 0), half_size: c.size,
-                                   mass: c.mass, restitution: 0 };
-                let own = rotation::local_moment(&local, c.is_circle() || c.is_capsule(), c.geometry());
-                let r2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
-                // The solver stores three times the polar moment, including m*r^2.
-                let shift = r2.saturating_mul(c.mass as i128).saturating_mul(3);
-                inertia = inertia.saturating_add(own).saturating_add(shift);
-            }
-            if inertia <= 0 { return None; }
-            spin.compound = (total, inertia);
+            if root.children.len() == 1 { continue; }
+            let layout = self.layout(id, None, None, 0)?;
+            if layout.mass <= 0 { return None; }
+            body.mass = layout.mass;
+            spin.compound = (layout.mass as i128, layout.inertia);
+            self.commit_layout(id, &layout);
         }
         Some(())
+    }
+
+    // Stage the new mass frame without touching any live geometry. A material
+    // edit scales the previous distribution. Round cumulative shares so the
+    // sum of the resolved masses stays exactly equal to the edited body mass.
+    pub(crate) fn layout(&self, id: usize, add: Option<&Collider>, remove: Option<usize>,
+                         current: i32) -> Option<Layout> {
+        let members = &self.get(self.root(id))?.children;
+        let mut old = 0i128;
+        for slot in members.iter() { old = old.saturating_add(self.get(*slot)?.mass as i128); }
+        let mut parts = Vec::new();
+        let mut prefix = 0i128;
+        let mut previous = 0i128;
+        let mut changed_mass = current == 0;
+        for slot in members.iter() {
+            let c = self.get(*slot)?;
+            let mut mass = c.mass;
+            if current > 0 && old > 0 && old != current as i128 {
+                prefix = prefix.saturating_add(c.mass as i128);
+                let next = centroid(prefix.saturating_mul(current as i128), old)? as i128;
+                mass = narrow(next.saturating_sub(previous))?;
+                previous = next;
+            }
+            if let Some(retired) = remove {
+                if *slot == retired {
+                    if mass > 0 { changed_mass = true; }
+                    continue;
+                }
+            }
+            parts.push((*slot, c.offset, mass));
+        }
+        if let Some(c) = add {
+            parts.push((self.slots(), c.offset, c.mass));
+            if c.mass > 0 { changed_mass = true; }
+        }
+        let mut total = 0i128;
+        let mut x = 0i128;
+        let mut y = 0i128;
+        for entry in parts.iter() {
+            let m = entry.2 as i128;
+            total = total.saturating_add(m);
+            if total > i32::MAX as i128 { return None; }
+            x = x.saturating_add(m.saturating_mul(entry.1.0 as i128));
+            y = y.saturating_add(m.saturating_mul(entry.1.1 as i128));
+        }
+        let center = if total > 0 && changed_mass { (centroid(x, total)?, centroid(y, total)?) }
+                     else { (0, 0) };
+        let mut inertia = 0i128;
+        for entry in parts.iter_mut() {
+            let c = if entry.0 == self.slots() { add? } else { self.get(entry.0)? };
+            let dx = (entry.1.0 as i128).saturating_sub(center.0 as i128);
+            let dy = (entry.1.1 as i128).saturating_sub(center.1 as i128);
+            entry.1 = (narrow(dx)?, narrow(dy)?);
+            if entry.2 == 0 { continue; }
+            let local = Body { position: (0, 0), velocity: (0, 0), half_size: c.size,
+                               mass: entry.2, restitution: 0 };
+            let own = rotation::local_moment(&local, c.is_circle() || c.is_capsule(), c.geometry());
+            let r2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            let shift = r2.saturating_mul(entry.2 as i128).saturating_mul(3);
+            inertia = inertia.saturating_add(own).saturating_add(shift);
+        }
+        Some(Layout { parts, center, mass: narrow(total)?, inertia })
+    }
+
+    pub(crate) fn commit_layout(&mut self, id: usize, layout: &Layout) {
+        let mut children = Vec::new();
+        for entry in layout.parts.iter() {
+            let c = self.get_mut(entry.0).expect("validated member");
+            c.offset = entry.1;
+            c.mass = entry.2;
+            children.push(entry.0);
+        }
+        let root = self.root(id);
+        self.get_mut(root).expect("primary").children = children;
     }
 
     pub(crate) fn filter(&self, wall: bool, id: usize) -> &CollisionFilter {
@@ -254,7 +355,7 @@ impl Colliders {
         let b = self.owner(b);
         if a == b { return true; }
         let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-        for peer in self.bodies.get(hi).expect("collider").excluded.iter() {
+        for peer in self.get(self.root(hi)).expect("collider").excluded.iter() {
             if *peer == lo { return true; }
         }
         false
@@ -308,12 +409,22 @@ impl ContactPair {
 pub(crate) struct Tracker {
     pub pairs: Vec<ContactPair>,
     pub events: Vec<ContactEvent>,
+    // A part crossing from the back stays nonblocking until it clears
+    // the segment completely, even if its center crosses on an earlier tick.
+    pub passing: Vec<(usize, usize)>,
     edited: bool,
 }
 
 impl Tracker {
     pub(crate) fn new() -> Self {
-        Self { pairs: Vec::new(), events: Vec::new(), edited: false }
+        Self { pairs: Vec::new(), events: Vec::new(), passing: Vec::new(), edited: false }
+    }
+
+    pub(crate) fn passes(&self, slot: usize, wall: usize) -> bool {
+        for pair in self.passing.iter() {
+            if pair.0 == slot && pair.1 == wall { return true; }
+        }
+        false
     }
 
     pub(crate) fn edit(&mut self) {

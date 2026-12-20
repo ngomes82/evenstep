@@ -1,4 +1,4 @@
-//! One cached contact per pair. The normal points toward a.
+//! One cached contact per collider pair. The normal points toward body a.
 
 use crate::collision::{Aabb, Body};
 use crate::dynamics::Control;
@@ -22,6 +22,9 @@ pub struct Manifold {
 pub struct Contact {
     pub a: usize,
     pub b: usize,
+    pub collider_a: usize,
+    pub collider_b: usize,
+    pub restitution: i32,
     pub wall: bool,
     pub vertical: bool,
     pub normal: i32,
@@ -56,15 +59,17 @@ fn detect(out: &mut Vec<Contact>, a: usize, b: usize, wall: bool, body: &Body,
     let normal = if vertical { face(ay, y) } else if overlap(ay, y) { face(ax, x) } else { 0 };
     if normal != 0 {
         out.push(Contact {
-            a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None,
+            a, b, collider_a: a, collider_b: b, restitution: 0,
+            wall, vertical, normal, impulse: 0, impulse2: 0, manifold: None,
             tangent_impulse: 0, sliding: false, friction: Friction::zero(),
         });
     }
 }
 
-// Construction order is the cache key order: body, static before dynamic, partner.
+// Construction order is the cache key order: collider, wall before dynamic, partner.
 fn earlier(a: &Contact, b: &Contact) -> bool {
-    if a.a != b.a { a.a < b.a } else if a.wall != b.wall { a.wall } else { a.b < b.b }
+    if a.collider_a != b.collider_a { a.collider_a < b.collider_a }
+    else if a.wall != b.wall { a.wall } else { a.collider_b < b.collider_b }
 }
 
 fn changed(states: &mut [Control], c: &Contact) {

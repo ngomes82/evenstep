@@ -8,11 +8,13 @@ const text = (id, value) => {
 const rate = 60;
 const history = new Map();
 let meta, view, preview, selected = 0, follow = false, capacity;
-let selectedJoint = 0;
+let selectedJoint = 0, selectedCollider = 0;
 const polygons = new Map();
 
-function geometry({G, V}) {
+function geometry({G, V, I}) {
+  for (const [id, ...part] of I) meta.parts[id] = part;
   for (const [id, area, mass, cx, cy, radius] of G) {
+    meta.parts[id][6] = mass;
     polygons.set(id, {area: area / ONE, mass: mass / ONE, radius: radius / ONE,
                       cx: cx / ONE, cy: cy / ONE, vertices: [], w: 0, h: 0});
   }
@@ -38,14 +40,30 @@ function decode(frame) {
   frame.bodies = frame.B.map(([id, x, y, vx, vy, island, quiet, sleep]) => {
     const [, a, spin, inertia] = rotation.get(id) || [id, 0, 0];
     const poly = polygons.get(id);
-    const [, , , , w, h, m] = meta.bodies[id];
+    const [, , , , w, h, , restitution] = meta.bodies[id];
     return {id, x: x / ONE, y: y / ONE, vx: vx / ONE, vy: vy / ONE,
             a: a / ONE, spin: spin / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
-            poly, mass: poly?.mass ?? m / ONE, inertia: inertia == null ? null : Number(inertia) / ONE,
-            shape: meta.shapes[id], filter: meta.filters[id], locks: meta.locks[id],
+            mass: 0, restitution, friction: meta.friction, parts: [],
+            inertia: inertia == null ? null : Number(inertia) / ONE, locks: meta.locks[id],
             island, quiet, sleep, frozen: frozen.has(id)};
   });
   frame.byId = new Map(frame.bodies.map(b => [b.id, b]));
+  frame.colliders = [];
+  meta.parts.forEach(([owner, ox, oy, angle, w, h, mass], id) => {
+    const body = frame.byId.get(owner);
+    if (!body) return;
+    const c = Math.cos(body.a), s = Math.sin(body.a);
+    const poly = polygons.get(id);
+    const part = {id, owner, ox: ox / ONE, oy: oy / ONE, localAngle: angle / ONE,
+      x: body.x + (ox * c - oy * s) / ONE, y: body.y + (ox * s + oy * c) / ONE,
+      a: body.a + angle / ONE, w: poly?.w ?? w / ONE, h: poly?.h ?? h / ONE,
+      poly, shape: meta.shapes[id], filter: meta.filters[id], surface: meta.surfaces[id],
+      mass: mass / ONE, sleep: body.sleep, frozen: body.frozen};
+    body.mass += part.mass;
+    body.parts.push(part);
+    frame.colliders.push(part);
+  });
+  frame.byCollider = new Map(frame.colliders.map(c => [c.id, c]));
   frame.joints = frame.J.map(([id, ...row]) => {
     const [ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort] = row.map(v => v / ONE);
     return {...meta.joints[id], id, ax, ay, bx, by, nx, ny, q, reference, fx, fy, torque, effort};
@@ -70,8 +88,14 @@ function decode(frame) {
       if (action === 'length') j.params = [args[0], ...j.params.slice(1)];
       if (action === 'tune') j.params = [j.params[0], ...args];
     }
-    if (action === 'material' && frame.byId.has(id)) frame.byId.get(id).mass = args[0] / ONE;
-    if (action === 'filter' && frame.byId.has(id)) frame.byId.get(id).filter = args;
+    const body = frame.byId.get(id), part = frame.byCollider.get(id);
+    if (action === 'material' && body) {
+      body.mass = args[0] / ONE;
+      body.restitution = args[1];
+    }
+    if (action === 'friction' && body) body.friction = args;
+    if (action === 'filter' && part) part.filter = args;
+    if (action === 'surface' && part) part.surface = args;
     if (action === 'wall-filter') {
       if (frame.wallFilters === meta.wallFilters) frame.wallFilters = meta.wallFilters.slice();
       frame.wallFilters[id] = args;
@@ -79,7 +103,7 @@ function decode(frame) {
   }
   for (const [a, b, wall, sensor, begin] of frame.E) {
     const name = sensor ? 'Sensor' : 'Contact';
-    frame.activity.push(name + (begin ? ' begin' : ' end') + ' · ' + a + ' / ' + (wall ? 'wall ' : '') + b);
+    frame.activity.push(name + (begin ? ' begin' : ' end') + ' · C' + a + ' / ' + (wall ? 'wall ' : 'C') + b);
   }
   delete frame.B;
   delete frame.R;
@@ -152,8 +176,18 @@ function updateInspector(frame) {
     menu.value = String(selected);
   }
   const body = frame.byId.get(selected);
+  const parts = body?.parts ?? [];
+  const part = parts.find(p => p.id === selectedCollider) ?? parts[0];
+  selectedCollider = part?.id ?? null;
+  const picker = el('collider');
+  if (picker.options.length !== parts.length || (part && picker.value !== String(part.id))) {
+    picker.replaceChildren(...parts.map(p => new Option('Collider ' + p.id + (p.id === p.owner ? ' · primary' : ''), p.id)));
+    picker.value = String(selectedCollider);
+  }
+  picker.disabled = parts.length < 2;
+  for (const node of document.querySelectorAll('.partInfo')) node.hidden = parts.length < 2;
   menu.disabled = el('follow').disabled = !body;
-  el('swatch').style.background = body ? color(body) : 'transparent';
+  el('swatch').style.background = part ? color(part) : 'transparent';
   text('state', !body ? 'No bodies' : frame === preview ? 'Initial' : body.frozen ? 'Limited' : body.sleep ? 'Sleeping' : 'Awake');
   el('state').style.color = body?.frozen ? '#ff9686' : body?.sleep ? '#a4b2c9' : '';
   const pair = (x, y) => x.toFixed(3) + ', ' + y.toFixed(3);
@@ -163,16 +197,22 @@ function updateInspector(frame) {
   text('spin', body ? body.spin.toFixed(3) + ' rad/s' : '—');
   text('mass', body ? body.mass.toFixed(3) : '—');
   text('inertia', body?.inertia == null ? '—' : body.inertia.toFixed(4));
-  const poly = body?.poly;
-  const shape = poly ? (poly.radius ? 'Rounded ' : '') + poly.vertices.length + '-gon' : body?.shape;
-  text('shape', body ? shape + (body.filter[3] ? ' · sensor' : '') : '—');
+  const poly = part?.poly;
+  const shape = poly ? (poly.radius ? 'Rounded ' : '') + poly.vertices.length + '-gon' : part?.shape;
+  text('shape', part ? shape + (part.filter[3] ? ' · sensor' : '') : '—');
+  text('offset', part ? pair(part.ox, part.oy) : '—');
+  text('localAngle', part ? (part.localAngle * 180 / Math.PI).toFixed(1) + '°' : '—');
+  text('partMass', part ? part.mass.toFixed(3) : '—');
+  const surface = part && (part.surface ?? [body.restitution, ...body.friction]);
+  text('bounce', surface ? (surface[0] / ONE).toFixed(3) : '—');
+  text('friction', surface ? pair(surface[1] / ONE, surface[2] / ONE) : '—');
   for (const item of document.querySelectorAll('.polygonInfo')) item.hidden = !poly;
   if (poly) {
     text('area', poly.area.toFixed(4));
     text('radius', poly.radius.toFixed(4));
     text('centroid', pair(poly.cx, poly.cy));
   }
-  text('filter', body ? body.filter[0] + ' / ' + body.filter[1] : '—');
+  text('filter', part ? part.filter[0] + ' / ' + part.filter[1] : '—');
   text('island', body && frame !== preview ? body.island : '—');
   text('locks', body ? ['X', 'Y', 'Rotation'].filter((_, i) => body.locks & (1 << i)).join(', ') || 'None' : '—');
   el('warning').hidden = !frame.limited;
@@ -181,7 +221,7 @@ function updateInspector(frame) {
 function render() {
   const frame = current();
   updateInspector(frame);
-  view.draw(frame, history, selected, follow, selectedJoint);
+  view.draw(frame, history, selected, follow, selectedJoint, selectedCollider);
   text('elapsed', time(tick));
   text('tick', tick.toLocaleString('en-US'));
   const seek = el('seek');
@@ -313,6 +353,7 @@ function controls() {
   el('first').onclick = () => seekTo(oldest);
   el('seek').oninput = event => seekTo(Number(event.target.value));
   el('body').onchange = event => { selected = Number(event.target.value); dirty = true; };
+  el('collider').onchange = event => { selectedCollider = Number(event.target.value); dirty = true; };
   el('joint').onchange = event => { selectedJoint = Number(event.target.value); dirty = true; };
   el('follow').onclick = () => setFollow(!follow);
   el('fit').onclick = fit;
@@ -358,7 +399,10 @@ function controls() {
       const id = view.pick(current(), e.offsetX, e.offsetY);
       if (joint !== null || id !== null) {
         if (joint !== null) selectedJoint = joint;
-        if (id !== null) selected = id;
+        if (id !== null) {
+          selectedCollider = id;
+          selected = current().byCollider.get(id).owner;
+        }
         if (compact.matches) panel(true);
         dirty = true;
       }
@@ -387,7 +431,19 @@ async function main() {
   text('source', meta.source);
   text('total', '/ ' + meta.ticks.toLocaleString('en-US'));
   text('duration', time(meta.ticks));
-  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / (meta.bodies.length + meta.joints.length))));
+  capacity = Math.max(12, Math.min(1801, Math.floor(150000 / (meta.parts.length + meta.joints.length))));
+  // Approximate the preview from the supplied masses until I rows arrive.
+  // Density and rounding are resolved exclusively by the engine.
+  const sums = meta.bodies.map(() => [0, 0, 0]);
+  for (const [owner, x, y, , , , m] of meta.parts) {
+    sums[owner][0] += x * m;
+    sums[owner][1] += y * m;
+    sums[owner][2] += m;
+  }
+  for (const part of meta.parts) {
+    const [x, y, mass] = sums[part[0]];
+    if (mass > 0) { part[1] -= x / mass; part[2] -= y / mass; }
+  }
   // Show the supplied initial geometry while Bazel starts. The first
   // actual W frame replaces this preview, including contact and island data.
   preview = decode({tick: 0, F: [], P: [], C: [], O: [], H: [], U: [], E: [], S: [], J: [], K: [], A: [],

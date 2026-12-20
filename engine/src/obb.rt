@@ -4,7 +4,7 @@
 
 use crate::broad_phase::{Bounds, BroadPhase, Index, wall_bounds};
 use crate::collision::{self, Aabb, Body};
-use crate::collider::{Colliders, ContactPair, Tracker};
+use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::contacts::{self, Contact, Manifold};
 use crate::convex;
 use crate::polygon::Polygon;
@@ -87,6 +87,31 @@ pub(crate) fn fixed(s: &Aabb) -> Rect {
         center: (wide(s.x.0).saturating_add(w), wide(s.y.0).saturating_add(h)),
         u: (UNIT, 0), v: (0, UNIT), w, h, round: 0, edges: Vec::new(),
     }
+}
+
+// Rotate the attachment about the body COM, then rotate its own geometry
+// about the attachment center. Keep the guard bits through both operations.
+pub(crate) fn local_center(center: V, angle: i128, offset: (i32, i32)) -> V {
+    if offset.0 == 0 && offset.1 == 0 { return center; }
+    let u = rotation::axis_at(angle);
+    add(center, add(scale(u, wide(offset.0)), scale(tangent(u), wide(offset.1))))
+}
+
+pub(crate) fn placed(body: &Body, spin: &Spin, c: &Collider) -> Rect {
+    if spin.compound.0 == 0 { return moving(body, spin); }
+    let center = local_center((wide(body.position.0), wide(body.position.1)), wide(spin.angle), c.offset);
+    let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
+    let mut r = oriented(center, wide(spin.angle).saturating_add(wide(c.angle)),
+                         wide(c.size.0).saturating_sub(round), wide(c.size.1).saturating_sub(round));
+    r.round = round;
+    r.attach(c.geometry());
+    r
+}
+
+pub(crate) fn at(id: usize, bodies: &[Body], spins: &[Spin], colliders: &Colliders) -> Rect {
+    let body = colliders.owner(id);
+    placed(bodies.get(body).expect("body"), spins.get(body).expect("spin"),
+           colliders.get(id).expect("collider"))
 }
 
 pub(crate) fn radius(r: &Rect, n: V) -> i128 {
@@ -273,28 +298,28 @@ fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Coll
     if !owner.allows(peer) { return; }
     if owner.sensor || peer.sensor {
         if separation(first, other).0 <= UNIT / 2 {
-            pairs.push(ContactPair { a, b, wall, sensor: true });
+            pairs.push(ContactPair::new(colliders, a, b, wall, true));
         }
         return;
     }
     if let Some(m) = manifold(first, other) {
-        pairs.push(ContactPair { a, b, wall, sensor: false });
+        let pair = ContactPair::new(colliders, a, b, wall, false);
         // The support graph needs only the sign of the upward component.
         let vertical = m.direction.1 != 0;
         let component = if vertical { m.direction.1 } else { m.direction.0 };
         let normal = if component > 0 { 1 } else { -1 };
         out.push(Contact {
-            a, b, wall, vertical, normal, impulse: 0, impulse2: 0, manifold: Some(m),
+            a: pair.a, b: pair.b, collider_a: a, collider_b: b, restitution: 0,
+            wall, vertical, normal, impulse: 0, impulse2: 0, manifold: Some(m),
             tangent_impulse: 0, sliding: false, friction: Friction::zero(),
         });
+        pairs.push(pair);
     }
 }
 
-fn shapes(bodies: &[Body], spins: &[Spin]) -> Vec<Rect> {
+fn shapes(bodies: &[Body], spins: &[Spin], colliders: &Colliders) -> Vec<Rect> {
     let mut boxes = Vec::new();
-    for (body, spin) in bodies.iter().zip(spins.iter()) {
-        boxes.push(moving(body, spin));
-    }
+    for id in 0..colliders.slots() { boxes.push(at(id, bodies, spins, colliders)); }
     boxes
 }
 
@@ -306,9 +331,9 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
         index.update(true, id, wall_bounds(wall));
     }
     // Validate incrementally against walls and previously accepted bodies.
-    let boxes = shapes(bodies, spins);
+    let boxes = shapes(bodies, spins, colliders);
     for (id, r) in boxes.iter().enumerate() {
-        if !collision::valid_body(bodies.get(id).expect("body")) { return false; }
+        if !collision::valid_body(bodies.get(colliders.owner(id)).expect("body")) { return false; }
         let area = bounds(r);
         for b in index.query(true, area, solids.len()).iter() {
             if colliders.blocks(id, true, *b) && overlaps(r, &fixed(solids.get(*b).expect("wall"))) {
@@ -328,19 +353,24 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
 pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, bodies: &[Body],
                                         spins: &[Spin], solids: &[Aabb], index: &mut Index<B>,
                                         colliders: &Colliders) -> bool {
-    if !collision::valid_body(body)
-        || !colliders.bodies.get(id).expect("collider").valid(body.half_size) { return false; }
-    let r = moving(body, spin);
-    let area = bounds(&r);
-    for b in index.query(true, area, solids.len()).iter() {
-        if colliders.blocks(id, true, *b) && overlaps(&r, &fixed(solids.get(*b).expect("wall"))) {
-            return false;
-        }
+    let root = colliders.get(id).expect("primary");
+    if !collision::valid_body(body) || !root.valid(body.half_size) { return false; }
+    if spin.compound.0 != 0 && (root.size.0 != body.half_size.0 || root.size.1 != body.half_size.1) {
+        return false;
     }
-    for b in index.query(false, area, bodies.len()).iter() {
-        if *b != id && colliders.blocks(id, false, *b) && overlaps(&r, &moving(bodies.get(*b).expect("peer"),
-                                           spins.get(*b).expect("spin"))) {
-            return false;
+    for i in 0..colliders.count(id) {
+        let slot = colliders.part(id, i).expect("part");
+        let r = placed(body, spin, colliders.get(slot).expect("collider"));
+        let area = bounds(&r);
+        for b in index.query(true, area, solids.len()).iter() {
+            if colliders.blocks(slot, true, *b) && overlaps(&r, &fixed(solids.get(*b).expect("wall"))) {
+                return false;
+            }
+        }
+        for b in index.query(false, area, colliders.slots()).iter() {
+            if colliders.blocks(slot, false, *b) && overlaps(&r, &at(*b, bodies, spins, colliders)) {
+                return false;
+            }
         }
     }
     true
@@ -350,7 +380,7 @@ pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[
                                      states: &mut [Control], old: &[Contact],
                                      index: &mut Index<B>, colliders: &Colliders,
                                      tracker: &mut Tracker) -> Vec<Contact> {
-    let boxes = shapes(bodies, spins);
+    let boxes = shapes(bodies, spins, colliders);
     refresh_shapes(boxes.as_slice(), solids, states, old, index, colliders, tracker)
 }
 
@@ -360,12 +390,12 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], sta
     // Refresh even sleeping and frozen proxies. Their contacts still
     // carry cached loads, connect islands and participate in wake-up.
     for (a, r) in boxes.iter().enumerate() {
-        if states.get(a).expect("owner").live { index.update(false, a, bounds(r)); }
+        if states.get(colliders.owner(a)).expect("owner").live { index.update(false, a, bounds(r)); }
     }
     let mut next = Vec::new();
     let mut pairs = Vec::new();
     for (a, r) in boxes.iter().enumerate() {
-        if !states.get(a).expect("owner").live { continue; }
+        if !states.get(colliders.owner(a)).expect("owner").live { continue; }
         let area = index.body_bounds(a);
         for b in index.query(true, area, solids.len()).iter() {
             detect(&mut next, &mut pairs, colliders, a, *b, true, r, &fixed(solids.get(*b).expect("wall")));

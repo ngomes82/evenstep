@@ -3,7 +3,7 @@
 
 use crate::broad_phase::{Bounds, BroadPhase, Index, expand, union};
 use crate::collision::{Aabb, Body};
-use crate::collider::{Colliders, ContactPair, Tracker};
+use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::obb::{self, Rect};
 use crate::polygon::Polygon;
@@ -46,6 +46,8 @@ pub(crate) type Pose = (i128, i128, i128);
 #[derive(Drop)]
 pub(crate) struct Path {
     start: Pose,
+    offset: (i32, i32),
+    local_angle: i128,
     turns: i128,
     delta: Pose,
     curve: Pose,
@@ -88,13 +90,13 @@ fn curvature(slope: i32, first: i32, duration: i64) -> i128 {
 
 impl Path {
     pub(crate) fn new(b: &Body, s: &Spin, carry: Pose, slope: (i32, i32, i32),
-                      first: (i32, i32, i32), duration: i64) -> Self {
+                      first: (i32, i32, i32), duration: i64, offset: (i32, i32)) -> Self {
         let x = wide(b.position.0).saturating_add(carry.0);
         let y = wide(b.position.1).saturating_add(carry.1);
         let angle = wide(s.angle).saturating_add(carry.2);
         let round = if s.rounded { wide(b.half_size.1) } else { 0 };
         Self {
-            start: (x, y, angle),
+            start: (x, y, angle), offset, local_angle: 0,
             turns: s.phase.saturating_sub(s.angle as i128),
             delta: (travel(x, slope.0, duration), travel(y, slope.1, duration),
                     (slope.2 as i128).saturating_mul(duration as i128)),
@@ -106,9 +108,29 @@ impl Path {
         }
     }
 
+    // Copy only the parent's COM trajectory. Evaluating the rotated offset
+    // at every sample keeps an orbiting part on its arc between endpoints.
+    pub(crate) fn part(&self, c: &Collider) -> Self {
+        let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
+        Self {
+            start: self.start, turns: self.turns, delta: self.delta, curve: self.curve,
+            elapsed: self.elapsed, duration: self.duration,
+            offset: c.offset, local_angle: wide(c.angle),
+            w: wide(c.size.0).saturating_sub(round),
+            h: wide(c.size.1).saturating_sub(round), round,
+            polygon: if let Some(p) = c.geometry() { Some(p.duplicate()) } else { None },
+        }
+    }
+
+    fn reach(&self) -> i128 {
+        self.w.saturating_add(self.h)
+            .saturating_add(abs(wide(self.offset.0))).saturating_add(abs(wide(self.offset.1)))
+    }
+
     fn wall(s: &Aabb, duration: i64) -> Self {
         let r = obb::fixed(s);
         Self { start: (r.center.0, r.center.1, 0), delta: (0, 0, 0), curve: (0, 0, 0),
+               offset: (0, 0), local_angle: 0,
                elapsed: 0, turns: 0, w: r.w, h: r.h, round: 0, duration, polygon: None }
     }
 
@@ -121,7 +143,8 @@ impl Path {
 
     pub(crate) fn shape(&self, t: i64) -> Rect {
         let p = self.pose(t);
-        let mut r = obb::oriented((p.0, p.1), p.2, self.w, self.h);
+        let center = obb::local_center((p.0, p.1), p.2, self.offset);
+        let mut r = obb::oriented(center, p.2.saturating_add(self.local_angle), self.w, self.h);
         r.round = self.round;
         r.attach(self.polygon.as_ref());
         r
@@ -130,8 +153,8 @@ impl Path {
     // Keep the endpoint's vertex allocation when bisecting or advancing.
     fn resample(&self, t: i64, r: &mut Rect) {
         let p = self.pose(t);
-        r.center = (p.0, p.1);
-        r.u = rotation::axis_at(p.2);
+        r.center = obb::local_center((p.0, p.1), p.2, self.offset);
+        r.u = rotation::axis_at(p.2.saturating_add(self.local_angle));
         r.v = obb::tangent(r.u);
         r.edges.clear();
         r.attach(self.polygon.as_ref());
@@ -180,7 +203,7 @@ impl Path {
         }
         let amount = fraction(abs(self.delta.2).saturating_add(abs(self.curve.2)), span, self.duration);
         let theta = (amount / ONE).saturating_add(1);
-        let radius = self.w.saturating_add(self.h);
+        let radius = self.reach();
         if theta >= UNIT.saturating_mul(4) {
             return radius.saturating_mul(2);
         }
@@ -299,7 +322,7 @@ fn search(a: &Path, b: &Path, pair: (usize, usize), best: &mut Sweep,
         && a.curve.2 == 0 && b.curve.2 == 0 {
         return;
     }
-    let reach = a.w.saturating_add(a.h).saturating_add(b.w).saturating_add(b.h)
+    let reach = a.reach().saturating_add(b.reach())
         .saturating_add(a.round).saturating_add(b.round)
         .saturating_add(extra).saturating_add(12);
     if outside(x, dx, reach) || outside(y, dy, reach) {
@@ -420,7 +443,7 @@ fn physical(colliders: &Colliders, sensors: &mut Vec<ContactPair>,
     let peer = colliders.filter(wall, b);
     if !owner.allows(peer) { return false; }
     if !owner.sensor && !peer.sensor { return true; }
-    sensors.push(ContactPair { a, b, wall, sensor: true });
+    sensors.push(ContactPair::new(colliders, a, b, wall, true));
     false
 }
 
@@ -446,39 +469,40 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
-        if states.get(id).expect("body").live {
+        if states.get(colliders.owner(id)).expect("body").live {
             index.update(false, id, path.swept(duration));
         }
     }
     let mut best = Sweep { time: duration, events: Vec::new() };
     let mut sensors = Vec::new();
     for (id, a) in paths.iter().enumerate() {
-        let state = states.get(id).expect("owner");
+        let owner = colliders.owner(id);
+        let state = states.get(owner).expect("owner");
         if !state.live { continue; }
         let area = index.body_bounds(id);
         if !state.sleeping && !state.frozen {
             for b in index.query(true, area, solids.len()).iter() {
                 if !physical(colliders, &mut sensors, id, true, *b) { continue; }
                 let wall = solids.get(*b).expect("wall");
-                search(a, &Path::wall(wall, duration), (id, id), &mut best, limits, stats);
+                search(a, &Path::wall(wall, duration), (owner, owner), &mut best, limits, stats);
             }
         }
         for peer in index.query(false, area, id).iter() {
-            let other = states.get(*peer).expect("peer");
+            let other = states.get(colliders.owner(*peer)).expect("peer");
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
                 if !physical(colliders, &mut sensors, id, false, *peer) { continue; }
                 let b = paths.get(*peer).expect("peer path");
-                search(a, b, (id, *peer), &mut best, limits, stats);
+                search(a, b, (owner, colliders.owner(*peer)), &mut best, limits, stats);
             }
         }
     }
     for pair in sensors.iter() {
-        let a = paths.get(pair.a).expect("sensor owner");
+        let a = paths.get(pair.collider_a).expect("sensor owner");
         if pair.wall {
             let wall = Path::wall(solids.get(pair.b).expect("sensor wall"), duration);
             observe(a, &wall, pair, best.time, limits, tracker, stats);
         } else {
-            let b = paths.get(pair.b).expect("sensor peer");
+            let b = paths.get(pair.collider_b).expect("sensor peer");
             observe(a, b, pair, best.time, limits, tracker, stats);
         }
     }

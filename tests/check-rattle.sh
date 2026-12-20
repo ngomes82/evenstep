@@ -25,6 +25,7 @@ python3 -B "$tests/check_queries.py" "$work/run"
 python3 -B "$tests/check_colliders.py" "$work/run"
 python3 -B "$tests/check_joints.py" "$work/run"
 python3 -B "$tests/check_polygons.py" "$work/run"
+python3 -B "$tests/check_compounds.py" "$work/run"
 if [[ " $* " == *" --bench "* ]]; then
     python3 -B "$tests/bench_rigid.py" "$work/run"
 fi

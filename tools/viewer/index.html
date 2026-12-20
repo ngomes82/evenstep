@@ -112,19 +112,30 @@
           <button id="follow" title="Follow selected body" aria-label="Follow selected body" aria-pressed="false"><svg><use href="#i-target"/></svg></button>
         </div>
         <dl>
-          <dt>Position</dt><dd id="position">—</dd>
+          <dt>Center of mass</dt><dd id="position">—</dd>
           <dt>Velocity</dt><dd id="velocity">—</dd>
           <dt>Angle</dt><dd id="angle">—</dd>
           <dt>Angular speed</dt><dd id="spin">—</dd>
           <dt>Mass</dt><dd id="mass">—</dd>
           <dt>Inertia</dt><dd id="inertia">—</dd>
+          <dt>Island</dt><dd id="island">—</dd>
+          <dt>Locked axes</dt><dd id="locks">—</dd>
+        </dl>
+      </section>
+      <section>
+        <h2>Collider inspector</h2>
+        <div class="selection"><select id="collider" aria-label="Inspect collider"></select></div>
+        <dl>
           <dt>Shape</dt><dd id="shape">—</dd>
+          <dt class="partInfo">COM offset</dt><dd class="partInfo" id="offset">—</dd>
+          <dt class="partInfo">Local angle</dt><dd class="partInfo" id="localAngle">—</dd>
+          <dt class="partInfo">Initial mass</dt><dd class="partInfo" id="partMass">—</dd>
           <dt class="polygonInfo">Area</dt><dd class="polygonInfo" id="area">—</dd>
           <dt class="polygonInfo">Radius</dt><dd class="polygonInfo" id="radius">—</dd>
           <dt class="polygonInfo">Local centroid</dt><dd class="polygonInfo" id="centroid">—</dd>
           <dt>Category / mask</dt><dd id="filter">—</dd>
-          <dt>Island</dt><dd id="island">—</dd>
-          <dt>Locked axes</dt><dd id="locks">—</dd>
+          <dt>Restitution</dt><dd id="bounce">—</dd>
+          <dt>Static / kinetic μ</dt><dd id="friction">—</dd>
         </dl>
       </section>
       <section>

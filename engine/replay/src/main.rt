@@ -269,6 +269,23 @@ fn run() -> Option<()> {
             continue;
         }
         if !requests.is_empty() { return None; }
+        if rigid && last_tick == 0 && left.as_str() == "part" {
+            let owner = args.next()?.parse::<usize>().ok()?;
+            let center = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
+            let angle = args.next()?.parse::<i32>().ok()?;
+            let size = (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?);
+            let mass = args.next()?.parse::<i32>().ok()?;
+            colliders.attach(owner, Collider::rectangle(), center, angle, size, mass)?;
+            continue;
+        }
+        if rigid && last_tick == 0 && left.as_str() == "surface" {
+            let id = args.next()?.parse::<usize>().ok()?;
+            let restitution = args.next()?.parse::<i32>().ok()?;
+            let static_mu = args.next()?.parse::<i32>().ok()?;
+            let dynamic_mu = args.next()?.parse::<i32>().ok()?;
+            colliders.get_mut(id)?.set_surface(restitution, evenstep::Friction::new(static_mu, dynamic_mu)?)?;
+            continue;
+        }
         if rigid && last_tick == 0 && left.as_str() == "shape" {
             let id = args.next()?.parse::<usize>().ok()?;
             let kind = args.next()?;
@@ -288,19 +305,19 @@ fn run() -> Option<()> {
                     Collider::polygon(Polygon::hull(points.as_slice(), radius)?)
                 }
                 else { return None; };
-            colliders.bodies.get_mut(id)?.set_shape(shape);
+            colliders.get_mut(id)?.set_shape(shape);
             continue;
         }
         if rigid && last_tick == 0 && left.as_str() == "density" {
             let id = args.next()?.parse::<usize>().ok()?;
-            colliders.bodies.get_mut(id)?.set_density(args.next()?.parse::<i32>().ok()?)?;
+            colliders.get_mut(id)?.set_density(args.next()?.parse::<i32>().ok()?)?;
             continue;
         }
         if rigid && last_tick == 0 && (left.as_str() == "filter" || left.as_str() == "wall-filter") {
             let id = args.next()?.parse::<usize>().ok()?;
             let filter = parse_filter(args.next()?, args.next()?, args.next()?, args.next()?)?;
             if left.as_str() == "wall-filter" { *colliders.walls.get_mut(id)? = filter; }
-            else { colliders.bodies.get_mut(id)?.filter = filter; }
+            else { colliders.get_mut(id)?.filter = filter; }
             continue;
         }
         if rigid && last_tick == 0 && left.as_str() == "joint" {
@@ -381,13 +398,16 @@ fn run() -> Option<()> {
                     || (rigid && (action.as_str() == "kick" || action.as_str() == "spin"
                         || action.as_str() == "motor" || action.as_str() == "servo"
                         || action.as_str() == "limits" || action.as_str() == "tune"
-                        || action.as_str() == "friction" || action.as_str() == "solid-friction")) {
+                        || action.as_str() == "surface" || action.as_str() == "friction"
+                        || action.as_str() == "solid-friction")) {
                     (id, args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
                 } else {
                     return None;
                 }
             };
-            let offset = if action.as_str() == "kick" || action.as_str() == "servo" {
+            let offset = if action.as_str() == "surface" {
+                (args.next()?.parse::<i32>().ok()?, 0)
+            } else if action.as_str() == "kick" || action.as_str() == "servo" {
                 (args.next()?.parse::<i32>().ok()?, args.next()?.parse::<i32>().ok()?)
             } else { (0, 0) };
             events.push(scene_replay::Event { tick, action, id, x, y, offset, filter: None });
@@ -449,6 +469,7 @@ fn main() -> u8 {
         eprintln!("       evenstep scene|scene-final [--events] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution)... [left bottom right top]... [at tick action args...]");
         eprintln!("       evenstep rigid|rigid-final [--stats] [--events] [--substeps N] [--iterations N] [--broad-phase tree|exhaustive] [--limits events intervals] [--friction static_mu dynamic_mu] [rk4|euler] ay ticks count (x y vx vy half_width half_height mass restitution angle omega)... [left bottom right top]... [shape id box|circle|capsule]... [filter|wall-filter id category mask group sensor]... [lock body bits]... [joint kind A B ax ay bx by args...]... [at tick action args...]");
         eprintln!("       joint kinds: distance L, rope L, spring L Hz damping, revolute, weld, prismatic axisAngle. B = -1 anchors to world. Joint options: limits, motor, servo, drive, collide");
+        eprintln!("       part body x y angle half_width half_height mass. Collider IDs start after the primary body IDs. [at tick] surface collider restitution static_mu dynamic_mu");
         eprintln!("       shape id polygon radius count (x y)... [density id value]. Convex hull of 3..64 local points, 3..16 boundary vertices. query tick distance bodyA bodyB");
         eprintln!("       append [query tick [bodies|walls] [awake] [physical] [mask bits] [skip-body ID] [skip-wall ID] point|aabb|circle|box|ray|ray-all|cast|cast-all args...] to scene or rigid");
         return 2;

@@ -23,7 +23,7 @@ fn targets(tick: u32, index: usize, hits: Vec<QueryTarget>) {
     begin(tick, index, hits.len());
     for h in hits.iter() {
         let wall = if h.wall { 1u32 } else { 0u32 };
-        println!("O,{},{},{},{}", tick, index, wall, h.id);
+        println!("O,{},{},{},{}", tick, index, wall, h.collider);
     }
 }
 
@@ -31,7 +31,7 @@ fn targets(tick: u32, index: usize, hits: Vec<QueryTarget>) {
 fn hit(tick: u32, index: usize, h: &CastHit) {
     let wall = if h.target.wall { 1u32 } else { 0u32 };
     let inside = if h.started_inside { 1u32 } else { 0u32 };
-    println!("H,{},{},{},{},{},{},{},{},{},{},{},{}", tick, index, wall, h.target.id,
+    println!("H,{},{},{},{},{},{},{},{},{},{},{},{}", tick, index, wall, h.target.collider,
              h.fraction, h.center.0, h.center.1, h.point.0, h.point.1,
              h.normal.0, h.normal.1, inside);
 }

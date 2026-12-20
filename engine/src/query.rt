@@ -63,7 +63,9 @@ impl QueryBox {
 #[derive(Drop)]
 pub struct QueryTarget {
     pub wall: bool,
+    /// Parent body (or wall) and the actual shape hit.
     pub id: usize,
+    pub collider: usize,
 }
 
 #[derive(Drop)]
@@ -224,7 +226,7 @@ impl Entry {
         let fraction = self.time.0.saturating_mul(UNIT).saturating_add(self.time.1 / 2)
             .checked_div(self.time.1).expect("positive cast denominator");
         CastHit {
-            target: QueryTarget { wall: self.target.wall, id: self.target.id },
+            target: QueryTarget { wall: self.target.wall, id: self.target.id, collider: self.target.collider },
             fraction, center: coordinates(self.center), point: coordinates(self.point),
             normal: coordinates((self.normal.0.saturating_mul(ONE), self.normal.1.saturating_mul(ONE))),
             started_inside: self.inside,
@@ -247,7 +249,7 @@ impl Order for Query {
     fn less(&self, a: usize, b: usize) -> bool {
         let x = self.entries.get(a).expect("cast hit").time;
         let y = self.entries.get(b).expect("cast hit").time;
-        // The index already visits walls first, then bodies in ID order.
+        // The index already visits walls first, then colliders in ID order.
         if earlier(x, y) { true } else if earlier(y, x) { false } else { a < b }
     }
 }
@@ -327,23 +329,24 @@ impl Query {
                 let wall = walls.get(id).expect("wall");
                 if !legacy && !filter.accepts(colliders.filter(true, id)) { continue; }
                 if wall.x.0 < wall.x.1 {
-                    self.consider(QueryTarget { wall: true, id }, &obb::fixed(wall));
+                    self.consider(QueryTarget { wall: true, id, collider: id }, &obb::fixed(wall));
                 }
             }
         }
         if filter.bodies {
-            for slot in index.spatial(false, bounds, self.delta, bodies.len(), legacy).iter() {
-                let id = *slot;
+            let end = if legacy { bodies.len() } else { colliders.slots() };
+            for slot in index.spatial(false, bounds, self.delta, end, legacy).iter() {
+                let id = if legacy { *slot } else { colliders.owner(*slot) };
                 if let Some(skip) = filter.exclude_body {
                     if id == skip { continue; }
                 }
                 let state = states.get(id).expect("body state");
-                if !legacy && !filter.accepts(colliders.filter(false, id)) { continue; }
+                if !legacy && !filter.accepts(colliders.filter(false, *slot)) { continue; }
                 if !state.live || (state.sleeping && !filter.sleeping) { continue; }
                 let b = bodies.get(id).expect("body");
-                let r = if let Some(s) = spins.get(id) { obb::moving(b, s) }
+                let r = if let Some(s) = spins.get(id) { obb::placed(b, s, colliders.get(*slot).expect("shape")) }
                         else { obb::moving(b, &Spin::new(0, 0)) };
-                self.consider(QueryTarget { wall: false, id }, &r);
+                self.consider(QueryTarget { wall: false, id, collider: *slot }, &r);
             }
         }
     }

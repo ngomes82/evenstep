@@ -17,6 +17,8 @@ pub struct Spin {
     pub(crate) torque: i128,
     pub(crate) rounded: bool,
     pub(crate) polygon: Option<Polygon>,
+    // Original aggregate mass and 3*I in raw cubed units. Zero for single shapes.
+    pub(crate) compound: (i128, i128),
     pub locks: MotionLocks,
     pub(crate) jointed: bool,
     pub(crate) phase: i128,
@@ -24,7 +26,7 @@ pub struct Spin {
 
 impl Spin {
     pub fn new(angle: i32, omega: i32) -> Self {
-        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false, polygon: None,
+        Self { angle: wrap(angle as i64), omega, torque: 0, rounded: false, polygon: None, compound: (0, 0),
                locks: MotionLocks::new(false, false, false), jointed: false, phase: angle as i128 }
     }
 
@@ -58,8 +60,23 @@ pub fn inertia(body: &Body) -> i128 {
 // 3I/m = l²+r² + [pi*r*(4l²+r²)+16*l*r²] / [2*(4l+pi*r)].
 // Split the division before multiplying by mass to stay within i128.
 pub(crate) fn shape_moment(body: &Body, spin: &Spin) -> i128 {
-    if let Some(p) = spin.polygon() { return p.moment(body.mass); }
-    if !spin.rounded { return moment(body); }
+    let (mass, inertia) = spin.compound;
+    if mass > 0 {
+        let m = body.mass as i128;
+        if mass == m { return inertia; }
+        let whole = inertia.checked_div(mass).expect("aggregate mass");
+        let part = inertia.checked_rem(mass).expect("aggregate mass");
+        let value = whole.saturating_mul(m).saturating_add(
+            part.saturating_mul(m).checked_div(mass).expect("aggregate mass"));
+        return if value < 1 { 1 } else { value };
+    }
+    local_moment(body, spin.rounded, spin.polygon())
+}
+
+pub(crate) fn local_moment(body: &Body, rounded: bool, polygon: Option<&Polygon>) -> i128 {
+    if body.mass == 0 { return 0; }
+    if let Some(p) = polygon { return p.moment(body.mass); }
+    if !rounded { return moment(body); }
     let m = body.mass as i128;
     let r = body.half_size.1 as i128;
     let l = (body.half_size.0 as i128).saturating_sub(r);

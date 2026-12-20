@@ -50,10 +50,10 @@ impl BroadPhaseStats {
     }
 }
 
-/// Start empty. Keep body and wall IDs in separate namespaces. A query
+/// Start empty. Keep collider and wall IDs in separate namespaces. A query
 /// must append every overlapping live ID below end in its namespace.
 /// Extra live candidates and duplicate IDs are allowed. Never omit an
-/// overlap, including edge contact. The caller queries in body ID order.
+/// overlap, including edge contact. The caller queries in collider ID order.
 pub trait BroadPhase: Drop {
     fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats);
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats);

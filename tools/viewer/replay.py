@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 EVENT_ARGS = {
     "gravity": 1, "wake": 1, "remove": 1, "remove-solid": 1, "torque": 2,
     "kick": 5, "spin": 3, "impulse": 3, "move": 3, "material": 3,
-    "friction": 3, "solid-friction": 3, "filter": 5, "wall-filter": 5,
+    "friction": 3, "solid-friction": 3, "surface": 4, "filter": 5, "wall-filter": 5,
     "motor": 3, "servo": 5, "drive": 2, "stop": 1, "limits": 3, "unlimit": 1,
     "length": 2, "tune": 3, "remove-joint": 1, "lock": 2,
 }
@@ -15,7 +15,7 @@ JOINT_ARGS = {"revolute": 0, "prismatic": 1, "weld": 0, "rope": 1, "distance": 1
 QUERY_ARGS = {"point": 2, "aabb": 4, "circle": 3, "box": 5, "ray": 4, "distance": 2,
               "ray-all": 4, "cast": 7, "cast-all": 7}
 FIELDS = {"W": 1, "B": 8, "R": 4, "D": 7, "Q": 9, "L": 0, "F": 1, "J": 13,
-          "G": 7, "V": 6, "K": 5, "A": 8,
+          "I": 8, "G": 7, "V": 6, "K": 5, "A": 8,
           "P": 8, "T": 7, "C": 6, "U": 2, "H": 11, "O": 3, "E": 5, "S": 3, "Y": 1}
 DEFAULT_FILTER = (1, 4294967295, 0, 0)
 
@@ -43,6 +43,7 @@ def scene(args):
     if report:
         head = take()
     substeps, iterations = None, 8
+    friction = [0, 0]
     if mode == "rigid":
         if head == "--substeps":
             substeps, head = int(take()), take()
@@ -54,8 +55,11 @@ def scene(args):
                 raise ValueError("iterations must be positive")
         for flag, size in (("--broad-phase", 1), ("--limits", 2), ("--friction", 2)):
             if head == flag:
-                for _ in range(size):
-                    take()
+                if flag == "--friction":
+                    friction = numbers(2)
+                else:
+                    for _ in range(size):
+                        take()
                 head = take()
     method = "rk4"
     if head in ("rk4", "euler"):
@@ -69,6 +73,8 @@ def scene(args):
         raise ValueError("body half sizes must be positive")
     walls, events, queries = [], [], []
     shapes = ["box"] * count
+    parts = [[i, 0, 0, 0, *b[4:7]] for i, b in enumerate(bodies)]
+    surfaces = [None] * count
     filters, wall_filters = [DEFAULT_FILTER] * count, []
     joints, locks = [], [0] * count
     for token in tokens:
@@ -100,19 +106,34 @@ def scene(args):
                     joints[index]["collide"] = bool(int(take()))
                 else:
                     joints[index]["motor"] = [token, *numbers(EVENT_ARGS[token] - 1)]
-        elif token in ("shape", "filter", "wall-filter", "density"):
+        elif token == "part":
+            if mode != "rigid" or events or queries:
+                raise ValueError("place parts before edits and queries in rigid scenes")
+            row = numbers(7)
+            if not 0 <= row[0] < count or min(row[4:6]) <= 0 or row[6] < 0:
+                raise ValueError("invalid part owner, size or mass")
+            parts.append(row)
+            shapes.append("box")
+            filters.append(DEFAULT_FILTER)
+            surfaces.append(None)
+        elif token in ("shape", "filter", "wall-filter", "density", "surface"):
             if mode != "rigid" or events or queries:
                 raise ValueError("place rigid collider definitions before edits and queries")
             target = wall_filters if token == "wall-filter" else filters
             index = int(take())
             if not 0 <= index < len(target):
                 raise ValueError("unknown collider ID")
-            if token == "density":
+            if token == "surface":
+                bounce, static, dynamic = numbers(3)
+                if not 0 <= bounce <= 65536 or not 0 <= dynamic <= static:
+                    raise ValueError("invalid collider surface")
+                surfaces[index] = [bounce, static, dynamic]
+            elif token == "density":
                 if shapes[index] != "polygon" or int(take()) <= 0:
                     raise ValueError("density needs a polygon and a positive value")
             elif token == "shape":
                 kind = take()
-                w, h = bodies[index][4:6]
+                w, h = parts[index][4:6]
                 if kind == "polygon":
                     radius, samples = numbers(2)
                     if radius < 0 or not 3 <= samples <= 64:
@@ -155,6 +176,7 @@ def scene(args):
             wall_filters.append(DEFAULT_FILTER)
     return dict(mode=mode, method=method, gravity=gravity, ticks=ticks, bodies=bodies,
                 walls=walls, events=events, queries=queries, shapes=shapes, report=report,
+                parts=parts, surfaces=surfaces, friction=friction,
                 filters=filters, wallFilters=wall_filters, joints=joints, locks=locks,
                 substeps=substeps, iterations=iterations)
 
@@ -194,17 +216,24 @@ def frames(stream, meta):
         if [q[0] for q in frame["U"]] != queries.get(tick, []):
             raise ValueError(f"missing or inconsistent queries at tick {tick}")
         if tick == 0:
+            parts = meta["parts"]
+            expected_parts = list(range(len(parts))) if len(parts) > len(meta["bodies"]) else []
+            if [row[0] for row in frame["I"]] != expected_parts:
+                raise ValueError("collider IDs disagree with the scene")
+            for slot, owner, x, y, angle, w, h, mass in frame["I"]:
+                if owner != parts[slot][0] or min(w, h) <= 0 or mass < 0:
+                    raise ValueError("invalid collider geometry or owner")
             polygons = {i for i, shape in enumerate(meta["shapes"]) if shape == "polygon"}
             if [g[0] for g in frame["G"]] != sorted(polygons):
                 raise ValueError("polygon IDs disagree with the scene")
             expected_vertices = []
             for body, area, mass, cx, cy, radius, count in frame["G"]:
-                if not 3 <= count <= 16 or radius < 0 or mass <= 0:
+                if not 3 <= count <= 16 or radius < 0 or mass < 0:
                     raise ValueError("invalid polygon geometry")
                 expected_vertices.extend((body, i) for i in range(count))
             if [(v[0], v[1]) for v in frame["V"]] != expected_vertices:
                 raise ValueError("incomplete polygon vertices")
-        elif frame["G"] or frame["V"]:
+        elif frame["G"] or frame["V"] or frame["I"]:
             raise ValueError("geometry must be emitted at tick zero")
         hits = Counter(row[0] for tag in ("H", "O", "A") for row in frame[tag])
         if any(hits[index] != count for index, count in frame["U"]):
@@ -224,7 +253,7 @@ def frames(stream, meta):
                 validate()
                 yield frame
             frame = {"tick": tick, "active": values[0], "B": [], "R": [], "P": [], "J": [],
-                     "G": [], "V": [], "K": [], "A": [],
+                     "I": [], "G": [], "V": [], "K": [], "A": [],
                      "C": [], "F": [], "T": [], "H": [], "O": [], "U": [], "S": [], "E": []}
             body_ids, spin_ids = set(), set()
             expected += 1
@@ -243,7 +272,7 @@ def frames(stream, meta):
             if (tag == "U" and distance and values[1] != 1) or (tag != "U" and (tag == "A") != distance):
                 raise ValueError(f"inconsistent distance query on line {line}")
             if tag in ("H", "O"):
-                targets = meta["walls"] if values[1] else meta["bodies"]
+                targets = meta["walls"] if values[1] else meta["parts"]
                 if not 0 <= values[2] < len(targets):
                     raise ValueError(f"unknown query target on line {line}")
         if tag in ("D", "Q"):

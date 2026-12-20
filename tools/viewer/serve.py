@@ -43,14 +43,14 @@ class Session:
         self.demand = 0
         self.next_tick = 0
         self.geometry = None
-        self.lead = max(2, min(12, 24000 // len(meta["bodies"])))
-        self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // len(meta["bodies"]))))
+        self.lead = max(2, min(12, 24000 // len(meta["parts"])))
+        self.window = deque(maxlen=max(2 * self.lead, min(600, 90000 // len(meta["parts"]))))
 
     def read(self, stream):
         for frame in frames(stream, self.meta):
-            if frame["tick"] == 0 and frame["G"]:
-                # Late readers also need the canonical hulls once tick 0 leaves the window.
-                self.geometry = {"G": frame.pop("G"), "V": frame.pop("V")}
+            if frame["tick"] == 0 and (frame["G"] or frame["I"]):
+                # Keep canonical hulls and local transforms available for late readers.
+                self.geometry = {key: frame.pop(key) for key in ("I", "G", "V")}
             data = encode(frame)
             with self.changed:
                 self.changed.wait_for(lambda: self.closed or self.next_tick < self.demand + self.lead)

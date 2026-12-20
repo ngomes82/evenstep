@@ -24,7 +24,38 @@ class ReplayTests(unittest.TestCase):
                 meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
                 self.assertIn("polygon", meta["shapes"])
                 self.assertGreater(meta["ticks"], 0)
-        self.assertEqual(len(meta["joints"]), 5)
+        self.assertEqual(len(meta["joints"]), 3)
+
+    def test_compound_scenes(self):
+        expected = {"compound-hammer": (7, 8, 1), "compound-vehicle": (4, 5, 2),
+                    "mechanical-claw": (4, 6, 3), "compound-sensor": (1, 5, 0)}
+        for name, counts in expected.items():
+            with self.subTest(name=name):
+                meta = scene(shlex.split(DEMOS[name].read_text(), comments=True))
+                self.assertEqual(tuple(len(meta[k]) for k in ("bodies", "parts", "joints")), counts)
+                self.assertFalse(any(j["kind"] == "weld" for j in meta["joints"]))
+
+    def test_compound_geometry_and_child_hit(self):
+        meta = scene((f"rigid 0 0 1 {BOX} 0 0 part 0 65536 0 0 8192 8192 0 "
+                      "shape 1 circle filter 1 2 7 0 1 surface 1 0 300 100 "
+                      "query 0 point 65536 65536").split())
+        self.assertEqual(meta["surfaces"][1], [0, 300, 100])
+        stream = ("W,0,0\n" + BODY + ROTATION +
+                  "I,0,0,0,0,0,0,32768,32768,65536\n"
+                  "I,0,1,0,65536,0,0,8192,8192,0\nU,0,0,1\nO,0,0,0,1\n")
+        frame, = frames(io.StringIO(stream), meta)
+        self.assertEqual(frame["O"], [[0, 0, 1]])
+        with self.assertRaisesRegex(ValueError, "owner"):
+            list(frames(io.StringIO(stream.replace("I,0,1,0,", "I,0,1,1,")), meta))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "parts.csv"
+            path.write_text(stream)
+            session = Session(meta, None, str(path))
+            try:
+                batch = json.loads(session.batch(0))
+                self.assertEqual(batch["geometry"]["I"], frame["I"])
+            finally:
+                session.close()
 
     def test_polygon_geometry_and_distance(self):
         meta = scene((f"rigid 0 0 2 {BOX} 0 0 262144 0 0 0 32768 32768 65536 0 0 0 "

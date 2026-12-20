@@ -1,8 +1,10 @@
-//! Geometry and filters are separate from body dynamics. The current
-//! single attachment uses the body slot as its stable collider ID.
+//! Primary collider IDs match body IDs. Additional slots follow them in
+//! attachment order. The broad phase and contact cache use collider IDs.
 
 use crate::collision::Body;
+use crate::friction::Friction;
 use crate::polygon::Polygon;
+use crate::rotation;
 
 #[derive(Drop)]
 pub struct CollisionFilter {
@@ -35,12 +37,22 @@ pub struct Collider {
     pub(crate) kind: u8,
     polygon: Option<Polygon>,
     density: Option<i32>,
+    pub(crate) owner: usize,
+    pub(crate) offset: (i32, i32),
+    pub(crate) angle: i32,
+    pub(crate) size: (i32, i32),
+    pub(crate) mass: i32,
+    pub(crate) children: Vec<usize>,
+    pub(crate) surface: Option<Friction>,
+    pub(crate) bounce: Option<i32>,
     pub(crate) excluded: Vec<usize>,
 }
 
 impl Collider {
     fn shape(kind: u8, polygon: Option<Polygon>) -> Self {
-        Self { filter: CollisionFilter::standard(), kind, polygon, density: None, excluded: Vec::new() }
+        Self { filter: CollisionFilter::standard(), kind, polygon, density: None, excluded: Vec::new(),
+               owner: 0, offset: (0, 0), angle: 0, size: (0, 0), mass: 0, children: Vec::new(),
+               surface: None, bounce: None }
     }
 
     pub fn rectangle() -> Self { Self::shape(0, None) }
@@ -49,6 +61,21 @@ impl Collider {
     pub fn polygon(poly: Polygon) -> Self { Self::shape(3, Some(poly)) }
     pub fn geometry(&self) -> Option<&Polygon> { self.polygon.as_ref() }
 
+    /// After construction the offset is relative to the aggregate center of mass.
+    pub fn local_center(&self) -> (i32, i32) { self.offset }
+    pub fn local_angle(&self) -> i32 { self.angle }
+    pub fn half_size(&self) -> (i32, i32) { self.size }
+    pub fn initial_mass(&self) -> i32 { self.mass }
+    pub fn friction(&self) -> Option<&Friction> { self.surface.as_ref() }
+    pub fn restitution(&self) -> Option<i32> { self.bounce }
+
+    pub fn set_surface(&mut self, restitution: i32, friction: Friction) -> Option<()> {
+        if restitution < 0 || restitution > 65536 { return None; }
+        self.bounce = Some(restitution);
+        self.surface = Some(friction);
+        Some(())
+    }
+
     /// Density is a construction option. Later material edits set mass directly.
     pub fn set_density(&mut self, density: i32) -> Option<()> {
         let _ = self.geometry()?.mass(density)?;
@@ -56,13 +83,13 @@ impl Collider {
         Some(())
     }
 
-    pub(crate) fn bind(&self, body: &mut Body, geometry: &mut Option<Polygon>) -> Option<()> {
-        *geometry = None;
+    pub(crate) fn resolve(&mut self) -> Option<()> {
         if let Some(poly) = self.geometry() {
-            body.half_size = poly.half_size();
-            if let Some(d) = self.density { body.mass = poly.mass(d)?; }
-            *geometry = Some(poly.duplicate());
+            let size = poly.half_size();
+            if let Some(d) = self.density { self.mass = poly.mass(d)?; }
+            self.size = size;
         }
+        if self.size.0 <= 0 || self.size.1 <= 0 || !self.valid(self.size) || self.mass < 0 { return None; }
         Some(())
     }
 
@@ -91,22 +118,141 @@ impl Collider {
 pub struct Colliders {
     pub bodies: Vec<Collider>,
     pub walls: Vec<CollisionFilter>,
+    parts: Vec<Collider>,
+}
+
+fn narrow(x: i128) -> Option<i32> {
+    if x < i32::MIN as i128 || x > i32::MAX as i128 { return None; }
+    Some(x as i32)
+}
+
+// Round to the nearest representable center, with half ties away from zero.
+fn centroid(sum: i128, mass: i128) -> Option<i32> {
+    let bias = if sum < 0 { 0i128.saturating_sub(mass / 2) } else { mass / 2 };
+    narrow(sum.saturating_add(bias).checked_div(mass)?)
 }
 
 impl Colliders {
     pub fn new(bodies: usize, walls: usize) -> Self {
-        let mut result = Self { bodies: Vec::new(), walls: Vec::new() };
+        let mut result = Self { bodies: Vec::new(), walls: Vec::new(), parts: Vec::new() };
         for _ in 0..bodies { result.bodies.push(Collider::rectangle()); }
         for _ in 0..walls { result.walls.push(CollisionFilter::standard()); }
         result
     }
 
+    /// Supply a part's centroid in the primary collider's local frame.
+    /// A zero mass contributes geometry only, including for sensor parts.
+    pub fn attach(&mut self, body: usize, mut collider: Collider, center: (i32, i32),
+                  angle: i32, half_size: (i32, i32), mass: i32) -> Option<usize> {
+        if body >= self.bodies.len() || mass < 0 { return None; }
+        let id = self.slots();
+        collider.owner = body;
+        collider.offset = center;
+        collider.angle = rotation::wrap(angle as i64);
+        collider.size = half_size;
+        collider.mass = mass;
+        collider.resolve()?;
+        self.parts.push(collider);
+        Some(id)
+    }
+
+    pub fn slots(&self) -> usize { self.bodies.len().saturating_add(self.parts.len()) }
+
+    pub fn get(&self, id: usize) -> Option<&Collider> {
+        if id < self.bodies.len() { self.bodies.get(id) }
+        else { self.parts.get(id.saturating_sub(self.bodies.len())) }
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Collider> {
+        let n = self.bodies.len();
+        if id < n { self.bodies.get_mut(id) } else { self.parts.get_mut(id.saturating_sub(n)) }
+    }
+
+    pub(crate) fn owner(&self, id: usize) -> usize {
+        if id < self.bodies.len() { id } else { self.get(id).expect("collider").owner }
+    }
+
+    pub(crate) fn part(&self, body: usize, index: usize) -> Option<usize> {
+        let root = self.bodies.get(body)?;
+        if index == 0 { Some(body) } else { Some(*root.children.get(index.saturating_sub(1))?) }
+    }
+
+    pub(crate) fn count(&self, body: usize) -> usize {
+        self.bodies.get(body).expect("primary").children.len().saturating_add(1)
+    }
+
+    /// Resolve each solid once, then translate the entire assembly into
+    /// its center-of-mass frame. Body position and joint anchors use that frame.
+    pub(crate) fn bind(&mut self, bodies: &mut [Body], spins: &mut [rotation::Spin]) -> Option<()> {
+        for (id, primary) in self.bodies.iter_mut().enumerate() {
+            let b = bodies.get(id)?;
+            primary.owner = id;
+            primary.offset = (0, 0);
+            primary.angle = 0;
+            primary.size = b.half_size;
+            primary.mass = b.mass;
+            primary.children.clear();
+            primary.resolve()?;
+        }
+        let start = self.bodies.len();
+        for (i, part) in self.parts.iter_mut().enumerate() {
+            part.resolve()?;
+            self.bodies.get_mut(part.owner)?.children.push(start.saturating_add(i));
+        }
+        for (id, body) in bodies.iter_mut().enumerate() {
+            let spin = spins.get_mut(id)?;
+            let root = self.bodies.get(id)?;
+            body.half_size = root.size;
+            body.mass = root.mass;
+            spin.rounded = root.is_circle() || root.is_capsule();
+            spin.polygon = if let Some(p) = root.geometry() { Some(p.duplicate()) } else { None };
+            spin.compound = (0, 0);
+            if root.children.is_empty() { continue; }
+            let mut total = root.mass as i128;
+            let mut x = 0i128;
+            let mut y = 0i128;
+            for slot in root.children.iter() {
+                let c = self.get(*slot)?;
+                let m = c.mass as i128;
+                total = total.saturating_add(m);
+                if total > i32::MAX as i128 { return None; }
+                x = x.saturating_add(m.saturating_mul(c.offset.0 as i128));
+                y = y.saturating_add(m.saturating_mul(c.offset.1 as i128));
+            }
+            if total <= 0 { return None; }
+            body.mass = narrow(total)?;
+            let center = (centroid(x, total)?, centroid(y, total)?);
+            let mut inertia = 0i128;
+            for i in 0..self.count(id) {
+                let slot = self.part(id, i)?;
+                let c = self.get_mut(slot)?;
+                let dx = (c.offset.0 as i128).saturating_sub(center.0 as i128);
+                let dy = (c.offset.1 as i128).saturating_sub(center.1 as i128);
+                c.offset = (narrow(dx)?, narrow(dy)?);
+                if c.mass == 0 { continue; }
+                let local = Body { position: (0, 0), velocity: (0, 0), half_size: c.size,
+                                   mass: c.mass, restitution: 0 };
+                let own = rotation::local_moment(&local, c.is_circle() || c.is_capsule(), c.geometry());
+                let r2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                // The solver stores three times the polar moment, including m*r^2.
+                let shift = r2.saturating_mul(c.mass as i128).saturating_mul(3);
+                inertia = inertia.saturating_add(own).saturating_add(shift);
+            }
+            if inertia <= 0 { return None; }
+            spin.compound = (total, inertia);
+        }
+        Some(())
+    }
+
     pub(crate) fn filter(&self, wall: bool, id: usize) -> &CollisionFilter {
         if wall { self.walls.get(id).expect("wall filter") }
-        else { &self.bodies.get(id).expect("body collider").filter }
+        else { &self.get(id).expect("body collider").filter }
     }
 
     pub(crate) fn excluded(&self, a: usize, b: usize) -> bool {
+        let a = self.owner(a);
+        let b = self.owner(b);
+        if a == b { return true; }
         let (hi, lo) = if a > b { (a, b) } else { (b, a) };
         for peer in self.bodies.get(hi).expect("collider").excluded.iter() {
             if *peer == lo { return true; }
@@ -119,11 +265,14 @@ impl Colliders {
     }
 }
 
-/// A is a body. For body pairs A has the higher ID. B is a wall if wall is true.
+/// A/B are solver owners. Collider slots identify the individual contact.
+/// When wall is true, b and collider_b both name the static rectangle.
 #[derive(Drop)]
 pub struct ContactPair {
     pub a: usize,
     pub b: usize,
+    pub collider_a: usize,
+    pub collider_b: usize,
     pub wall: bool,
     pub sensor: bool,
 }
@@ -135,14 +284,20 @@ pub struct ContactEvent {
 }
 
 impl ContactPair {
+    pub(crate) fn new(colliders: &Colliders, a: usize, b: usize, wall: bool, sensor: bool) -> Self {
+        Self { a: colliders.owner(a), b: if wall { b } else { colliders.owner(b) },
+               collider_a: a, collider_b: b, wall, sensor }
+    }
+
     fn before(&self, other: &Self) -> bool {
-        if self.a != other.a { self.a < other.a }
+        if self.collider_a != other.collider_a { self.collider_a < other.collider_a }
         else if self.wall != other.wall { self.wall }
-        else { self.b < other.b }
+        else { self.collider_b < other.collider_b }
     }
 
     fn event(&self, begin: bool) -> ContactEvent {
-        let pair = ContactPair { a: self.a, b: self.b, wall: self.wall, sensor: self.sensor };
+        let pair = ContactPair { a: self.a, b: self.b, collider_a: self.collider_a,
+                                 collider_b: self.collider_b, wall: self.wall, sensor: self.sensor };
         ContactEvent { pair, begin }
     }
 }

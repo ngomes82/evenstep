@@ -27,7 +27,93 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.7 · Convex and rounded polygons
+## v0.8.8 · Compound bodies and multiple colliders
+
+Build a rigid body from boxes, circles, capsules and convex polygons. All
+parts share one pose, velocity, mass, inertia and sleep state. Each collider
+has its own local transform, filter, sensor flag and optional surface material.
+Use a joint where two bodies need to move relative to each other.
+
+```sh
+python3 tools/viewer/serve.py --demo compound-hammer
+```
+
+Select the head (collider 7) or handle (collider 0). Both belong to body 0.
+Enable **Centers of mass** to see how the heavier head shifts the balance.
+The [compound demos](tools/viewer/README.md#compound-demos) also include
+a vehicle, a mechanical claw and a shuttle with a massless sensor.
+
+### Attach a collider
+
+In a `rigid` replay, each body row defines its primary collider. Add a
+`part` after the body and wall rows. For example, this single body has two
+unit-mass boxes resting on one floor, with a gap between them.
+
+```sh
+docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+  rigid --events 0 0 1 \
+  0 65536 0 0 65536 65536 65536 0 0 0 \
+  -327680 -65536 327680 0 \
+  part 0 262144 0 0 65536 65536 65536 \
+  query 0 bodies point 131072 65536
+```
+
+The two `I` records show local centers at x = −2 and +2. Each collider
+has its own floor contact. The point query hits collider 1 on the right.
+
+```text
+part BODY x y angle half_width half_height mass
+surface COLLIDER restitution static_mu dynamic_mu
+```
+
+- **IDs** start at zero. With N bodies, primary collider IDs are 0 through
+  N−1. Added colliders start at N in declaration order across all bodies.
+  Use `shape`, polygon `density`, `filter` and `surface` with a collider ID
+  after declaring it. Each part initially has a box shape and the standard
+  collision filter. Wall IDs are separate.
+- **Placement** uses the primary collider's center as the local origin for
+  every `part`. Supply the new collider's center and local angle in Q16.16.
+  Evenstep subtracts the mass-weighted center from all parts, including
+  the primary. The body row places the resulting **center of mass** in
+  world space. Joint anchors use this centered body frame.
+- **Mass** adds across parts, including overlapping regions. The moment
+  of inertia is the sum of each part's own inertia plus `mass × offset²`.
+  Use zero mass for geometry that should leave the balance unchanged.
+  A sensor flag alone does not change mass. The total must be positive
+  and fit in signed Q16.16. A later `material` edit scales aggregate
+  inertia with the new total mass and keeps the local centers fixed.
+- **Contacts** are cached per collider pair. Siblings never collide.
+  Joint exclusions apply to both bodies' full sets of colliders. Multiple
+  parts can touch the same object and each contact acts on its owner at
+  the contact point. CCD sweeps each offset around the body's center.
+- **Materials** default to the parent body's restitution and friction.
+  A `surface` override stays with that collider across body material edits.
+  You can edit filters and surface properties at runtime. Define the set
+  of parts at construction. Removing a body retires all its collider IDs.
+
+### Compound bodies in Rattle
+
+```rust
+use evenstep::{Collider, Colliders, Friction};
+
+fn add_bumper(shapes: &mut Colliders, body: usize) -> Option<usize> {
+    let mut bumper = Collider::capsule();
+    bumper.set_surface(32768, Friction::new(49152, 32768)?)?;
+    shapes.attach(body, bumper, (65536, 0), 102944, (32768, 8192), 0)
+}
+```
+
+Call [`Colliders::attach`](engine/src/collider.rt) before
+[`World::new_with_colliders`](#rattle-api) or `World::rigid_with_joints`.
+It returns the new collider ID. Configure a slot with `shapes.get_mut(id)`.
+In a live world, enumerate a body's parts with `world.body_collider(body, i)`
+from index zero until `None`, or scan `0..world.collider_slots()` and skip
+removed slots. Use `world.collider_owner(id)` to find the body.
+`world.collider(id)` exposes `local_center()`, `local_angle()`, `half_size()`,
+`initial_mass()`, geometry, filter and optional overrides. Change an override
+with `world.set_surface(id, restitution, friction)`.
+
+## Convex and rounded polygons
 
 Drop 15 sharp and rounded polygons into a bin. Select body 1 and enable
 **Hull vertices** and **Face normals** to see how the rounded surface
@@ -37,15 +123,13 @@ extends beyond its four vertices.
 python3 tools/viewer/serve.py --demo polygon-avalanche
 ```
 
-The [eight new viewer demos](tools/viewer/README.md#polygon-demos) also
-cover stacking, rotational impacts, ramps, pinball and jointed mechanisms.
-Each rigid body still has one collider. The hammer, vehicle and claw use
-joints to connect separate bodies.
+The [polygon demos](tools/viewer/README.md#polygon-demos) also cover
+stacking, rotational impacts, ramps and pinball.
 
 ### Define a polygon
 
 Add the shape after the body and wall rows in a `rigid` or `rigid-final`
-replay. Use Q16.16 for the radius, coordinates and density. The body ID
+replay. Use Q16.16 for the radius, coordinates and density. The collider ID
 and point count are ordinary integers.
 
 ```text
@@ -66,11 +150,12 @@ shape ID polygon radius count (x y)...
   recenters the vertices and derives the half sizes from the finished
   shape. Keep positive half sizes in the body row for the viewer preview.
   Subtract the reported local centroid from a point in the original drawing
-  to get its body-local joint anchor.
+  to get its collider-local coordinates. For a compound joint anchor,
+  rotate those coordinates by the part angle and add its COM offset.
 - The optional `density` line follows the polygon definition. Supply a
   positive density to set the initial mass to area × density. The result
   must fit in a positive Q16.16 value. Omit this line to use the mass in
-  the body row. Area, centroid and inertia include the rounded edges and
+  the body or part row. Area, centroid and inertia include the rounded edges and
   corners. A later `at T material` edit sets mass directly.
 
 ### Measure the gap between two bodies
@@ -108,7 +193,8 @@ fn rounded_part(points: &[(i32, i32)]) -> Option<Collider> {
 }
 ```
 
-Assign the collider to a slot in `colliders.bodies` before calling
+Assign the primary collider to a slot in `colliders.bodies` or pass the
+polygon to `colliders.attach` before calling
 [`World::new_with_colliders`](#rattle-api). Read `world.collider(id)?.geometry()?`
 for the polygon. Its `centroid()` is in the original local coordinates.
 `vertex(i)` returns a centered vertex and `normal(i)` gives the outward
@@ -252,15 +338,15 @@ python3 tools/viewer/serve.py --scene tools/viewer/sensor-gate.txt
 ### Shapes and filters
 
 Rigid bodies default to boxes. Add collider definitions after the walls
-and before scheduled edits. Boxes, disks and capsules use the body's
+and before scheduled edits. Boxes, disks and capsules use the body or part's
 `half_width` and `half_height` fields. [Polygons](#define-a-polygon)
 derive their dimensions from local points and a radius.
 
 | Definition | Meaning |
 | --- | --- |
-| `shape 0 circle` | Body 0 is a disk. Both half sizes equal the radius. |
-| `shape 1 capsule` | Body 1 has radius `half_height` and a center segment of half length `half_width - half_height` along local X. Rotate it by a quarter turn for a vertical capsule. |
-| `filter 1 4 1 0 0` | Body 1 belongs to category 4 and accepts category 1. |
+| `shape 0 circle` | Collider 0 is a disk. Both half sizes equal the radius. |
+| `shape 1 capsule` | Collider 1 has radius `half_height` and a center segment of half length `half_width - half_height` along local X. Rotate it by a quarter turn for a vertical capsule. |
+| `filter 1 4 1 0 0` | Collider 1 belongs to category 4 and accepts category 1. |
 | `wall-filter 0 2 1 0 1` | Wall 0 is a sensor in category 2 that detects category 1. |
 
 Filters take `ID category mask group sensor`. Both 32-bit masks must
@@ -314,7 +400,9 @@ fn gate(bodies: Vec<Body>, spins: Vec<Spin>, walls: Vec<Aabb>) -> Option<World> 
 Read `world.contact_events()` after construction and after each step.
 The first geometry or filter edit starts the next batch, and the next
 step retains its transitions. `contact_pairs()` includes current sensor
-overlaps. `contacts()` contains physical solver contacts. For a custom
+overlaps. `contacts()` contains physical solver contacts. In both lists
+`a` and `b` identify owners and `collider_a` and `collider_b` identify the
+touching parts. For a wall, both B fields hold the wall ID. For a custom
 broad phase, use `IndexedWorld::rigid_with_colliders`.
 `world.set_filter(wall, id, filter)` returns `None` if enabling solid
 collision would create an initial penetration.
@@ -379,7 +467,10 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
   Angles are in Q16.16 radians. Inverted AABBs and negative radii return
   `None`. Zero-radius disks and zero-length casts are valid.
 - Overlap queries include edge contact. Results list walls first, then
-  bodies, each in ascending ID order. Casts use the unrounded entry time,
+  colliders, each in ascending ID order. `QueryTarget.id` identifies the
+  body or wall and `QueryTarget.collider` identifies the hit collider or
+  wall. One body may appear multiple times. `exclude_body` skips all its
+  parts. Casts use the unrounded entry time,
   with the same ordering for ties. Closest casts return `None` on a miss.
 - A [`CastHit`](engine/src/query.rt) includes the target, fraction, center,
   contact point, outward normal and `started_inside`. Divide the fraction
@@ -397,7 +488,7 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
 ## Replaceable broad phase
 
 Rigid worlds use [dynamic AABB trees](engine/src/tree.rt) to find
-potential collisions. One tree holds the bodies and another holds the
+potential collisions. One tree holds a leaf per moving collider and another holds the
 walls. Each tree uses pooled nodes, perimeter-based insertion and local
 balancing rotations. Moving proxies get 1/16 world unit of padding per
 side so that small movements can reuse the same leaf.
@@ -407,7 +498,7 @@ detection share the index. Each sweep publishes bounds for all remaining
 trajectories before querying any of them. Bounds include the excursion
 between endpoints from acceleration and spin. Sleeping and temporarily
 stopped bodies stay in the tree. The solver receives candidates in stable
-body order, walls first, with duplicate IDs removed.
+collider order, walls first, with duplicate IDs removed.
 
 Use `--broad-phase tree` (the default) or `--broad-phase exhaustive` on a
 rigid replay. The exhaustive backend scans live IDs independently of the
@@ -423,7 +514,7 @@ docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --st
 Rigid bodies and walls have separate static and dynamic friction
 coefficients. Both default to zero so existing replays keep their behavior.
 Use `--friction 49152 32768` for a static coefficient of 0.75 and a
-dynamic coefficient of 0.5 on every surface.
+dynamic coefficient of 0.5 on every surface without an override.
 
 This box starts on the floor at two units per second. Gravity supplies
 one unit of downward speed per tick. Sliding friction removes half a
@@ -543,7 +634,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.7` produces the tag `v0.8.7`. Unchanged versions
+commit. For example, `0.8.8` produces the tag `v0.8.8`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -577,9 +668,11 @@ rigid [--stats] [--events] [--substeps N] [--iterations N]
   [rk4|euler] ay ticks count
   (x y vx vy half_width half_height mass restitution angle omega)...
   [left bottom right top]...
+  [part BODY x y angle half_width half_height mass]...
   [shape ID box|circle|capsule]...
   [shape ID polygon radius count (x y)...]...
   [density ID value]...
+  [surface ID restitution static_mu dynamic_mu]...
   [filter|wall-filter ID category mask group sensor]...
   [lock ID bits]...
   [joint KIND A B ax ay bx by parameters...]...
@@ -595,13 +688,13 @@ Ticks, counts and IDs are integers. Physical inputs are signed Q16.16
 integers, so `65536` means one unit.
 
 - Positions are centers of mass, positive Y points up and `ay` is gravity.
-  Velocities are per second. Half-sizes and mass must be positive.
+  Velocities are per second. Half-sizes and total body mass must be positive.
   Colliding solids can start touching. Their interiors must be disjoint.
-  Sensors, filtered pairs and pairs excluded by a joint may start overlapped.
+  Siblings, sensors, filtered pairs and pairs excluded by a joint may overlap.
 - Angles increase counterclockwise in radians. A quarter turn is `102944`
   and angles wrap at `411775`. Angular velocity `omega` is in radians per second.
 - Restitution runs from `0` to `65536` (elastic). Pairs use the lower value.
-  A wall uses the moving body's value. The default bounce threshold is
+  A wall uses the moving collider's value. The default bounce threshold is
   `32768` raw units per second along the contact normal.
 - [Friction coefficients](engine/src/friction.rt) must satisfy
   `0 ≤ dynamic_mu ≤ static_mu`. Values above `65536` are valid. The engine
@@ -622,14 +715,15 @@ in input order before integration.
 | `at T spin ID angle omega` | Set a non-overlapping orientation and angular velocity |
 | `at T impulse ID jx jy` | Apply momentum at the center |
 | `at T move ID x y` | Set a non-overlapping center |
-| `at T material ID mass restitution` | Change mass and restitution, updating inertia |
+| `at T material ID mass restitution` | Change total body mass and default restitution, updating inertia |
 | `at T friction ID static_mu dynamic_mu` | Set the body's friction coefficients |
 | `at T solid-friction ID static_mu dynamic_mu` | Set the wall's friction coefficients |
-| `at T filter ID category mask group sensor` | Replace a body's collision filter |
+| `at T surface ID restitution static_mu dynamic_mu` | Override one collider's surface |
+| `at T filter ID category mask group sensor` | Replace one collider's collision filter |
 | `at T wall-filter ID category mask group sensor` | Replace a wall's collision filter |
 | `at T lock ID bits` | Replace the body's [axis locks](#lock-individual-axes) |
 | `at T wake ID` | Wake the whole contact and joint island |
-| `at T remove ID` | Remove a body and its joints and wake its old island |
+| `at T remove ID` | Remove a body, its colliders and joints and wake its old island |
 | `at T remove-solid ID` | Remove a static rectangle and wake its dependents |
 | `at T gravity ay` | Change gravity and wake all bodies |
 
@@ -661,11 +755,13 @@ category bits. Queries include all categories and sensors by default,
 independently of the pair collision rules. In Rattle, start with
 `QueryFilter::all()` and set `sensors` or `category_mask` as needed.
 For example, `query 12 bodies awake skip-body 0 circle 0 0 131072` finds
-awake bodies other than body 0 within two units of the origin at tick 12.
+colliders of awake bodies other than body 0 within two units of the origin at tick 12.
 
 For two distinct live rigid bodies, use [`query T distance A B`](#measure-the-gap-between-two-bodies)
-or `world.shape_distance(a, b)`. This direct lookup ignores collision
-filters and takes no query flags. The returned [`ShapeDistance`](engine/src/convex.rt)
+or `world.shape_distance(a, b)`. The result is the smallest distance across
+all their collider pairs. Use `world.collider_distance(a, b)` to select two
+specific collider IDs. Both methods ignore collision
+filters and take no query flags. The returned [`ShapeDistance`](engine/src/convex.rt)
 has fields `distance`, `a`, `b` and `normal`. Touching or overlapping bodies
 report zero distance. For penetration the points can lie on opposing surfaces.
 
@@ -680,19 +776,27 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | `F` | with `--stats`, tick and ID of each body stopped early |
 | `B` | tick, ID, x, y, vx, vy, island, quiet ticks, sleeping (0/1) |
 | `R` | tick, ID, angle, omega, moment of inertia |
-| `G` | tick, polygon body ID, area, mass, original centroid x and y, radius, hull vertex count |
-| `V` | tick, polygon body ID, vertex index, centered local x and y, outward local normal x and y |
+| `I` | tick, collider ID, body ID, COM-relative local x and y, local angle, half-width, half-height, initial mass |
+| `G` | tick, polygon collider ID, area, mass, original centroid x and y, radius, hull vertex count |
+| `V` | tick, polygon collider ID, vertex index, centered local x and y, outward local normal x and y |
 | `J` | tick, joint ID, ax, ay, bx, by, axis x, axis y, coordinate, frame angle, force x, force y, direct torque, motor effort |
 | `E` | with `--events`, tick, A, B, B is a wall (0/1), sensor pair (0/1), begin (1) or end (0) |
 | `S` | with `--events`, tick, A, B, B is a wall (0/1) for each current sensor pair |
 | `Y` | with `--events`, tick and unresolved sensor sweep count, omitted when zero |
-| `P` | tick, body A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
-| `K` | tick, body A, partner B, B is a wall (0/1), first and second contact feature IDs (−1 when the second point is absent) |
+| `P` | tick, collider A, partner B, B is static (0/1), point x, point y, normal x, normal y, accumulated normal impulse |
+| `K` | tick, collider A, partner B, B is a wall (0/1), first and second contact feature IDs (−1 when the second point is absent) |
 | `T` | with `--stats` and nonzero mixed static friction, tick, A, B, B is static (0/1), mixed static and dynamic coefficients, signed tangent impulse, sliding (0/1) |
 | `U` | tick, zero-based query index in input order, result count including zero for a miss |
 | `A` | tick, query index, surface distance, world point A x and y, world point B x and y, normal x and y from B toward A |
 | `O` | tick, query index, wall flag (0/1), ID of overlapping target |
 | `H` | tick, query index, wall flag (0/1), target ID, Q30 fraction, center x and y, contact x and y, normal x and y, started inside (0/1) |
+
+Scenes with added parts emit one `I` row per live collider in the first
+printed frame, including primary colliders. In these scenes `G` also uses
+the initial part mass. `B`, `R` and `F` use body IDs. `E`, `S`, `P`, `K`,
+`T`, `O` and `H` use collider IDs for dynamic targets and wall IDs for
+static targets. Without added parts, collider IDs equal body IDs and
+the replay omits `I`.
 
 Each polygon emits one `G` row and one `V` row per hull vertex in the first
 printed frame. This is tick zero for `rigid` and the final tick for
@@ -846,6 +950,9 @@ substep budgets, continuous hinge angles, sliders, ropes, springs and
 sleeping or removing connected bodies.
 The [polygon checks](tests/check_polygons.py) cover hull ordering, mass
 and inertia, corner distances, contact IDs, casts and continuous sweeps.
+The [compound checks](tests/check_compounds.py) cover parallel-axis inertia,
+sibling exclusion, independent contacts and materials, slot removal,
+queries and rotating attachments.
 The rigid checks compare physical replay rows against the exhaustive
 backend, allowing work counts to change. The [broad-phase cases](tests/check_broad_phase.py)
 exercise sorted insertion, overlapping walls, edits, sleeping bodies and

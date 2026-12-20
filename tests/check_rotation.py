@@ -106,9 +106,9 @@ def replay(launcher, ticks, bodies, *events, gravity=0, wall=(), method="rk4", f
             frames[tick][tag][row[0]] = row[1:]
         elif tag in ("P", "T"):
             frames[tick][tag].append(row)
-        elif tag == "G":
-            assert len(row) == 7 and row[0] not in frames[tick].get("G", {}), line
-            frames[tick].setdefault("G", {})[row[0]] = row[1:]
+        elif tag in ("G", "I"):
+            assert len(row) == (7 if tag == "G" else 8) and row[0] not in frames[tick].get(tag, {}), line
+            frames[tick].setdefault(tag, {})[row[0]] = row[1:]
         elif tag == "V":
             points = frames[tick].setdefault("V", {}).setdefault(row[0], [])
             assert len(row) == 6 and row[1] == len(points), line

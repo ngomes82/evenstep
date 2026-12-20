@@ -48,7 +48,7 @@ fn arm(body: &Body, p: Pair, n: Pair) -> i128 {
 fn arms(body: &Body, spin: &Spin, m: &Manifold) -> Pair {
     // A disk's normal goes through its center. Quantizing the shared point
     // must not introduce a torque. Friction still uses the tangent arm.
-    if spin.rounded && body.half_size.0 == body.half_size.1 { return (0, 0); }
+    if spin.compound.0 == 0 && spin.rounded && body.half_size.0 == body.half_size.1 { return (0, 0); }
     let first = arm(body, m.point, m.direction);
     let second = if let Some(p) = m.second { arm(body, p, m.direction) } else { 0 };
     (first, second)
@@ -157,7 +157,7 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
            warm: bool) -> Row {
     let m = c.manifold.as_ref().expect("oriented contact");
     let body = bodies.get(c.a).expect("owner");
-    let mut e = body.restitution;
+    let e = c.restitution;
     let sa = spins.get(c.a).expect("spin");
     let ma = if sa.locks.rotation { 0 } else { rotation::shape_moment(body, sa) };
     let ka = linear(body, sa, m.direction, m.direction);
@@ -186,9 +186,6 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         row.k11 = row.k11.saturating_add(kb.saturating_add(angular(mb, b.0, b.0)));
         row.k12 = row.k12.saturating_add(kb.saturating_add(angular(mb, b.0, b.1)));
         row.k22 = row.k22.saturating_add(kb.saturating_add(angular(mb, b.1, b.1)));
-        if other.restitution < e {
-            e = other.restitution;
-        }
     }
     if c.friction.static_mu > 0 {
         let point = midpoint(m);

@@ -1,0 +1,18 @@
+# One shuttle. Two circular feet contact the floor, a massless sensor passes
+# the post before the vertical capsule bumper reverses the entire body.
+rigid --stats --events rk4 0 480 1
+-262144 65536 196608 0 39322 32768 65536 65536 0 0
+-458752 -32768 327680 0
+196608 0 203162 196608
+-399770 0 -393216 196608
+part 0 -26214 -49152 0 16384 16384 0
+part 0 26214 -49152 0 16384 16384 0
+shape 1 circle
+shape 2 circle
+part 0 114688 0 0 16384 52429 0
+filter 3 2 4294967295 0 1
+part 0 39322 0 102944 32768 9830 0
+shape 4 capsule
+surface 4 65536 0 0
+query 0 bodies point -147456 65536
+query 0 bodies physical point -147456 65536

@@ -25,8 +25,9 @@ The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three stat
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
 To switch scenes, stop the server, start it with a different `--demo` name
-and reload the page. Try the [v0.8.7 polygon demos](#polygon-demos) or
-the [joint demos](#joint-demos). Use `--help` to list all available names.
+and reload the page. Try the [compound demos](#compound-demos),
+[polygon demos](#polygon-demos) or [joint demos](#joint-demos).
+Use `--help` to list all available names.
 
 ### Why body 0 launches at tick 240
 
@@ -46,6 +47,35 @@ To watch the tower settle without the kick, copy `tower-strike.txt` to
 `tools/viewer/no-kick.txt`, comment out the `at 240 kick` line with `#`,
 and run `python3 tools/viewer/serve.py --scene tools/viewer/no-kick.txt`.
 
+## Compound demos
+
+Start the hammer from the repository root and open
+[127.0.0.1:8765](http://127.0.0.1:8765/).
+
+```sh
+python3 tools/viewer/serve.py --demo compound-hammer
+```
+
+Pause with **Space** and enable **Centers of mass**. Click the handle,
+then the head. The **Body inspector** stays on body 0 and shows one center
+of mass, velocity, mass and inertia. The **Collider inspector** changes
+from collider 0 to collider 7. Compare their offsets, initial masses,
+filters and surface coefficients. Use the collider menu to reach parts
+that overlap on screen.
+
+| Demo | What to inspect |
+| --- | --- |
+| [`compound-hammer`](scenes/compound-hammer.txt) | The head has three times the handle's mass. Joint 0 pins the whole hammer. Its servo engages at tick 230 and turns off at 380. |
+| [`compound-vehicle`](scenes/compound-vehicle.txt) | Body 0 combines the chassis and cab. Wheel motors on joints 0 and 1 reverse at tick 180 and brake at 390. |
+| [`mechanical-claw`](scenes/mechanical-claw.txt) | Select jaws 1 and 2 to inspect high-friction tips 4 and 5. The servos start closing at tick 70, lifting at 160 and opening at 360. Follow body 3 for the payload. |
+| [`compound-sensor`](scenes/compound-sensor.txt) | One body has two feet, a sensor and a vertical bumper. Watch sensor C3 pass through the post before bumper C4 hits it. Enable **Spatial queries** at tick 0 to see the sensor hit. |
+
+Event labels such as **C3** identify colliders. The camera, trail,
+velocity arrows and center markers follow the owning body. The preview
+estimates centers from the supplied masses until the replay delivers the
+engine's local transforms and density-derived masses. See
+[Attach a collider](../../README.md#attach-a-collider) for the scene syntax.
+
 ## Polygon demos
 
 Start with the avalanche and open [127.0.0.1:8765](http://127.0.0.1:8765/).
@@ -58,7 +88,7 @@ Press **Space** to pause. Under **Display layers**, enable **Hull vertices**
 and **Face normals**. Select body 0, a sharp triangle, then body 1, a rounded
 quadrilateral. On body 1, the numbered vertices lie inside the outline.
 The gap from each straight edge of the hull to the surface is the **Radius**
-shown in the **Body inspector**.
+shown in the **Collider inspector**.
 
 Replace `polygon-avalanche` with any name below. The links open the scene
 files so you can inspect the geometry and scheduled commands.
@@ -70,13 +100,6 @@ files so you can inspect the geometry and scheduled commands.
 | [`spinning-blade`](scenes/spinning-blade.txt) | Pause, press **Home**, then **→**. Compare the blade-to-disk distance at ticks 0 and 1 with the **CCD impacts** counter for the intervening motion. |
 | [`polygon-pinball`](scenes/polygon-pinball.txt) | Follow body 0 as it hits rounded bumpers. The script adds impulses at ticks 220 and 470. |
 | [`inclined-ramps`](scenes/inclined-ramps.txt) | At tick 0, enable **Spatial queries** to see the clearance above each ramp. Select bodies 2 and 3 to inspect their locked axes. |
-| [`compound-hammer`](scenes/compound-hammer.txt) | Select joint 1 to inspect the weld between the handle and the dense head. Joint 0's servo engages at tick 230 and switches off at 380. |
-| [`compound-vehicle`](scenes/compound-vehicle.txt) | Inspect the wheel motors on joints 1 and 2. They reverse at tick 180 and brake at 390. |
-| [`mechanical-claw`](scenes/mechanical-claw.txt) | The servos start closing the jaws at tick 70, lifting the carriage at 160 and opening the jaws at 360. Follow body 5 to track the payload. |
-
-The hammer, vehicle and claw use separate rigid bodies connected by welds,
-hinges and a slider. In v0.8.7 each body has one collider and its own mass
-properties. The **Joint inspector** shows the forces between the parts.
 
 ### Read the polygon overlays
 
@@ -89,7 +112,7 @@ a polygon or its rounded margin to select it.
 | **Hull vertices** | Numbered corners of the convex core after the engine removes duplicate, interior and collinear points. |
 | **Face normals** | Outward arrows on the polygon's faces, visible even when the body is clear of other objects. |
 | **Centers of mass** | A crosshair at each body's world position. **Local centroid** in the inspector is the center measured in the original input coordinates. |
-| **Contact feature IDs** | Numbers beside polygon contact points. Compare IDs within the same pair of bodies as a face slides or tilts. |
+| **Contact feature IDs** | Numbers beside polygon contact points. Compare IDs within the same pair of colliders as a face slides or tilts. |
 | **Spatial queries** | For `query T distance A B`, a yellow line between the two surface points and the gap in world units on tick `T`. |
 
 See the [polygon scene syntax](../../README.md#define-a-polygon) and
@@ -168,7 +191,8 @@ for the scene syntax.
 | ← / → | Step one tick backward or forward |
 | Timeline, Home / End | Seek within the buffered history, or jump to its ends |
 | Speed | Play at ⅛× through 4× |
-| Click a body or select its ID | Inspect motion, shape, mass, inertia, island and locked axes |
+| Select a body ID | Inspect motion, total mass, inertia, island and locked axes |
+| Click a shape or select a collider ID | Inspect that part's shape, transform, filter and surface |
 | Click an anchor or select a joint ID | Inspect endpoints, position, limits, drive and loads |
 | Joints and anchors / Limits and motors | Toggle joint geometry and drive overlays in Display layers |
 | Target icon | Follow the selected body |
@@ -209,6 +233,8 @@ sizes, wall geometry, joint definitions, lock masks, scheduled edits and
 query shapes. A jointed replay needs one `J` row per live joint in each
 frame, including tick zero. Evenstep emits these rows automatically.
 
+For compound recordings, keep the tick-zero `I` rows for every collider.
+They map the replay IDs to body IDs and supply the centered transforms.
 For polygon recordings, keep the tick-zero `G` and `V` rows. They carry
 the mass properties, centered vertices and normals used for drawing and
 picking. The viewer reads contact IDs from `K` rows and distance results

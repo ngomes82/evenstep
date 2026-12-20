@@ -124,7 +124,7 @@ export class Viewport {
       bottom = Math.min(bottom, y0);
       top = Math.max(top, y1);
     };
-    for (const b of frame.bodies) {
+    for (const b of frame.colliders) {
       const c = Math.abs(Math.cos(b.a)), s = Math.abs(Math.sin(b.a));
       const w = b.w * c + b.h * s, h = b.h * c + b.w * s;
       include(b.x - w, b.y - h, b.x + w, b.y + h);
@@ -139,12 +139,23 @@ export class Viewport {
       if (!body) continue;
       if (j.kind === 'prismatic' && j.limits) {
         const angle = j.params[0] / ONE;
+        const c = Math.cos(body.a), s = Math.sin(body.a);
+        const ax = body.x + (j.pa[0] * c - j.pa[1] * s) / ONE;
+        const ay = body.y + (j.pa[0] * s + j.pa[1] * c) / ONE;
         for (const q of j.limits) {
-          const u = x + q / ONE * Math.cos(angle), v = y + q / ONE * Math.sin(angle);
-          include(u - body.w, v - body.h, u + body.w, v + body.h);
+          for (const part of body.parts) {
+            const u = x + q / ONE * Math.cos(angle) + part.x - ax;
+            const v = y + q / ONE * Math.sin(angle) + part.y - ay;
+            const ca = Math.abs(Math.cos(part.a)), sa = Math.abs(Math.sin(part.a));
+            const w = part.w * ca + part.h * sa, h = part.h * ca + part.w * sa;
+            include(u - w, v - h, u + w, v + h);
+          }
         }
       } else {
-        const radius = Math.hypot(body.x - x, body.y - y) + Math.hypot(body.w, body.h);
+        let radius = 0;
+        for (const part of body.parts) {
+          radius = Math.max(radius, Math.hypot(part.x - x, part.y - y) + Math.hypot(part.w, part.h));
+        }
         include(x - radius, y - radius, x + radius, y + radius);
       }
     }
@@ -169,8 +180,8 @@ export class Viewport {
   }
 
   pick(frame, screenX, screenY) {
-    for (let i = frame.bodies.length - 1; i >= 0; --i) {
-      const b = frame.bodies[i];
+    for (let i = frame.colliders.length - 1; i >= 0; --i) {
+      const b = frame.colliders[i];
       const dx = screenX - this.X(b.x), dy = this.Y(b.y) - screenY;
       const c = Math.cos(b.a), s = Math.sin(b.a);
       if (b.poly) {
@@ -299,6 +310,12 @@ export class Viewport {
       }
     }
     ctx.restore();
+  }
+
+  motion(b) {
+    const ctx = this.ctx;
+    const x = this.X(b.x), y = this.Y(b.y);
+    const w = b.w * this.scale, h = b.h * this.scale;
     if (on('centers')) {
       ctx.strokeStyle = '#eefbff';
       ctx.lineWidth = 1.4;
@@ -539,7 +556,7 @@ export class Viewport {
     ctx.restore();
   }
 
-  draw(frame, history, selected, follow, selectedJoint) {
+  draw(frame, history, selected, follow, selectedJoint, selectedCollider) {
     const b = frame.byId.get(selected);
     if (follow && b) { this.cx = b.x; this.cy = b.y; }
     this.ctx.clearRect(0, 0, this.width, this.height);
@@ -565,9 +582,10 @@ export class Viewport {
         }
       }
     }
-    for (const body of frame.bodies) {
-      this.body(body, body.id === selected, marked.has(body.id), bodies.has(body.id));
+    for (const part of frame.colliders) {
+      this.body(part, part.id === selectedCollider, marked.has(part.id), bodies.has(part.id));
     }
+    for (const body of frame.bodies) this.motion(body);
     if (on('normals') || on('features')) this.contacts(frame);
     if (on('joints')) {
       for (const j of frame.joints) this.joint(j, frame, j.id === selectedJoint);

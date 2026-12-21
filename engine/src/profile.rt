@@ -18,12 +18,17 @@ pub struct StepStats {
     pub contact_rows: u64,
     pub joint_rows: u64,
     pub row_visits: u64,
+    /// Successful exact-pose manifold lookups. A cold branch starts empty.
+    pub manifold_reuses: u64,
+    // @timer field
 }
 
 impl StepStats {
     pub(crate) fn empty() -> Self {
         Self { substeps: 0, flights: 0, refreshes: 0, solves: 0, contact_rows: 0,
-               joint_rows: 0, row_visits: 0 }
+               joint_rows: 0, row_visits: 0, manifold_reuses: 0,
+               // @timer init
+        }
     }
 
     pub(crate) fn solve(&mut self, contacts: usize, joints: usize, iterations: u32, direct: usize) {
@@ -59,6 +64,8 @@ pub(crate) fn bytes<T: Drop>(v: &Vec<T>) -> usize {
 #[derive(Drop)]
 pub(crate) struct Refresh {
     pub shapes: Vec<obb::Rect>,
+    // Collider center and local X axis at the last contact refresh.
+    pub poses: Vec<((i128, i128), (i128, i128))>,
     pub contacts: Vec<Contact>,
     pub pairs: Vec<ContactPair>,
     pub passing: Vec<(usize, usize)>,
@@ -86,7 +93,7 @@ pub(crate) struct Workspace {
 impl Workspace {
     pub(crate) fn new() -> Self {
         Self {
-            refresh: Refresh { shapes: Vec::new(), contacts: Vec::new(), pairs: Vec::new(),
+            refresh: Refresh { shapes: Vec::new(), poses: Vec::new(), contacts: Vec::new(), pairs: Vec::new(),
                                passing: Vec::new(), count: 0 },
             flights: rigid::Flights::new(), solver: rigid_solver::Rows::new(), ccd: ccd::Scratch::new(),
             watched: Vec::new(), previous: Vec::new(), changed: Vec::new(), quiet: Vec::new(),
@@ -113,7 +120,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             body_bytes: bytes(&self.bodies).saturating_add(bytes(&self.states))
                 .saturating_add(bytes(&self.spins)).saturating_add(bytes(&self.body_friction)),
             joint_bytes: bytes(&self.joints),
-            contact_bytes: bytes(&self.contacts).saturating_add(bytes(&r.contacts))
+            contact_bytes: bytes(&self.contacts).saturating_add(bytes(&r.contacts)).saturating_add(bytes(&r.poses))
                 .saturating_add(bytes(&self.tracker.pairs)).saturating_add(bytes(&r.pairs))
                 .saturating_add(bytes(&self.tracker.passing)).saturating_add(bytes(&r.passing)),
             flight_bytes: w.flights.bytes().saturating_add(shapes).saturating_add(bytes(&w.paths)),

@@ -1,0 +1,36 @@
+// Only compiled in the profiler's isolated Bazel package. A single
+// monotonic origin makes adjacent exclusive intervals add up exactly.
+#[derive(Drop)]
+pub struct PhaseClock {
+    origin: Option<std::time::Instant>,
+    last: u128,
+    current: usize,
+    totals: [u128; 11],
+}
+
+impl PhaseClock {
+    fn new() -> Self {
+        Self { origin: None, last: 0, current: 0, totals: [0u128; 11] }
+    }
+
+    #[unconfined]
+    pub(crate) fn enter(&mut self, phase: usize) {
+        if let Some(start) = self.origin.as_ref() {
+            let now = start.elapsed().as_nanos();
+            let slot = self.totals.get_mut(self.current).expect("phase");
+            *slot = (*slot).saturating_add(now.saturating_sub(self.last));
+            self.last = now;
+        } else {
+            self.origin = Some(std::time::Instant::now());
+        }
+        self.current = phase;
+        if phase == self.totals.len() { self.origin = None; }
+    }
+
+    #[unconfined]
+    pub fn report(&self, tick: u32, reused: u64) {
+        let [setup, motion, sweeps, ccd, proxies, contacts, islands, prepare, iterations, correction, sleep] = self.totals;
+        println!("PT,{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, setup, motion, sweeps, ccd,
+                 proxies, contacts, islands, prepare, iterations, correction, sleep, reused);
+    }
+}

@@ -186,10 +186,36 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
             self.tracker.reconcile(&mut work.pairs);
         } else {
-            obb::refresh(self.bodies.as_slice(), self.spins.as_slice(), self.solids.as_slice(),
-                         self.states.as_mut_slice(), self.contacts.as_slice(), &mut self.index,
-                         &self.colliders, &mut self.tracker, work);
+            // Edits can change geometry, seams or eligibility at an identical pose.
+            work.poses.clear();
+            obb::transform(self.bodies.as_slice(), self.spins.as_slice(), &self.colliders, work);
+            obb::publish(work.shapes.as_slice(), self.states.as_slice(), &mut self.index, &self.colliders);
+            self.detect_rigid();
         }
+        self.install();
+    }
+
+    fn detect_rigid(&mut self) {
+        let reused = obb::refresh_shapes(&mut self.work.refresh, self.solids.as_slice(),
+                                         self.states.as_mut_slice(), self.contacts.as_slice(),
+                                         &mut self.index, &self.colliders, &mut self.tracker);
+        self.profile.manifold_reuses = self.profile.manifold_reuses.saturating_add(reused);
+    }
+
+    // Only integration and correction can change poses here. Collider
+    // geometry stays immutable between edits. CCD leaves the accepted
+    // shapes in the buffer, including fractional positions before rounding.
+    // @timer io
+    fn refresh_step(&mut self, quantized: bool) {
+        if quantized {
+            // @phase motion
+            obb::transform(self.bodies.as_slice(), self.spins.as_slice(), &self.colliders, &mut self.work.refresh);
+        }
+        // @phase proxies
+        obb::publish(self.work.refresh.shapes.as_slice(), self.states.as_slice(), &mut self.index, &self.colliders);
+        // @phase contacts
+        self.detect_rigid();
+        // @phase islands
         self.install();
     }
 
@@ -1348,10 +1374,12 @@ impl<B: BroadPhase> IndexedWorld<B> {
 
     pub fn is_rigid(&self) -> bool { self.colliders.rigid }
 
+    // @timer io
     pub fn step(&mut self) {
         self.step_with(&Rk4 {});
     }
 
+    // @timer io
     pub fn step_with<I: Integrator>(&mut self, integrator: &I) {
         self.profile = StepStats::empty();
         self.work.refresh.count = 0;
@@ -1365,6 +1393,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         if !self.awake {
             return;
         }
+        // @phase setup
         self.work.previous.clear();
         for (body, s) in self.bodies.iter().zip(self.states.iter()) {
             self.work.previous.push(body.position);
@@ -1374,7 +1403,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
         if self.colliders.rigid {
             self.step_rigid(integrator);
+            // @phase sleep
             self.update_sleep();
+            // @phase end
             return;
         }
         let iterations = self.settings.iterations;
@@ -1383,20 +1414,25 @@ impl<B: BroadPhase> IndexedWorld<B> {
         self.work.normals.clear();
         for _ in self.bodies.iter() { self.work.normals.push((0i32, 0i32)); }
         self.work.order.clear();
+        // @phase iterations
         constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
                            &mut self.work.order, false, 0, integrator, iterations, threshold,
                            &mut self.work.axes, &mut self.work.active, &mut self.profile);
+        // @phase motion
         dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
                             false, 0, self.work.normals.as_mut_slice(), self.states.as_mut_slice(),
                             threshold, &mut self.work.paths);
         // A platform may have slid out from under a box on this very tick.
+        // @phase contacts
         if self.moved(self.work.previous.as_slice(), false) {
             self.refresh();
         }
         contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity, &mut self.work.order);
+        // @phase iterations
         constraints::solve(self.bodies.as_slice(), self.contacts.as_mut_slice(), self.states.as_mut_slice(),
                            &mut self.work.order, true, self.gravity, integrator, iterations, threshold,
                            &mut self.work.axes, &mut self.work.active, &mut self.profile);
+        // @phase motion
         dynamics::axis_step(self.bodies.as_mut_slice(), self.solids.as_slice(), integrator,
                             true, self.gravity, self.work.normals.as_mut_slice(), self.states.as_mut_slice(),
                             threshold, &mut self.work.paths);
@@ -1405,11 +1441,14 @@ impl<B: BroadPhase> IndexedWorld<B> {
                 s.disturbed = true;
             }
         }
+        // @phase contacts
         if self.moved(self.work.previous.as_slice(), true) {
             self.refresh();
             contacts::supports(self.states.as_mut_slice(), self.contacts.as_slice(), self.gravity, &mut self.work.order);
         }
+        // @phase sleep
         self.update_sleep();
+        // @phase end
     }
 
     // Include every impact pass in the fixed substep's net reaction. Mark
@@ -1436,6 +1475,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
     }
 
+    // @timer io
     fn step_rigid<I: Integrator>(&mut self, integrator: &I) {
         self.work.flights.begin_tick();
         for state in self.states.iter_mut() {
@@ -1463,6 +1503,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
             }
             self.work.flights.restart();
             self.substep(integrator, duration, TICK.saturating_sub(end));
+            // @phase setup
             self.check_breaks(i, duration);
             start = end;
         }
@@ -1496,6 +1537,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
         }
     }
 
+    // @timer io
     fn substep<I: Integrator>(&mut self, integrator: &I,
                               mut remaining: i64, later: i64) {
         let iterations = self.settings.iterations;
@@ -1513,11 +1555,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
             remaining = remaining.saturating_sub(elapsed);
             // Build all simultaneous contacts at the swept pose, before
             // rounding the centers and angles for the public frame.
-            obb::refresh_shapes(&mut self.work.refresh, self.solids.as_slice(),
-                                self.states.as_mut_slice(), self.contacts.as_slice(),
-                                &mut self.index, &self.colliders, &mut self.tracker);
-            self.install();
+            self.refresh_step(false);
             ccd::propagate(self.states.as_mut_slice(), &mut self.work.ccd);
+            // @phase prepare
             let impacts = &mut self.work.flights.impacts;
             impacts.clear();
             for (i, c) in self.contacts.iter().enumerate() {
@@ -1529,17 +1569,20 @@ impl<B: BroadPhase> IndexedWorld<B> {
                                 iterations, threshold, false, None, None, self.joints.as_mut_slice(), 0,
                                 &mut self.work.solver, &mut self.profile);
             rigid_solver::report(self.contacts.as_slice(), impacts.as_slice(), &mut self.tracker.impacts);
+            // @phase ccd
             ccd::charge(&mut self.work.ccd, self.states.as_mut_slice(), remaining.saturating_add(later),
                         &self.ccd_limits, &mut self.ccd_stats);
         }
         // Reconcile the final quantized pose with the contact cache.
-        self.refresh();
+        self.refresh_step(true);
+        // @phase correction
         for _ in 0..iterations {
             if !rigid_solver::separate(self.bodies.as_mut_slice(), self.spins.as_slice(), self.states.as_slice(),
                                        self.contacts.as_slice()) {
                 break;
             }
-            self.refresh();
+            self.refresh_step(true);
+            // @phase correction
         }
     }
 

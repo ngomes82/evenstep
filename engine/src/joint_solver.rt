@@ -266,28 +266,35 @@ fn apply(bodies: &mut [Body], spins: &mut [Spin], r: &Row, impulse: i128) {
 }
 
 fn speed(bodies: &[Body], spins: &[Spin], id: usize, n: V, arm: i128) -> i128 {
-    let v = bodies.get(id).expect("joint body").velocity;
-    let w = spins.get(id).expect("spin").omega as i128;
-    dot(point(v), n).saturating_add(w.saturating_mul(arm) / ONE)
+    let angular = if arm == 0 { 0 } else {
+        (spins.get(id).expect("spin").omega as i128).saturating_mul(arm) / ONE
+    };
+    if n.0 == 0 && n.1 == 0 { return angular; }
+    dot(point(bodies.get(id).expect("joint body").velocity), n).saturating_add(angular)
 }
 
 pub(crate) fn warm_start(bodies: &mut [Body], spins: &mut [Spin], rows: &[Row]) {
     for r in rows.iter() { apply(bodies, spins, r, r.impulse); }
 }
 
-pub(crate) fn iterate(bodies: &mut [Body], spins: &mut [Spin], rows: &mut [Row]) {
+pub(crate) fn iterate(bodies: &mut [Body], spins: &mut [Spin], rows: &mut [Row]) -> bool {
+    let mut changed = false;
     for r in rows.iter_mut() {
         let mut v = speed(bodies, spins, r.a, r.axis, r.ra);
         if let Some(b) = r.b {
             v = v.saturating_sub(speed(bodies, spins, b, r.axis, r.rb));
         }
+        if v == r.target && r.impulse == 0 { continue; }
         let correction = r.target.saturating_sub(v).saturating_mul(SCALE)
             .checked_div(r.k).expect("joint effective mass");
         let total = r.impulse.saturating_add(correction).saturating_mul(r.mix) / UNIT;
         let next = low(r.max, high(r.min, total));
+        if next == r.impulse { continue; }
+        changed = true;
         apply(bodies, spins, r, next.saturating_sub(r.impulse));
         r.impulse = next;
     }
+    changed
 }
 
 pub(crate) fn store(joints: &mut [Joint], rows: &[Row], duration: i64) {

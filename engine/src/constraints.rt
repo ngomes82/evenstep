@@ -109,17 +109,24 @@ pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
         active.push(index);
         apply(rows.as_mut_slice(), c, c.impulse);
     }
-    profile.solve(active.len(), 0, iterations, 0);
+    let mut executed = 0u32;
     for _ in 0..iterations {
+        if active.is_empty() { break; }
+        executed = executed.saturating_add(1);
+        let mut changed = false;
         for index in active.iter() {
             let c = contacts.get_mut(*index).expect("active contact");
             let old = c.impulse;
             let total = old.saturating_add(correction(rows.as_slice(), c));
             // Clamp the accumulated impulse. A later pass can release load.
             c.impulse = if total > 0 { total } else { 0 };
+            if c.impulse == old { continue; }
+            changed = true;
             apply(rows.as_mut_slice(), c, c.impulse.saturating_sub(old));
         }
+        if !changed { break; }
     }
+    profile.solve(active.len(), 0, executed, 0);
     for (s, row) in states.iter_mut().zip(rows.iter()) {
         let solved = if row.momentum == row.free {
             None

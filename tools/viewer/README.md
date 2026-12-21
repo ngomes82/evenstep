@@ -30,6 +30,9 @@ walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 python3 tools/viewer/serve.py --demo wheel-suspension --profile
 ```
 
+For a breakdown by physics phase, the separate
+[profiler](../profiler/README.md) accepts these same scene files.
+
 After tick zero the **Step profile** panel shows engine time, substeps,
 CCD flights, contact refreshes, solver calls, contact and joint rows, row
 visits, CCD intervals and selected vector capacities. Pause and step

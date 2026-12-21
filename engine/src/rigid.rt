@@ -156,6 +156,7 @@ fn predict<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &[Con
     }
 }
 
+// @timer io
 pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     bodies: &mut [Body], spins: &mut [Spin], states: &mut [Control],
     solids: &[Aabb], contacts: &mut [Contact], work: &mut Workspace,
@@ -164,6 +165,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     colliders: &Colliders, tracker: &mut Tracker,
     joints: &mut [Joint], profile: &mut StepStats,
 ) -> i64 {
+    // @phase motion
     profile.flights = profile.flights.saturating_add(1);
     let flights = &mut work.flights;
     let warm = flights.paths.is_empty();
@@ -221,6 +223,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
                         Some(flights.incoming.as_slice()), None, joints, if warm { duration } else { 0 },
                         &mut work.solver, profile);
+    // @phase motion
     for old in saved.iter() {
         let c = contacts.get(old.index).expect("contact");
         if (c.tangent_impulse != 0 && (old.sliding || c.sliding)) || c.rolling_impulse != 0 {
@@ -274,8 +277,12 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
     }
     let shapes = &mut work.refresh.shapes;
     crate::obb::fit(shapes, flights.paths.len());
+    // @phase sweeps
+    let moving = ccd::publish(flights.paths.as_slice(), states, duration, index, colliders, shapes.as_mut_slice());
+    // @phase ccd
     let time = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats,
-                             index, colliders, tracker, &mut work.ccd, shapes.as_mut_slice());
+                             index, colliders, tracker, &mut work.ccd, shapes.as_mut_slice(), moving);
+    // @phase motion
     let shortened = time < duration && !saved.is_empty();
     if shortened {
         // Restore the pre-flight cache and spend only the accepted
@@ -301,6 +308,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         rigid_solver::solve(bodies, spins, states, contacts, iterations, threshold, warm,
                             Some(flights.incoming.as_slice()), Some(timed.as_slice()), joints, 0,
                             &mut work.solver, profile);
+        // @phase motion
     }
     rigid_solver::report(contacts, flights.impacts.as_slice(), &mut tracker.impacts);
     for (id, b) in bodies.iter_mut().enumerate() {

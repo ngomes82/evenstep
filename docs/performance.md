@@ -42,6 +42,10 @@ against exhaustive output when running the exhaustive workload.
 
 ## Reading the numbers
 
+For a per-phase breakdown, use the standalone
+[phase profiler](../tools/profiler/README.md). It creates a separate
+instrumented build. Keep using `bench.sh` for before-and-after comparisons.
+
 Each sample starts a fresh process and rebuilds the same initial scene.
 The benchmark makes separate runs for end-to-end timing and profiling.
 
@@ -101,9 +105,11 @@ the three diagnostic row types before comparing ordinary CSV output.
 A flight is one prediction and continuous sweep. An impact may split a
 substep into several flights. A solve includes calls with no active rows.
 Each prepared contact block counts once even if it has two points.
-Row visits count once per directly balanced support and once per iteration
-for each remaining constraint. The persistent AABB path counts the two axis solves and has no
-rigid CCD flights.
+Row visits count once per directly balanced support and once per executed
+iteration for each remaining constraint. A complete pass with no change
+in accumulated impulses ends the iteration loop. This includes rolling
+impulses and joint drives. The persistent AABB path counts the two axis
+solves and has no rigid CCD flights.
 
 ## Memory and rollback
 
@@ -116,7 +122,7 @@ element size on the current target, including unused slots.
 | --- | --- |
 | Bodies | Body, control, spin and per-body friction arrays |
 | Joints | Joint slots including the five inline impulse values |
-| Contacts | Both generations of contacts, overlap pairs and one-way crossing state |
+| Contacts | Both generations of contacts, previous collider poses, overlap pairs and one-way crossing state |
 | Flights | Predictions, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, their vertices and seams, and AABB paths |
 | Solver | Contact blocks, support graph, scalar joint rows, watched loads, AABB rows and index lists |
 | CCD | Interval stack, physical and sensor hits, sensor candidates, frozen-island flags and budgets |
@@ -126,6 +132,12 @@ This is a partial view of retained storage. It excludes the index and its
 pair cache, source collider geometry, solids, event queues, stack space,
 allocator metadata and short-lived geometry such as individual pair search
 endpoints. It cannot establish total heap use or a count of allocator calls.
+
+When the exact collider centers and orientations match, the engine can
+reuse the previous contact manifold. Filters, one-way checks and sensor
+transitions still run. Geometry edits clear the stored poses.
+`world.step_stats().manifold_reuses` counts hits and can differ after a
+cold restore. It stays outside hashes and the standard replay rows.
 
 Worlds retain working buffers for reuse. Call `world.release_scratch()`
 between episodes to discard these buffers after an unusually large scene.

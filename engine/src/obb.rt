@@ -339,7 +339,51 @@ fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
     Some(Manifold { direction, point, second, depth: raw(face.depth), feature, second_feature: 0 })
 }
 
-fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders,
+// Candidate and contact lists have the same canonical order. Walk the
+// previous contacts once, including when a pair disappears or is added.
+// The shapes buffer itself can already contain a predicted CCD endpoint.
+#[derive(Drop)]
+struct Previous<'a> {
+    contacts: &'a [Contact],
+    poses: &'a [(V, V)],
+    cursor: usize,
+    reused: u64,
+}
+
+fn unchanged(poses: &[(V, V)], id: usize, r: &Rect) -> bool {
+    if let Some(p) = poses.get(id) {
+        p.0.0 == r.center.0 && p.0.1 == r.center.1 && p.1.0 == r.u.0 && p.1.1 == r.u.1
+    } else { false }
+}
+
+impl<'a> Previous<'a> {
+    fn lookup(&mut self, a: usize, b: usize, wall: bool, first: &Rect, other: &Rect) -> Option<Manifold> {
+        if self.poses.is_empty() { return None; }
+        while let Some(c) = self.contacts.get(self.cursor) {
+            if c.collider_a > a { break; }
+            if c.collider_a == a {
+                if !c.wall && wall { break; }
+                if c.wall == wall && c.collider_b >= b {
+                    if c.collider_b != b { break; }
+                    self.cursor = self.cursor.saturating_add(1);
+                    if !unchanged(self.poses, a, first) || (!wall && !unchanged(self.poses, b, other)) {
+                        return None;
+                    }
+                    let m = c.manifold.as_ref()?;
+                    self.reused = self.reused.saturating_add(1);
+                    return Some(Manifold {
+                        direction: m.direction, point: m.point, second: m.second, depth: m.depth,
+                        feature: m.feature, second_feature: m.second_feature,
+                    });
+                }
+            }
+            self.cursor = self.cursor.saturating_add(1);
+        }
+        None
+    }
+}
+
+fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders, previous: &mut Previous<'_>,
           a: usize, b: usize, wall: bool, first: &Rect, other: &Rect, responsive: bool) {
     let owner = colliders.filter(false, a);
     if !wall && colliders.excluded(a, b) { return; }
@@ -364,7 +408,11 @@ fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Coll
         if !material::front(first, other, sides)
             || !material::facing(first, other, sides, separation(first, other).1) { return; }
     }
-    if let Some(m) = manifold(first, other) {
+    // Filters, sensors, terrain and one-way decisions always run. Reuse
+    // only geometry. The usual reconciliation still owns impulses and events.
+    let cached = previous.lookup(a, b, wall, first, other);
+    let face = if cached.is_some() { cached } else { manifold(first, other) };
+    if let Some(m) = face {
         let pair = ContactPair::new(colliders, a, b, wall, false);
         // The support graph needs only the sign of the upward component.
         let vertical = m.direction.1 != 0;
@@ -442,10 +490,8 @@ pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, dyn
     true
 }
 
-pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[Aabb],
-                                     states: &mut [Control], old: &[Contact],
-                                     index: &mut Index<B>, colliders: &Colliders,
-                                     tracker: &mut Tracker, work: &mut crate::profile::Refresh) {
+pub(crate) fn transform(bodies: &[Body], spins: &[Spin], colliders: &Colliders,
+                        work: &mut crate::profile::Refresh) {
     fit(&mut work.shapes, colliders.slots());
     for (id, r) in work.shapes.iter_mut().enumerate() {
         let c = colliders.get(id).expect("collider");
@@ -454,19 +500,23 @@ pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[
         if s.compound.0 == 0 { moving_into(r, b, s); }
         else { attached_into(r, b.position, s.angle, c, c.offset); }
     }
-    refresh_shapes(work, solids, states, old, index, colliders, tracker);
 }
 
-pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, solids: &[Aabb], states: &mut [Control],
-                                            old: &[Contact], index: &mut Index<B>,
-                                            colliders: &Colliders, tracker: &mut Tracker) {
-    let boxes = work.shapes.as_slice();
+pub(crate) fn publish<B: BroadPhase>(boxes: &[Rect], states: &[Control], index: &mut Index<B>,
+                                    colliders: &Colliders) {
     // Refresh even sleeping and frozen proxies. Their contacts still
     // carry cached loads, connect islands and participate in wake-up.
     for (a, r) in boxes.iter().enumerate() {
         if colliders.live(a) && states.get(colliders.owner(a)).expect("owner").live { index.update(false, a, bounds(r)); }
     }
     index.sync_pairs();
+}
+
+pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, solids: &[Aabb], states: &mut [Control],
+                                            old: &[Contact], index: &mut Index<B>,
+                                            colliders: &Colliders, tracker: &mut Tracker) -> u64 {
+    let boxes = work.shapes.as_slice();
+    let mut previous = Previous { contacts: old, poses: work.poses.as_slice(), cursor: 0, reused: 0 };
     let next = &mut work.contacts;
     let pairs = &mut work.pairs;
     let passing = &mut work.passing;
@@ -484,14 +534,20 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, 
                     continue;
                 }
             }
-            detect(next, pairs, colliders, a, *b, true, r, &target, dynamic);
+            detect(next, pairs, colliders, &mut previous, a, *b, true, r, &target, dynamic);
         }
         for b in index.pairs(a, false, a).iter() {
             let responsive = dynamic || states.get(colliders.owner(*b)).expect("peer").dynamic();
-            detect(next, pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
+            detect(next, pairs, colliders, &mut previous, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
         }
     }
     std::mem::swap(&mut tracker.passing, passing);
     tracker.reconcile(pairs);
     contacts::cache(states, old, next.as_mut_slice());
+    let reused = previous.reused;
+    work.poses.clear();
+    if !next.is_empty() {
+        for r in boxes.iter() { work.poses.push((r.center, r.u)); }
+    }
+    reused
 }

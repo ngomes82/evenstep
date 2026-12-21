@@ -41,6 +41,19 @@ The benchmark prints progress and saves one timestamped JSON Lines report
 per run in `benchmarks/`. Run `--scene tower` to check resting loads,
 CCD event counts and the first tick when the whole stack sleeps.
 
+Use the separate [phase profiler](tools/profiler/README.md) to see how
+much time each step spends on motion, collision detection, contact
+generation and solver work. Open the resulting HTML file in
+`benchmarks/profiles/` to inspect individual ticks.
+
+```sh
+docker compose run --rm -T rattle bash /tools/profiler/run.sh
+```
+
+Rigid contacts reuse their geometry when both collider poses match
+exactly. The solver stops iterating when a complete pass changes no
+impulses. The iteration setting remains an upper bound.
+
 Worlds now reuse prediction, contact, solver and CCD buffers across ticks.
 Each joint stores five impulses inline. CCD trajectories refer to geometry
 by stable slot and reuse transformed polygon storage. Scratch storage stays

@@ -110,7 +110,7 @@ fn inverse_mass(body: &Body) -> i128 {
 }
 
 fn angular(moment: i128, x: i128, y: i128) -> i128 {
-    if moment == 0 { return 0; }
+    if moment == 0 || x == 0 || y == 0 { return 0; }
     SCALE.saturating_mul(3).saturating_mul(x).saturating_mul(y)
         .checked_div(moment).expect("positive inertia")
 }
@@ -286,15 +286,22 @@ pub(crate) fn push(body: &mut Body, spin: &mut Spin, n: Pair, arms: Pair, r: i12
     if !spin.motion.dynamic() { return; }
     let total = j.0.saturating_add(j.1);
     let mass = (body.mass as i128).saturating_mul(ONE);
-    let dx = total.saturating_mul(n.0).saturating_add(jt.saturating_mul(n.1))
-        .checked_div(mass).expect("positive mass");
-    let dy = total.saturating_mul(n.1).saturating_sub(jt.saturating_mul(n.0))
-        .checked_div(mass).expect("positive mass");
-    if !spin.locks.x { body.velocity.0 = velocity((body.velocity.0 as i128).saturating_add(dx), 1); }
-    if !spin.locks.y { body.velocity.1 = velocity((body.velocity.1 as i128).saturating_add(dy), 1); }
+    // Motors and gears often have no linear axis. Avoid wide divisions
+    // on locked axes and on zero components of a pin or face normal.
+    if !spin.locks.x && (n.0 != 0 || (jt != 0 && n.1 != 0)) {
+        let dx = total.saturating_mul(n.0).saturating_add(jt.saturating_mul(n.1))
+            .checked_div(mass).expect("positive mass");
+        body.velocity.0 = velocity((body.velocity.0 as i128).saturating_add(dx), 1);
+    }
+    if !spin.locks.y && (n.1 != 0 || (jt != 0 && n.0 != 0)) {
+        let dy = total.saturating_mul(n.1).saturating_sub(jt.saturating_mul(n.0))
+            .checked_div(mass).expect("positive mass");
+        body.velocity.1 = velocity((body.velocity.1 as i128).saturating_add(dy), 1);
+    }
+    if spin.locks.rotation { return; }
     let angular = j.0.saturating_mul(arms.0).saturating_add(j.1.saturating_mul(arms.1))
         .saturating_add(jt.saturating_mul(r));
-    rotation::apply(body, spin, angular);
+    if angular != 0 { rotation::apply(body, spin, angular); }
 }
 
 fn apply(bodies: &mut [Body], spins: &mut [Spin], c: &Contact, row: &Row, j: Pair, jt: i128) {
@@ -590,10 +597,12 @@ fn balance(bodies: &mut [Body], spins: &[Spin], states: &[Control], contacts: &[
     count
 }
 
+// @timer io
 pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                     contacts: &mut [Contact], iterations: u32, threshold: i32, warm: bool,
                     incoming: Option<&[Pair]>, only_islands: Option<&[bool]>,
                     joints: &mut [Joint], duration: i64, scratch: &mut Rows, profile: &mut StepStats) {
+    // @phase prepare
     let joint_rows = &mut scratch.joints;
     joint_solver::prepare(bodies, spins, states, joints, duration, only_islands, joint_rows);
     let rows = &mut scratch.contacts;
@@ -621,8 +630,10 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
         }
     }
     let direct = balance(bodies, spins, states, contacts, rows.as_mut_slice(), &mut scratch.supports);
-    profile.solve(rows.len(), joint_rows.len(), iterations, direct);
-    if rows.is_empty() && joint_rows.is_empty() { return; }
+    if rows.is_empty() && joint_rows.is_empty() {
+        profile.solve(0, 0, 0, 0);
+        return;
+    }
     for row in rows.iter() {
         if row.balanced { continue; }
         apply(bodies, spins, contacts.get(row.index).expect("contact"), row, row.load,
@@ -631,24 +642,44 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
     }
     joint_solver::warm_start(bodies, spins, joint_rows.as_slice());
     let passes = if direct == rows.len() && joint_rows.is_empty() { 0 } else { iterations };
+    // @phase iterations
+    let mut executed = 0u32;
     for _ in 0..passes {
-        joint_solver::iterate(bodies, spins, joint_rows.as_mut_slice());
+        executed = executed.saturating_add(1);
+        let mut changed = joint_solver::iterate(bodies, spins, joint_rows.as_mut_slice());
         for row in rows.iter_mut() {
             if row.balanced { continue; }
             let c = contacts.get(row.index).expect("contact");
             let two = c.manifold.as_ref().expect("oriented contact").second.is_some();
+            let v = relative(bodies, spins, c, row.a, row.b);
+            // With no accumulated load and no closing deficit, projection
+            // gives zero normal, friction and rolling impulses exactly.
+            if row.load.0 == 0 && row.load.1 == 0 && row.tangent.load == 0 && row.roll == 0
+                && v.0 >= row.target.0 && (!two || v.1 >= row.target.1) {
+                continue;
+            }
             let t = &row.tangent;
             let vt = if t.k == 0 { 0 } else { slip(bodies, spins, c, t.axis, t.a, t.b) };
-            let v = relative(bodies, spins, c, row.a, row.b);
             let (next, jt, sliding) = project(row, c, v, vt, two);
             let delta = (next.0.saturating_sub(row.load.0), next.1.saturating_sub(row.load.1));
-            apply(bodies, spins, c, row, delta, jt.saturating_sub(row.tangent.load));
+            let friction = jt.saturating_sub(row.tangent.load);
+            if delta.0 != 0 || delta.1 != 0 || friction != 0 {
+                changed = true;
+                apply(bodies, spins, c, row, delta, friction);
+            }
             row.load = next;
             row.tangent.load = jt;
             row.tangent.sliding = sliding;
+            let roll = row.roll;
             resist(bodies, spins, c, row);
+            if row.roll != roll { changed = true; }
         }
+        // An unchanged complete pass is an exact fixed point. Checking
+        // impulses also catches changes too small to affect rounded speeds.
+        if !changed { break; }
     }
+    // @phase prepare
+    profile.solve(rows.len(), joint_rows.len(), executed, direct);
     joint_solver::store(joints, joint_rows.as_slice(), duration);
     for row in rows.iter() {
         let c = contacts.get_mut(row.index).expect("contact");

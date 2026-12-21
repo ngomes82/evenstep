@@ -38,8 +38,23 @@ def checks(launcher):
     for step in steps:
         assert step["substeps"] == step["flights"] == 4
         assert step["solves"] == 8 and step["joint_rows"] == 20
-        assert step["contact_rows"] == 0 and step["row_visits"] == 120
+        assert step["contact_rows"] == 0 and 20 <= step["row_visits"] <= 120, step
         assert step["memory"]["solver"] > 0 and step["memory"]["joints"] > 0
+    assert any(step["row_visits"] < 120 for step in steps)
+    # A motionless pin and two touching boxes have an exact fixed point
+    # on pass one. Each solve must still visit every non-direct row once.
+    for bodies, spec, key in (([box()], PIN, "joint_rows"),
+                              ([box(), box(2 * ONE)], (), "contact_rows")):
+        steps, _ = compare(launcher, "rigid", "--iterations", 16, 0, 3, len(bodies),
+                           *(value for body in bodies for value in body), *spec)
+        for step in steps:
+            assert step[key] > 0 and step["row_visits"] == step[key], step
+    # Exercise cached faces on both sides of a moving contact. A fresh
+    # rollback branch has empty pose storage and must get the same state.
+    compare(launcher, "rigid", 0, 7, 3, *box(), *box(2 * ONE), *box(4 * ONE),
+            "at", 2, "move", 0, -ONE, 0, "at", 3, "move", 0, 0, 0,
+            "at", 4, "filter", 1, 1, 1, 0, 1, "at", 5, "filter", 1, 1, 1, 0, 0,
+            "at", 6, "remove", 1)
     # The inactive path reports zero work while retaining reusable buffers.
     steps, _ = compare(launcher, "rigid", 0, 36, 1, *box())
     assert steps[-1]["active"] == steps[-1]["flights"] == steps[-1]["solves"] == 0

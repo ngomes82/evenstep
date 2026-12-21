@@ -560,15 +560,8 @@ impl Scratch {
     }
 }
 
-pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
-                                      duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
-                                      index: &mut Index<B>, colliders: &Colliders,
-                                      tracker: &mut Tracker, scratch: &mut Scratch, shapes: &mut [Rect]) -> i64 {
-    let best = &mut scratch.best;
-    best.time = duration;
-    best.events.clear();
-    let sensors = &mut scratch.sensors;
-    sensors.clear();
+pub(crate) fn publish<B: BroadPhase>(paths: &[Path], states: &[Control], duration: i64,
+                                     index: &mut Index<B>, colliders: &Colliders, shapes: &mut [Rect]) -> bool {
     // A solved stack can be stationary well before it goes to sleep.
     // Still refresh contacts at the accepted pose in the caller. As soon
     // as anything moves, include every stationary proxy as an obstacle.
@@ -583,7 +576,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         for (path, r) in paths.iter().zip(shapes.iter_mut()) {
             path.resample(0, r, colliders);
         }
-        return duration;
+        return false;
     }
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
@@ -594,6 +587,20 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         }
     }
     index.sync_pairs();
+    true
+}
+
+pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
+                                      duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
+                                      index: &mut Index<B>, colliders: &Colliders,
+                                      tracker: &mut Tracker, scratch: &mut Scratch, shapes: &mut [Rect],
+                                      moving: bool) -> i64 {
+    let best = &mut scratch.best;
+    best.time = duration;
+    best.events.clear();
+    let sensors = &mut scratch.sensors;
+    sensors.clear();
+    if !moving { return duration; }
     for (id, a) in paths.iter().enumerate() {
         let owner = colliders.owner(id);
         let state = states.get(owner).expect("owner");

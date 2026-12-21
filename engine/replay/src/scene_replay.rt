@@ -329,6 +329,7 @@ fn checkpoint<B: SnapshotBackend>(world: &IndexedWorld<B>, tick: u32,
     Some(())
 }
 
+// @timer io
 fn step<B: BroadPhase>(world: &mut IndexedWorld<B>, euler: bool) {
     if euler { world.step_with(&SemiImplicitEuler {}); }
     else { world.step(); }
@@ -336,6 +337,7 @@ fn step<B: BroadPhase>(world: &mut IndexedWorld<B>, euler: bool) {
 
 // Opt-in determinism diagnostic. Capture after commands, before integration,
 // so the restored rollout must also consume pending forces and edits.
+// @timer io
 fn expected_step<B: SnapshotBackend>(world: &IndexedWorld<B>, euler: bool,
                                      history: &mut Rollback<B>) -> Option<Vec<u8>> {
     let before = world.tick();
@@ -373,6 +375,7 @@ fn report_profile<B: BroadPhase>(world: &IndexedWorld<B>, tick: u32, elapsed: u1
     let m = world.memory_stats();
     println!("PM,{},{},{},{},{},{},{},{}", tick, m.body_bytes, m.joint_bytes, m.contact_bytes,
              m.flight_bytes, m.solver_bytes, m.ccd_bytes, m.other_bytes);
+    // @timer report
 }
 
 #[unconfined]

@@ -3,6 +3,7 @@
 set -euo pipefail
 tests="$(cd "$(dirname "$0")" && pwd)"
 python3 -B "$tests/test_replay.py"
+python3 -B /tools/profiler/test_profiler.py
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

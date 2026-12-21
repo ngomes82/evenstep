@@ -23,12 +23,13 @@ input{width:100%;accent-color:var(--mint);margin:3px 0 10px}
 table{width:100%;border-collapse:collapse;margin:12px 0}
 th,td{text-align:right;padding:7px 0 7px 10px;border-bottom:1px solid var(--edge);white-space:nowrap}
 td:first-child,th:first-child{text-align:left;padding-left:0}
-td:nth-child(2){width:42%}
+#rows td:nth-child(2){width:42%}
 i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:9px}
 .bar{height:8px;border-radius:2px;min-width:1px}
 footer{margin:16px 0;color:var(--soft);font:12px monospace;overflow-wrap:anywhere}
 @media(max-width:700px){main{padding:18px 10px}#metrics{grid-template-columns:1fr 1fr;gap:4px 10px}
-section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}td:nth-child(2),th:nth-child(2){display:none}th{font-size:11px}}
+section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}section:not(#hardware) td:nth-child(2),section:not(#hardware) th:nth-child(2){display:none}th{font-size:11px}}
+#hardware{overflow-x:auto}#counterInfo{overflow-wrap:anywhere}
 </style>
 <main>
 <header><div><b>EVENSTEP</b><h1>Phase profiler</h1><p id="meta"></p></div>
@@ -42,8 +43,15 @@ section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}td:nth-c
 </section>
 <section>
 <div class="line"><h2 id="title"></h2><small id="work"></small></div>
+<p id="transforms"></p>
+<p id="tree"></p>
 <table><thead><tr><th>Phase</th><th></th><th>Share</th><th>Mean</th><th>P95</th></tr></thead><tbody id="rows"></tbody></table>
 <p>Times include instrumentation. Bars show each phase’s share of total measured time. Select a tick to inspect the samples behind a spike.</p>
+</section>
+<section id="hardware" hidden>
+<h2>Hardware counters</h2>
+<p id="counterInfo"></p>
+<table><thead><tr><th>Event</th><th>Count</th><th>Time running</th></tr></thead><tbody id="events"></tbody></table>
 </section>
 <footer id="identity"></footer>
 </main>
@@ -51,8 +59,16 @@ section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}td:nth-c
 <script>
 "use strict";
 const $=id=>document.getElementById(id), {keys,runs}=JSON.parse($("data").textContent);
-const names=["Step setup","Motion & transforms","Swept bounds","CCD search","Contact proxies","Contact generation","Islands & materials","Solver setup & storage","Solver iterations","Position correction","Sleep","Other"];
-const colors=["#83a5c2","#68c1f4","#8a9bf6","#c397ff","#66c6b2","#69e3be","#a7cf81","#ffcb74","#ff9566","#ee859d","#97adbd","#667987"];
+const style={
+  setup:["Step setup","#83a5c2"], motion:["Motion & paths","#68c1f4"], sweeps:["Sweep geometry","#8a9bf6"],
+  sweep_index:["Swept proxy updates","#497dce"], sweep_pairs:["Swept pair maintenance","#aebefa"],
+  ccd:["CCD search","#c397ff"], transforms:["Quantized transforms","#ea94de"],
+  proxies:["Tight proxy updates","#66c6b2"], proxy_pairs:["Tight pair maintenance","#25a599"],
+  contacts:["Contact generation","#69e3be"], islands:["Islands & materials","#a7cf81"],
+  prepare:["Solver setup & storage","#ffcb74"], iterations:["Solver iterations","#ff9566"],
+  correction:["Position correction","#ee859d"], sleep:["Sleep","#97adbd"], other:["Other","#667987"]
+};
+const names=keys.map(k=>style[k][0]),colors=keys.map(k=>style[k][1]);
 const sum=a=>a.reduce((x,y)=>x+y,0), count=x=>x.toLocaleString("en-US");
 const time=v=>v>=1e6?(v/1e6).toFixed(2)+" ms":v>=1000?(v/1000).toFixed(2)+" µs":Math.round(v)+" ns";
 const p95=a=>a.slice().sort((a,b)=>a-b)[Math.ceil(a.length*.95)-1];
@@ -88,6 +104,9 @@ function inspect(t){
   $("scope").textContent=point?count(point.active)+" active · "+count(point.impacts)+" impacts · "+count(point.candidates)+" candidates":
     "Ticks 1–"+run.ticks+" · "+run.idle_ticks+" idle · Mean time across samples";
   $("work").textContent=count(point?point.visits:run.work.row_visits)+" row visits · "+count(point?point.reused:run.manifold_reuses)+" reused manifolds";
+  const data=point||run, tree=point||run.broad_phase;
+  $("transforms").textContent=count(data.transform_reuses)+" unchanged poses · "+count(data.transform_translations)+" translations · "+count(data.transform_builds)+" full transforms";
+  $("tree").textContent=count(tree.reinserts)+" reinsertions · "+count(tree.rotations)+" tree rotations · "+count(point?point.node_visits:tree.visits)+" index visits";
   $("rows").replaceChildren();
   for(const {i,mean_ns,share,p95_ns} of parts.sort((a,b)=>b.share-a.share)){
     if(!mean_ns)continue;
@@ -100,6 +119,16 @@ function inspect(t){
 }
 function choose(){
   run=runs[$("run").selectedIndex];
+  $("hardware").hidden=!run.hardware;
+  $("events").replaceChildren();
+  if(run.hardware){
+    $("counterInfo").textContent=run.hardware.unavailable||"One separate reference run, including launcher, scene loading and output. Counts cover all ticks.";
+    $("events").parentElement.hidden=!!run.hardware.unavailable;
+    for(const e of run.hardware.events||[]){
+      const row=$("events").insertRow();
+      for(const value of [e.event,e.count===null?e.status:count(e.count)+" "+e.unit,e.running_percent?e.running_percent+"%":"—"])row.insertCell().textContent=value;
+    }
+  }
   means=run.ticks_data.map(t=>keys.map((_,i)=>sum(t.phase_ns.map(row=>row[i]))/run.repeats));
   peak=means.reduce((m,row)=>Math.max(m,sum(row)),0);
   $("peak").textContent="Peak mean "+time(peak);

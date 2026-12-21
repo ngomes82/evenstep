@@ -5,14 +5,16 @@ from pathlib import Path
 import shutil
 import sys
 
-PHASES = ("setup", "motion", "sweeps", "ccd", "proxies", "contacts", "islands",
+PHASES = ("setup", "motion", "sweeps", "sweep_index", "sweep_pairs", "ccd",
+          "transforms", "proxies", "proxy_pairs", "contacts", "islands",
           "prepare", "iterations", "correction", "sleep")
+COUNTERS = ("manifold_reuses", "transform_reuses", "transform_translations", "transform_builds")
 
 DIRECTIVES = {
     "io": "#[unconfined]",
     "field": "pub clock: PhaseClock,",
     "init": "clock: PhaseClock::new(),",
-    "report": "p.clock.report(tick, p.manifold_reuses);",
+    "report": "p.clock.report(tick, " + ", ".join("p." + name for name in COUNTERS) + ");",
 }
 
 

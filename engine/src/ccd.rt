@@ -6,9 +6,9 @@ use crate::collision::{Aabb, Body};
 use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::material;
-use crate::obb::{self, Rect};
+use crate::obb::{self, Rect, Transform};
 use crate::polygon::Polygon;
-use crate::profile::bytes;
+use crate::profile::{bytes, Refresh, StepStats};
 use crate::terrain::Edge;
 use crate::rotation::{self, ONE, Spin, UNIT};
 
@@ -174,9 +174,25 @@ impl Path {
     pub(crate) fn resample(&self, t: i64, r: &mut Rect, colliders: &Colliders) {
         if self.edge.is_some() { return; }
         let p = self.pose(t);
+        self.place(p, r, colliders);
+    }
+
+    fn place(&self, p: Pose, r: &mut Rect, colliders: &Colliders) {
         let center = obb::local_center((p.0, p.1), p.2, self.offset);
         r.set(center, rotation::axis_at(p.2.saturating_add(self.local_angle)),
               self.w, self.h, self.round, self.geometry(colliders));
+    }
+
+    // Shared endpoint cache only. Interval search uses its own temporary
+    // shapes and cannot overwrite the last pose accepted by the world.
+    fn endpoint(&self, t: i64, r: &mut Rect, cache: &mut Transform,
+                colliders: &Colliders, stats: &mut StepStats) -> Bounds {
+        let pose = self.pose(t);
+        if !cache.reuse(r, pose, stats) {
+            self.place(pose, r, colliders);
+            *cache = Transform::new(pose, r);
+        }
+        cache.tight
     }
 
     // Equal endpoints alone are insufficient: gravity or torque can
@@ -189,23 +205,15 @@ impl Path {
     // Bound each corner's departure from its endpoint chord with the
     // same translation and rotation error bounds as the interval search.
     // pose() includes elapsed time on flights reused across impact splits.
-    fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect, published: Bounds) -> Bounds {
-        // After a refresh the index holds tight bounds for the public pose.
-        // A fractional carry or a previously split flight can start elsewhere.
-        let aligned = self.elapsed == 0 && self.start.0 % UNIT == 0
-            && self.start.1 % UNIT == 0 && self.start.2 % UNIT == 0;
-        if self.stationary() {
-            self.resample(0, r, colliders);
-            return if aligned { published } else { obb::bounds(r) };
-        }
-        let start = if aligned { published } else {
-            self.resample(0, r, colliders);
-            obb::bounds(r)
-        };
+    fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect, cache: &mut Transform,
+             stats: &mut StepStats) -> Bounds {
+        // A fractional carry or a previously split flight can start at a
+        // different pose than the last quantized contact refresh.
+        let start = self.endpoint(0, r, cache, colliders, stats);
+        if self.stationary() { return start; }
         // Leave the endpoint in the shared shape buffer. Only a shorter
         // accepted flight needs another transform before contact refresh.
-        self.resample(span, r, colliders);
-        let end = obb::bounds(r);
+        let end = self.endpoint(span, r, cache, colliders, stats);
         let bend = self.angular_bound(span).saturating_add(12);
         let x = bend.saturating_add(abs(self.deviation(self.curve.0, span)));
         let y = bend.saturating_add(abs(self.deviation(self.curve.1, span)));
@@ -226,6 +234,8 @@ impl Path {
 
     // The peak deviation of a quadratic from its chord is |c|*(dt/T)²/4.
     fn deviation(&self, coefficient: i128, span: i64) -> i128 {
+        if coefficient == 0 { return 0; }
+        if span == self.duration { return coefficient / 4; }
         let scaled = fraction(coefficient, span, self.duration);
         fraction(scaled, span, self.duration) / 4
     }
@@ -560,41 +570,38 @@ impl Scratch {
     }
 }
 
-pub(crate) fn publish<B: BroadPhase>(paths: &[Path], states: &[Control], duration: i64,
-                                     index: &mut Index<B>, colliders: &Colliders, shapes: &mut [Rect]) -> bool {
+pub(crate) fn sweep(paths: &[Path], duration: i64, bounds: &mut [Bounds], colliders: &Colliders,
+                    work: &mut Refresh, stats: &mut StepStats) -> bool {
     // A solved stack can be stationary well before it goes to sleep.
     // Still refresh contacts at the accepted pose in the caller. As soon
     // as anything moves, include every stationary proxy as an obstacle.
     let mut moving = false;
     for (id, path) in paths.iter().enumerate() {
-        if !path.stationary() && colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
+        if !path.stationary() && *work.live.get(id).expect("live slot") {
             moving = true;
             break;
         }
     }
-    if !moving {
-        for (path, r) in paths.iter().zip(shapes.iter_mut()) {
-            path.resample(0, r, colliders);
-        }
-        return false;
-    }
-    // Publish every remaining trajectory before querying any pair.
-    // Two moving bodies may meet outside both of their starting bounds.
+    // Stage every trajectory before mutating the tree. Tight endpoint
+    // bounds remain available for the following contact refresh.
     for (id, path) in paths.iter().enumerate() {
-        if colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
-            let area = path.swept(duration, colliders, shapes.get_mut(id).expect("shape"), index.body_bounds(id));
-            index.update(false, id, area);
+        if !*work.live.get(id).expect("live slot") { continue; }
+        let r = work.shapes.get_mut(id).expect("shape");
+        let cache = work.transforms.get_mut(id).expect("transform");
+        if moving {
+            *bounds.get_mut(id).expect("swept bounds") = path.swept(duration, colliders, r, cache, stats);
+        } else {
+            path.endpoint(0, r, cache, colliders, stats);
         }
     }
-    index.sync_pairs();
-    true
+    moving
 }
 
 pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &[Control],
                                       duration: i64, limits: &CcdLimits, stats: &mut CcdStats,
                                       index: &mut Index<B>, colliders: &Colliders,
-                                      tracker: &mut Tracker, scratch: &mut Scratch, shapes: &mut [Rect],
-                                      moving: bool) -> i64 {
+                                      tracker: &mut Tracker, scratch: &mut Scratch, work: &mut Refresh,
+                                      moving: bool, profile: &mut StepStats) -> i64 {
     let best = &mut scratch.best;
     best.time = duration;
     best.events.clear();
@@ -602,11 +609,11 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
     sensors.clear();
     if !moving { return duration; }
     for (id, a) in paths.iter().enumerate() {
-        let owner = colliders.owner(id);
+        if !*work.live.get(id).expect("live slot") { continue; }
+        let owner = *work.owners.get(id).expect("owner");
         let state = states.get(owner).expect("owner");
-        if !colliders.live(id) || !state.live { continue; }
-        let area = index.body_bounds(id);
-        if !state.sleeping && !state.frozen && !a.stationary() {
+        if !solids.is_empty() && !state.sleeping && !state.frozen && !a.stationary() {
+            let area = index.body_bounds(id);
             for b in index.pairs(id, true, solids.len()).iter() {
                 if let Some(edge) = colliders.edge(*b) {
                     if tracker.passes(id, *b) { continue; }
@@ -624,13 +631,14 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
             }
         }
         for peer in index.pairs(id, false, id).iter() {
-            let other = states.get(colliders.owner(*peer)).expect("peer");
+            let other_id = *work.owners.get(*peer).expect("peer");
+            let other = states.get(other_id).expect("peer");
             let b = paths.get(*peer).expect("peer path");
             if a.stationary() && b.stationary() { continue; }
             if !((state.sleeping || state.frozen) && (other.sleeping || other.frozen)) {
                 if !physical(colliders, sensors, id, false, *peer) { continue; }
                 if !state.dynamic() && !other.dynamic() { continue; }
-                search(a, b, (owner, colliders.owner(*peer)), best, limits, stats,
+                search(a, b, (owner, other_id), best, limits, stats,
                        colliders.sides(id, false, *peer), &mut scratch.pending, colliders);
             }
         }
@@ -646,8 +654,11 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         }
     }
     if best.time < duration {
-        for (path, r) in paths.iter().zip(shapes.iter_mut()) {
-            if !path.stationary() { path.resample(best.time, r, colliders); }
+        for (id, path) in paths.iter().enumerate() {
+            if !path.stationary() && *work.live.get(id).expect("live slot") {
+                path.endpoint(best.time, work.shapes.get_mut(id).expect("shape"),
+                              work.transforms.get_mut(id).expect("transform"), colliders, profile);
+            }
         }
     }
     best.time

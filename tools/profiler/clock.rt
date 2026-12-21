@@ -5,12 +5,12 @@ pub struct PhaseClock {
     origin: Option<std::time::Instant>,
     last: u128,
     current: usize,
-    totals: [u128; 11],
+    totals: [u128; 15],
 }
 
 impl PhaseClock {
     fn new() -> Self {
-        Self { origin: None, last: 0, current: 0, totals: [0u128; 11] }
+        Self { origin: None, last: 0, current: 0, totals: [0u128; 15] }
     }
 
     #[unconfined]
@@ -28,9 +28,11 @@ impl PhaseClock {
     }
 
     #[unconfined]
-    pub fn report(&self, tick: u32, reused: u64) {
-        let [setup, motion, sweeps, ccd, proxies, contacts, islands, prepare, iterations, correction, sleep] = self.totals;
-        println!("PT,{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, setup, motion, sweeps, ccd,
-                 proxies, contacts, islands, prepare, iterations, correction, sleep, reused);
+    pub fn report(&self, tick: u32, reused: u64, hits: u64, shifts: u64, builds: u64) {
+        let [setup, motion, sweeps, sweep_index, sweep_pairs, ccd, transforms, proxies, proxy_pairs,
+             contacts, islands, prepare, iterations, correction, sleep] = self.totals;
+        println!("PT,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, setup, motion,
+                 sweeps, sweep_index, sweep_pairs, ccd, transforms, proxies, proxy_pairs,
+                 contacts, islands, prepare, iterations, correction, sleep, reused, hits, shifts, builds);
     }
 }

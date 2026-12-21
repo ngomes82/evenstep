@@ -79,6 +79,15 @@ def checks(launcher):
                             *polygon(0, rectangle(), ONE // 8))
     assert result["capacity_growth_ticks_after_first"] == 0
     assert steps[-1]["memory"]["flights"] > 0
+    # Translating polygon vertices and an offset sensor share the same
+    # fractional body drift. Cross a turn boundary, then change geometry
+    # at an unchanged pose. Cold rollback branches rebuild from the COM.
+    compare(launcher, "rigid", "--substeps", 3, 0, 8, 1,
+            *box(vx=-137, vy=91, angle=411770),
+            "part", 0, 3 * ONE, -ONE, 102944, ONE, ONE // 4, 0,
+            *polygon(0, rectangle(), ONE // 8), "filter", 1, 1, 1, 0, 1,
+            "at", 3, "velocity", 0, 83, -97, 900,
+            "at", 6, "remove-sensor", 1)
     # Edits grow the workspace and change contact counts. Retired IDs stay holes.
     compare(launcher, "rigid", -10 * ONE, 8, 1, *box(y=ONE), -5 * ONE, -ONE, 5 * ONE, 0,
             "at", 2, "spawn", "circle", *box(3 * ONE, ONE), "at", 4, "remove", 0,

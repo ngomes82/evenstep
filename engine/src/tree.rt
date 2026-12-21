@@ -5,6 +5,9 @@ use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, expand, overlaps, 
 use crate::rotation::UNIT;
 
 const NONE: usize = usize::MAX;
+const LANES: usize = 32;
+
+fn body_margin() -> i128 { UNIT.saturating_mul(4096) }
 
 fn contains(a: Bounds, b: Bounds) -> bool {
     a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
@@ -13,6 +16,78 @@ fn contains(a: Bounds, b: Bounds) -> bool {
 // Half perimeter has the same ordering as perimeter in two dimensions.
 fn cost(b: Bounds) -> i128 {
     b.2.saturating_sub(b.0).saturating_add(b.3.saturating_sub(b.1))
+}
+
+fn too_large(old: i128, bounds: Bounds, margin: i128) -> bool {
+    old > cost(bounds).saturating_add(margin.saturating_mul(4)).saturating_mul(2)
+}
+
+// One KiB in collider order, independent of node pool order. Retain all
+// guard bits. Inverted intervals mean absent or outside the i64 range.
+#[derive(Drop)]
+pub(crate) struct ProxyBlock {
+    min_x: [i64; LANES],
+    max_x: [i64; LANES],
+    min_y: [i64; LANES],
+    max_y: [i64; LANES],
+}
+
+impl ProxyBlock {
+    fn empty() -> Self {
+        Self { min_x: [i64::MAX; LANES], max_x: [i64::MIN; LANES],
+               min_y: [i64::MAX; LANES], max_y: [i64::MIN; LANES] }
+    }
+
+    fn store(&mut self, lane: usize, bounds: Option<Bounds>) {
+        let mut x = (i64::MAX, i64::MIN);
+        let mut y = (i64::MAX, i64::MIN);
+        if let Some(b) = bounds {
+            // Prove each cast independently of the ordering of the endpoints.
+            if b.0 >= i64::MIN as i128 && b.0 <= i64::MAX as i128
+                && b.1 >= i64::MIN as i128 && b.1 <= i64::MAX as i128
+                && b.2 >= i64::MIN as i128 && b.2 <= i64::MAX as i128
+                && b.3 >= i64::MIN as i128 && b.3 <= i64::MAX as i128 {
+                x = (b.0 as i64, b.2 as i64);
+                y = (b.1 as i64, b.3 as i64);
+            }
+        }
+        *self.min_x.get_mut(lane).expect("X minimum") = x.0;
+        *self.max_x.get_mut(lane).expect("X maximum") = x.1;
+        *self.min_y.get_mut(lane).expect("Y minimum") = y.0;
+        *self.max_y.get_mut(lane).expect("Y maximum") = y.1;
+    }
+
+    fn x(&self, lane: usize) -> (i128, i128) {
+        (*self.min_x.get(lane).expect("X minimum") as i128,
+         *self.max_x.get(lane).expect("X maximum") as i128)
+    }
+
+    fn y(&self, lane: usize) -> (i128, i128) {
+        (*self.min_y.get(lane).expect("Y minimum") as i128,
+         *self.max_y.get(lane).expect("Y maximum") as i128)
+    }
+
+    // Pure read pass. Each block owns its output so future workers can
+    // classify ranges without touching the tree or shared counters.
+    fn changes(&self, base: usize, bounds: &[Bounds], live: &[bool],
+               ids: &mut [usize; LANES]) -> usize {
+        let mut count = 0usize;
+        for lane in 0..LANES {
+            let id = base.saturating_add(lane);
+            if id >= bounds.len() { break; }
+            if !*live.get(id).expect("proxy mask") { continue; }
+            let b = bounds.get(id).expect("staged bounds");
+            let x = self.x(lane);
+            if x.0 <= b.0 && x.1 >= b.2 {
+                let y = self.y(lane);
+                if y.0 <= b.1 && y.1 >= b.3
+                    && !too_large(cost((x.0, y.0, x.1, y.1)), *b, body_margin()) { continue; }
+            }
+            *ids.get_mut(count).expect("changed lane") = id;
+            count = count.saturating_add(1);
+        }
+        count
+    }
 }
 
 // The swept envelope checks X and Y. For a diagonal cast, also project
@@ -50,6 +125,7 @@ pub(crate) struct Tree {
     pub(crate) nodes: Vec<Node>,
     pub(crate) free: Vec<usize>,
     pub(crate) leaves: Vec<usize>,
+    pub(crate) packed: Vec<ProxyBlock>,
     pub(crate) stack: Vec<usize>,
     // Deduplicate edits until all tight or swept bounds are published.
     pub(crate) changed: Vec<bool>,
@@ -58,7 +134,7 @@ pub(crate) struct Tree {
 
 impl Tree {
     fn new() -> Self {
-        Self { root: NONE, nodes: Vec::new(), free: Vec::new(),
+        Self { root: NONE, nodes: Vec::new(), free: Vec::new(), packed: Vec::new(),
                leaves: Vec::new(), stack: Vec::new(), changed: Vec::new(), moved: Vec::new() }
     }
 
@@ -88,8 +164,58 @@ impl Tree {
         Some(self.node(slot).bounds)
     }
 
+    // Cold after a fork or decode. Only read validated, live leaves.
+    fn pack(&mut self, slots: usize) {
+        while self.packed.len().saturating_mul(LANES) < slots {
+            let base = self.packed.len().saturating_mul(LANES);
+            let mut block = ProxyBlock::empty();
+            for lane in 0..LANES {
+                let id = base.saturating_add(lane);
+                if id >= self.leaves.len() { break; }
+                block.store(lane, self.proxy(id));
+            }
+            self.packed.push(block);
+        }
+    }
+
+    fn cache(&mut self, id: usize, bounds: Option<Bounds>) {
+        if let Some(block) = self.packed.get_mut(id / LANES) {
+            block.store(id % LANES, bounds);
+        }
+    }
+
+    fn publish(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
+        self.pack(bounds.len());
+        let mut changed = [0usize; LANES];
+        for i in 0..self.packed.len() {
+            let block = self.packed.get(i).expect("proxy block");
+            let count = block.changes(i.saturating_mul(LANES), bounds, live, &mut changed);
+            // Rotations only affect internal nodes. The remaining leaf
+            // bounds stay valid while we commit in ascending slot order.
+            for id in changed.iter().take(count) {
+                self.update(*id, *bounds.get(*id).expect("staged proxy"), body_margin(), stats);
+            }
+        }
+    }
+
     fn node(&self, index: usize) -> &Node {
         self.nodes.get(index).expect("active tree node")
+    }
+
+    fn horizontal(&self, id: usize, bounds: Bounds) -> bool {
+        if let Some(block) = self.packed.get(id / LANES) {
+            let (left, right) = block.x(id % LANES);
+            return left > right || (left <= bounds.2 && bounds.0 <= right);
+        }
+        true
+    }
+
+    fn vertical(&self, id: usize, bounds: Bounds) -> bool {
+        if let Some(block) = self.packed.get(id / LANES) {
+            let (bottom, top) = block.y(id % LANES);
+            if bottom <= top { return bottom <= bounds.3 && bounds.1 <= top; }
+        }
+        overlaps(bounds, self.proxy(id).expect("live neighbor"))
     }
 
     fn edit(&mut self, index: usize) -> &mut Node {
@@ -284,8 +410,10 @@ impl Tree {
         while self.leaves.len() <= id { self.leaves.push(NONE); }
         let leaf = *self.leaves.get(id).expect("proxy slot");
         if leaf == NONE {
-            let index = self.allocate(Node::leaf(expand(bounds, margin, margin), id));
+            let fat = expand(bounds, margin, margin);
+            let index = self.allocate(Node::leaf(fat, id));
             *self.leaves.get_mut(id).expect("proxy slot") = index;
+            self.cache(id, Some(fat));
             self.attach(index, stats);
             self.mark(id);
             return;
@@ -293,10 +421,11 @@ impl Tree {
         let old = self.node(leaf).bounds;
         // Retain a useful fat proxy, but shrink a long obsolete sweep
         // once the object slows down or teleports to a smaller region.
-        if contains(old, bounds)
-            && cost(old) <= cost(bounds).saturating_add(margin.saturating_mul(4)).saturating_mul(2) { return; }
+        if contains(old, bounds) && !too_large(cost(old), bounds, margin) { return; }
         self.detach(leaf, stats);
-        self.edit(leaf).bounds = expand(bounds, margin, margin);
+        let fat = expand(bounds, margin, margin);
+        self.edit(leaf).bounds = fat;
+        self.cache(id, Some(fat));
         self.attach(leaf, stats);
         self.mark(id);
         stats.reinserts = stats.reinserts.saturating_add(1);
@@ -307,6 +436,7 @@ impl Tree {
             let leaf = *slot;
             if leaf != NONE {
                 *slot = NONE;
+                self.cache(id, None);
                 self.detach(leaf, stats);
                 self.release(leaf);
                 self.mark(id);
@@ -350,7 +480,8 @@ impl Tree {
 
 // A pair can enter and leave contact without either padded leaf changing.
 // The higher collider ID owns the pair. Each list uses its 65th entry
-// as an overflow marker and falls back to a direct tree search.
+// as an overflow marker and falls back to a direct tree search. This
+// limit also matches the u64 horizontal survivor mask in pairs().
 const CACHE_LIMIT: usize = 64;
 
 #[derive(Drop)]
@@ -453,12 +584,20 @@ impl DynamicTree {
 }
 
 impl BroadPhase for DynamicTree {
+    fn proxy_cache_bytes(&self) -> usize {
+        crate::profile::bytes(&self.bodies.packed).saturating_add(crate::profile::bytes(&self.walls.packed))
+    }
+
     fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats) {
         if wall {
             self.walls.update(id, bounds, 0, stats);
         } else {
-            self.bodies.update(id, bounds, UNIT.saturating_mul(4096), stats);
+            self.bodies.update(id, bounds, body_margin(), stats);
         }
+    }
+
+    fn update_bodies(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
+        self.bodies.publish(bounds, live, stats);
     }
 
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats) {
@@ -466,6 +605,10 @@ impl BroadPhase for DynamicTree {
     }
 
     fn sync_pairs(&mut self, stats: &mut BroadPhaseStats) {
+        let bodies = self.bodies.leaves.len();
+        let walls = self.walls.leaves.len();
+        self.bodies.pack(bodies);
+        self.walls.pack(walls);
         // Newly allocated slots and decoded trees both start without rows.
         while self.neighbors.len() < self.bodies.leaves.len() {
             let id = self.neighbors.len();
@@ -516,11 +659,26 @@ impl BroadPhase for DynamicTree {
             tree.query(bounds, (0, 0), end, out, stats);
             return;
         }
-        // Preserve the original tight-owner versus padded-peer test.
-        for peer in ids.iter() {
-            if *peer < end && overlaps(bounds, tree.proxy(*peer).expect("live neighbor")) {
-                out.push(*peer);
+        // Tiny lists are cheaper in one pass. For a full cached row, one
+        // bit per peer preserves order and avoids loading rejected Y data.
+        if ids.len() <= 4 {
+            for peer in ids.iter() {
+                if *peer < end && tree.horizontal(*peer, bounds) && tree.vertical(*peer, bounds) {
+                    out.push(*peer);
+                }
             }
+            return;
+        }
+        let mut mask = 0u64;
+        let mut bit = 1u64;
+        for peer in ids.iter() {
+            if *peer < end && tree.horizontal(*peer, bounds) { mask = mask | bit; }
+            bit = bit.wrapping_mul(2);
+        }
+        for peer in ids.iter() {
+            if mask == 0 { break; }
+            if mask & 1 != 0 && tree.vertical(*peer, bounds) { out.push(*peer); }
+            mask = mask / 2;
         }
     }
 

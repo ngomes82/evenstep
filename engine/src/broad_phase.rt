@@ -56,12 +56,21 @@ impl BroadPhaseStats {
 /// overlap, including edge contact. The caller queries in collider ID order.
 pub trait BroadPhase: Drop {
     fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats);
+    /// Commit one complete batch in stable collider slot order. Retired
+    /// slots keep their indices and are excluded by the live mask.
+    fn update_bodies(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
+        for (id, area) in bounds.iter().enumerate() {
+            if *live.get(id).expect("proxy mask") { self.update(false, id, *area, stats); }
+        }
+    }
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats);
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
              stats: &mut BroadPhaseStats);
     /// Finish publishing a set of proxies before enumerating simulation
     /// pairs. Derived caches must be reproducible from the live proxies.
     fn sync_pairs(&mut self, _stats: &mut BroadPhaseStats) {}
+    /// Retained storage for derived leaf bounds, if the backend keeps any.
+    fn proxy_cache_bytes(&self) -> usize { 0 }
     /// Optional acceleration for a published body against walls or lower
     /// collider IDs. Arbitrary spatial queries and validation use query.
     fn pairs(&mut self, _id: usize, wall: bool, bounds: Bounds, end: usize,
@@ -206,6 +215,10 @@ impl<B: BroadPhase> Index<B> {
 
     pub(crate) fn body_bounds(&self, id: usize) -> Bounds {
         *self.bounds.get(id).expect("live body bounds")
+    }
+
+    pub(crate) fn publish(&mut self, live: &[bool]) {
+        self.backend.update_bodies(self.bounds.as_slice(), live, &mut self.stats);
     }
 
     pub(crate) fn remove(&mut self, wall: bool, id: usize) {

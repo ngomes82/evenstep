@@ -63,6 +63,39 @@ def cached_pairs(launcher):
     assert trace[1]["broad"]["visits"] > 0 and trace[3]["broad"]["visits"] == 0, trace[3]
 
 
+def axis_blocks(launcher):
+    # All 64 lower IDs have padded bounds overlapping the sensor's fat
+    # leaf. Only four reach its tight bounds. Exercise both rejection
+    # axes, bit 63, the 31/32 boundary and a one-slot final block.
+    touching = (0, 31, 32, 63)
+    bodies = []
+    for i in range(64):
+        edge = ONE + 128 + (0 if i in touching else 6000)
+        along = (i % 16) * 7000 - 52500
+        x, y = ((edge, along), (-edge, along), (along, edge), (along, -edge))[i // 16]
+        bodies.append(box(x, y, w=128, h=128))
+    bodies.append(box())
+    frames = replay(launcher, 3, bodies, (2, "remove", 31), (2, "remove", 32),
+                    colliders=[("filter", 64, 1, 1, 0, 1)], report=True, stats=True)
+    for tick in (1, 2, 3):
+        expected = touching if tick == 1 else (0, 63)
+        frame = frames[tick]
+        assert frame["S"] == [(64, i, 0) for i in expected], frame
+        # Two tight refreshes and no sweep for a stationary scene.
+        assert frame["broad"]["candidates"] == 2 * len(expected), frame["broad"]
+        assert frame["broad"]["queries"] == 0, frame["broad"]
+
+    # The angular envelope exceeds i64 even though both endpoint AABBs
+    # fit. The higher ID must still find the wide leaf during CCD, then
+    # find the compact leaf again after its obsolete sweep is shrunk.
+    rotor = box(w=2_000_000_000, h=2_000_000_000, omega=60 * TURN)
+    frame = replay(launcher, 1, [rotor, box()], stats=True, report=True,
+                   colliders=[("filter", 1, 1, 1, 0, 1)])[1]
+    assert frame["S"] == [(1, 0, 0)] and not frame["limited"], frame
+    assert frame["broad"]["candidates"] == 3, frame["broad"]
+    assert frame["broad"]["reinserts"] == 2, frame["broad"]
+
+
 def edits(launcher):
     # Identical touching walls deliberately generate a long unordered list
     # of hits, with overlapping IDs in the dynamic and static namespaces.
@@ -184,6 +217,7 @@ def stress(launcher):
 if __name__ == "__main__":
     sparse(sys.argv[1])
     cached_pairs(sys.argv[1])
+    axis_blocks(sys.argv[1])
     moving_grid(sys.argv[1])
     edits(sys.argv[1])
     sleeper(sys.argv[1])

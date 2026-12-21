@@ -50,6 +50,11 @@ generation and solver work. Open the resulting HTML file in
 docker compose run --rm -T rattle bash /tools/profiler/run.sh
 ```
 
+The engine reuses exact collider transforms and translates cached vertices
+and tight bounds on fixed-angle motion. The dynamic tree groups 32 padded
+proxies per block and can reject horizontal misses before loading vertical
+bounds. The phase report separates geometry, tree updates and pair maintenance.
+
 Rigid contacts reuse their geometry when both collider poses match
 exactly. The solver stops iterating when a complete pass changes no
 impulses. The iteration setting remains an upper bound.
@@ -1251,6 +1256,9 @@ raw Q16.16 units with 30 extra fractional bits. The engine handles ordering
 and exact shape tests. The optional `cast` method can prune candidates
 along a path. Its default implementation queries the swept bounds.
 Backends may implement `sync_pairs` and `pairs` to reuse potential pairs.
+The optional `update_bodies` hook receives a complete batch of bounds
+and a live-slot mask. Its default calls `update` in ascending live ID order.
+Backends can report derived bounds storage with `proxy_cache_bytes`.
 The engine calls `sync_pairs` after publishing all proxies for a pass.
 By default `pairs` delegates to `query`. Scene validation and spatial
 queries work independently of the pair cache.

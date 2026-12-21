@@ -516,7 +516,7 @@ record!(Tree {
     nodes: Vec<Node>,
     free: Vec<usize>,
     leaves: Vec<usize>,
-} stack, changed, moved);
+} stack, changed, moved, packed);
 
 // The pair cache is copied on in-memory forks but absent from EVSN.
 record!(Neighbors {

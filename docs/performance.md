@@ -123,15 +123,28 @@ element size on the current target, including unused slots.
 | Bodies | Body, control, spin and per-body friction arrays |
 | Joints | Joint slots including the five inline impulse values |
 | Contacts | Both generations of contacts, previous collider poses, overlap pairs and one-way crossing state |
-| Flights | Predictions, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, their vertices and seams, and AABB paths |
+| Flights | Predictions, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, vertices, seams, exact pose and tight bounds cache, owner and live slot arrays, and AABB paths |
 | Solver | Contact blocks, support graph, scalar joint rows, watched loads, AABB rows and index lists |
 | CCD | Interval stack, physical and sensor hits, sensor candidates, frozen-island flags and budgets |
-| Other | Previous positions, activation flags, quiet timers, gravity loads and AABB normals |
+| Other | Previous positions, activation flags, quiet timers, gravity loads, AABB normals and packed proxy blocks |
 
-This is a partial view of retained storage. It excludes the index and its
+This is a partial view of retained storage. It excludes tree nodes, the
 pair cache, source collider geometry, solids, event queues, stack space,
 allocator metadata and short-lived geometry such as individual pair search
 endpoints. It cannot establish total heap use or a count of allocator calls.
+
+The default tree mirrors fat leaf bounds in 32-slot blocks with separate
+minimum and maximum arrays per axis. Each block contains 1 KiB of coordinates.
+Bounds that fit in signed 64 bits retain every fixed-point guard bit. Large
+bounds use the original 128-bit leaf. Cached lists of 5 to 64 peers use a
+horizontal mask before testing vertical intervals. Block classification
+is read-only and tree edits commit in collider ID order. Processing remains
+single-threaded. These derived blocks stay with the index across
+`release_scratch()` and are rebuilt on demand after a fork or restore.
+
+When comparing with baseline v4, allow for the new transform and block
+storage in the capacity totals. See the [phase profiler](../tools/profiler/README.md)
+for per-tick cache use, reinsertions and optional Linux hardware counters.
 
 When the exact collider centers and orientations match, the engine can
 reuse the previous contact manifold. Filters, one-way checks and sensor

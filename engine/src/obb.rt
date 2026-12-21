@@ -496,7 +496,13 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
                 return false;
             }
         }
-        index.update(false, id, area);
+        let c = colliders.get(id).expect("collider");
+        let v = bodies.get(c.owner).expect("owner").velocity;
+        let spin = spins.get(c.owner).expect("spin");
+        let reach = r.w.saturating_add(r.h).saturating_add(magnitude(wide(c.offset.0)))
+            .saturating_add(magnitude(wide(c.offset.1)));
+        let turn = reach.saturating_mul(magnitude(spin.omega as i128)) / ONE / 60;
+        index.seed(id, area, (wide(v.0 / 60), wide(v.1 / 60), turn));
     }
     true
 }

@@ -4,7 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from collect import ROOT, arguments, parse_events, phase_rows, write_html
+from collect import (ROOT, L1_EVENTS, L2_PAIRS, arguments, cache_rates, compare_caches,
+                     l2_pair, parse_events, phase_rows, write_html)
 from instrument import COUNTERS, PHASES, instrument
 
 
@@ -38,9 +39,9 @@ class ProfilerTests(unittest.TestCase):
         self.assertEqual(arguments("scene 0 1 0".split()), "scene --profile --hashes 0 1 0".split())
 
     def test_coverage(self):
-        row = "PT,1," + "2," * len(PHASES) + "4,5,6,7"
+        row = "PT,1," + "2," * len(PHASES) + "4,5,6,7,8,9"
         steps = [{"step_ns": 2 * len(PHASES) + 3}]
-        counts = dict(zip(COUNTERS, (4, 5, 6, 7), strict=True))
+        counts = dict(zip(COUNTERS, (4, 5, 6, 7, 8, 9), strict=True))
         self.assertEqual(phase_rows([row], steps), [([2] * len(PHASES) + [3], counts)])
         for bad in ([], [row, row], [row.replace("PT,1,", "PT,2,")], [row + ",0"], [row[:-1] + "-1"]):
             with self.assertRaises(ValueError):
@@ -54,6 +55,36 @@ class ProfilerTests(unittest.TestCase):
         self.assertEqual([e["count"] for e in events], [14567, None])
         self.assertEqual(events[0]["running_percent"], "98.1")
         self.assertEqual(events[1]["status"], "<not supported>")
+
+    def test_cache_events(self):
+        pair = L2_PAIRS[0]
+        self.assertIsNone(l2_pair("cache-misses cache-references " + pair[0]))
+        self.assertEqual(l2_pair(" ".join(pair).upper()), pair)
+        events = parse_events([f"200;;cpu_core/{pair[0]}/;30;100;",
+                               f"17;;cpu_atom/{pair[1]}/;30;100;"])
+        self.assertEqual(cache_rates(events, "L2", pair), [])
+        self.assertEqual(cache_rates(events, "L2", [e["event"] for e in events]), [])
+        events += parse_events([f"10;;cpu_core/{pair[1]}/;30;100;"])
+        rate, = cache_rates(events, "L2", pair)
+        self.assertEqual(rate["miss_rate"], .05)
+        for loads, misses in (("0", "0"), ("100", "<not counted>"), ("8", "9")):
+            rows = parse_events([f"{loads};;L1-dcache-loads;1;100;",
+                                 f"{misses};;L1-dcache-load-misses;1;100;"])
+            self.assertEqual(cache_rates(rows, "L1D", L1_EVENTS), [])
+
+    def test_cache_comparison(self):
+        def sample(misses, final):
+            rows = parse_events(["100;;L1-dcache-loads;1;100;", f"{misses};;L1-dcache-load-misses;1;100;"])
+            return {"scene": "cluster", "backend": "tree", "ticks": 12, "final_hash": final,
+                    "hardware": {"scope": "whole_process", "events": rows, "l2_events": None,
+                                 "cache_rates": cache_rates(rows, "L1D", L1_EVENTS)}}
+
+        now = sample(8, "1")
+        compare_caches(now, [sample(11, "1")])
+        self.assertAlmostEqual(now["hardware"]["cache_rates"][0]["change_pp"], -3)
+        now = sample(8, "2")
+        compare_caches(now, [sample(11, "1")])
+        self.assertNotIn("change_pp", now["hardware"]["cache_rates"][0])
 
     def test_safe_report(self):
         with TemporaryDirectory() as tmp:

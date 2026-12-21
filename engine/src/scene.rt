@@ -175,6 +175,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
     }
 
     fn refresh(&mut self) {
+        // Edits can change mass, body type or inertia without moving a face.
+        self.work.solver.invalidate();
         let work = &mut self.work.refresh;
         if !self.colliders.rigid {
             contacts::refresh(self.bodies.as_slice(), self.solids.as_slice(), self.states.as_mut_slice(),
@@ -383,6 +385,7 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn set_locks(&mut self, id: usize, locks: MotionLocks) -> Option<()> {
         self.spin(id)?;
         self.invalidate(id)?;
+        self.work.solver.invalidate();
         let s = self.spins.get_mut(id)?;
         s.locks = locks;
         s.enforce(self.bodies.get_mut(id)?);

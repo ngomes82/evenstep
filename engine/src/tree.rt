@@ -1,13 +1,34 @@
 //! Persistent binary AABB trees. Nodes use pool indices, while leaves keep
 //! stable world IDs. A rotation or recycled slot never changes a pair key.
 
-use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, expand, overlaps, swept_bounds, union};
+use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Drift, SweepMotion, expand, high, low, overlaps, swept_bounds, union};
 use crate::rotation::UNIT;
 
 const NONE: usize = usize::MAX;
 const LANES: usize = 32;
 
 fn body_margin() -> i128 { UNIT.saturating_mul(4096) }
+
+// Stagger lookahead by stable slot so similar movers do not all expire
+// together. Bound each extension by shape size and a quarter world unit.
+// An oversized sweep still shrinks under the normal retention rule.
+fn padding(width: i128, delta: i128, spin: i128, horizon: i128) -> (i128, i128) {
+    let cap = low(UNIT.saturating_mul(16384), high(0, width / 4));
+    let turn = high(0, spin).saturating_mul(horizon);
+    let shift = delta.saturating_mul(horizon);
+    (low(cap, turn.saturating_sub(low(0, shift))),
+     low(cap, turn.saturating_add(high(0, shift))))
+}
+
+fn predict(b: Bounds, margin: i128, drift: Drift, id: usize) -> Bounds {
+    let fat = expand(b, margin, margin);
+    if drift.0 == 0 && drift.1 == 0 && drift.2 == 0 { return fat; }
+    let horizon = 3i128.saturating_add((id % 5) as i128);
+    let x = padding(b.2.saturating_sub(b.0), drift.0, drift.2, horizon);
+    let y = padding(b.3.saturating_sub(b.1), drift.1, drift.2, horizon);
+    (fat.0.saturating_sub(x.0), fat.1.saturating_sub(y.0),
+     fat.2.saturating_add(x.1), fat.3.saturating_add(y.1))
+}
 
 fn contains(a: Bounds, b: Bounds) -> bool {
     a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
@@ -184,7 +205,8 @@ impl Tree {
         }
     }
 
-    fn publish(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
+    fn publish(&mut self, bounds: &[Bounds], live: &[bool], motion: Option<&SweepMotion<'_>>,
+               stats: &mut BroadPhaseStats) {
         self.pack(bounds.len());
         let mut changed = [0usize; LANES];
         for i in 0..self.packed.len() {
@@ -193,7 +215,8 @@ impl Tree {
             // Rotations only affect internal nodes. The remaining leaf
             // bounds stay valid while we commit in ascending slot order.
             for id in changed.iter().take(count) {
-                self.update(*id, *bounds.get(*id).expect("staged proxy"), body_margin(), stats);
+                let drift = if let Some(hints) = motion { hints.drift(*id) } else { (0, 0, 0) };
+                self.update(*id, *bounds.get(*id).expect("staged proxy"), body_margin(), drift, stats);
             }
         }
     }
@@ -406,11 +429,11 @@ impl Tree {
         self.repair(grand, stats);
     }
 
-    fn update(&mut self, id: usize, bounds: Bounds, margin: i128, stats: &mut BroadPhaseStats) {
+    fn update(&mut self, id: usize, bounds: Bounds, margin: i128, drift: Drift, stats: &mut BroadPhaseStats) {
         while self.leaves.len() <= id { self.leaves.push(NONE); }
         let leaf = *self.leaves.get(id).expect("proxy slot");
         if leaf == NONE {
-            let fat = expand(bounds, margin, margin);
+            let fat = predict(bounds, margin, drift, id);
             let index = self.allocate(Node::leaf(fat, id));
             *self.leaves.get_mut(id).expect("proxy slot") = index;
             self.cache(id, Some(fat));
@@ -423,7 +446,7 @@ impl Tree {
         // once the object slows down or teleports to a smaller region.
         if contains(old, bounds) && !too_large(cost(old), bounds, margin) { return; }
         self.detach(leaf, stats);
-        let fat = expand(bounds, margin, margin);
+        let fat = predict(bounds, margin, drift, id);
         self.edit(leaf).bounds = fat;
         self.cache(id, Some(fat));
         self.attach(leaf, stats);
@@ -566,7 +589,7 @@ fn discover(bodies: &mut Tree, walls: &mut Tree, rows: &mut [Neighbors],
 }
 
 /// Default backend. Static geometry has exact proxies. Moving shapes get
-/// padding of 1/16 world unit on each side to absorb small movements.
+/// a base 1/16 unit margin plus bounded directional and angular padding.
 #[derive(Drop)]
 pub struct DynamicTree {
     pub(crate) bodies: Tree,
@@ -590,14 +613,23 @@ impl BroadPhase for DynamicTree {
 
     fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats) {
         if wall {
-            self.walls.update(id, bounds, 0, stats);
+            self.walls.update(id, bounds, 0, (0, 0, 0), stats);
         } else {
-            self.bodies.update(id, bounds, body_margin(), stats);
+            self.bodies.update(id, bounds, body_margin(), (0, 0, 0), stats);
         }
     }
 
     fn update_bodies(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
-        self.bodies.publish(bounds, live, stats);
+        self.bodies.publish(bounds, live, None, stats);
+    }
+
+    fn seed_body(&mut self, id: usize, bounds: Bounds, drift: Drift, stats: &mut BroadPhaseStats) {
+        self.bodies.update(id, bounds, body_margin(), drift, stats);
+    }
+
+    fn update_sweeps(&mut self, bounds: &[Bounds], live: &[bool], motion: &SweepMotion<'_>,
+                     stats: &mut BroadPhaseStats) {
+        self.bodies.publish(bounds, live, Some(motion), stats);
     }
 
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats) {

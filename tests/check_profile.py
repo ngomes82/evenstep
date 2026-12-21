@@ -7,9 +7,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from bench_rigid import dense_grid
 from check_joints import DISK, PIN
 from check_polygons import polygon, rectangle
-from check_rotation import ONE, box
+from check_rotation import ONE, box, replay
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from step_profile import read_profile, summary  # noqa: E402
@@ -31,6 +32,25 @@ def compare(launcher, mode, *args):
 
 
 def checks(launcher):
+    # Two block boundaries, a partial tail, retired lanes and a new slot.
+    # A decoded world has no cached predictions or solver matrices.
+    bodies = [box(i * 4 * ONE, vx=61 * (i - 32), vy=29 - i) for i in range(65)]
+    for method in ("euler", "rk4"):
+        compare(launcher, "rigid", "--substeps", 3, method, -7291, 5, len(bodies),
+                *(v for b in bodies for v in b), "at", 2, "remove", 31,
+                "at", 2, "lock", 32, 5, "at", 3, "remove", 63,
+                "at", 4, "spawn", "box", *box(-4 * ONE, vx=-137))
+    # Change effective mass and friction on unchanged contact geometry.
+    compare(launcher, "rigid", -60 * ONE, 8, 1, *box(y=ONE), -4 * ONE, -ONE, 4 * ONE, 0,
+            "at", 2, "lock", 0, 4, "at", 3, "friction", 0, ONE, ONE // 2,
+            "at", 3, "solid-friction", 0, ONE, ONE // 2, "at", 4, "impulse", 0, ONE, 0,
+            "at", 5, "lock", 0, 0)
+    # replay also compares the tree and exhaustive physical traces.
+    movers, settings = dense_grid(4)
+    frames = replay(launcher, 6, movers, stats=True, **settings)
+    assert sum(f["stats"]["impacts"] for f in frames.values()) >= len(movers)
+    assert all(not f["limited"] for f in frames.values())
+
     # Two pin rows in both passes, plus one motor row on the prediction.
     steps, result = compare(launcher, "rigid-final", "--substeps", 4, "--iterations", 6,
                             0, 12, 1, *box(), *DISK, *PIN, "motor", 0, ONE, 10 * ONE)
@@ -113,6 +133,7 @@ def report_files(launcher):
         rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
         assert [r["backend"] for r in rows] == ["tree", "exhaustive"], rows
         for row in rows:
+            assert row["final_hash"].isdigit(), row
             assert row["first_all_asleep"] == 30 and row["idle_ticks"] == 210, row
             assert row["work"]["flights"] == 30 and not any(row["totals"].values()), row
 

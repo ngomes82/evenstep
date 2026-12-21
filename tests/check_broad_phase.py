@@ -27,8 +27,8 @@ def sparse(launcher):
 
 
 def cached_pairs(launcher):
-    # Neither tight AABB initially reaches the opposite fat leaf. Both
-    # bodies can still touch and separate without any proxy reinsertion.
+    # These bodies touch and separate inside the original pair of
+    # predicted leaves without any proxy reinsertion.
     speed = 1500 * 60
     bodies = [box(vx=speed), box(2 * ONE + 6000, vx=-speed)]
     trace = replay(launcher, 3, bodies, (3, "velocity", 0, -speed, 0, 0),
@@ -188,6 +188,16 @@ def grid(count, mixed=False):
 
 
 def moving_grid(launcher):
+    # Identical speeds would exhaust a fixed margin on the same tick.
+    # Check both axes, a partial block and the first wave of reinsertions.
+    speed = 60 * (ONE // 32)
+    for vx, vy in ((speed, 0), (0, -speed)):
+        movers = [box(i * 4 * ONE, vx=vx, vy=vy) for i in range(40)]
+        frames = replay(launcher, 10, movers, stats=True)
+        changes = [frames[t]["broad"]["reinserts"] for t in range(1, 11)]
+        assert not any(changes[:4]) and 0 < max(changes) < len(movers), changes
+        assert sum(changes) == len(movers), changes
+
     # Every proxy moves, but only those leaving their padded bounds
     # require a search. No grid neighbors are close enough to touch.
     count, ticks = 256, 10
@@ -198,7 +208,7 @@ def moving_grid(launcher):
         assert q["queries"] == q["reinserts"] and q["candidates"] == 0, q
         assert not frame["P"] and not frame["limited"], frame
         updates += q["queries"]
-    # Some boxes outgrow their padding more than once over ten ticks.
+    # A thin rotating box can still outgrow its capped padding.
     assert 0 < updates < count * ticks, updates
 
 

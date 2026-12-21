@@ -34,7 +34,7 @@ pub mod world;
 pub use collision::{Aabb, Body};
 pub use body_motion::BodyMotion;
 pub use collider::{Collider, Colliders, CollisionFilter, ContactEvent, ContactPair};
-pub use broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Exhaustive};
+pub use broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Drift, Exhaustive, SweepMotion};
 pub use scene::IndexedWorld;
 pub use profile::{MemoryStats, StepStats};
 pub use snapshot::{Rollback, SnapshotBackend, SNAPSHOT_VERSION};

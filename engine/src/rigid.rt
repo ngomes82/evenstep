@@ -15,6 +15,78 @@ use crate::rigid_solver;
 use crate::rotation::Spin;
 use crate::body_motion;
 
+// Each block has independent inputs, outputs and a local active lane list.
+// Storage persists across ticks. Original slopes survive remote CCD splits.
+const LANES: usize = 32;
+
+#[derive(Drop)]
+struct AxisBlock {
+    origin: [i32; LANES],
+    speed: [i32; LANES],
+    accel: [i32; LANES],
+    drift: [i32; LANES],
+    end: [i32; LANES],
+}
+
+impl AxisBlock {
+    fn new() -> Self {
+        Self { origin: [0; LANES], speed: [0; LANES], accel: [0; LANES],
+               drift: [0; LANES], end: [0; LANES] }
+    }
+
+    fn stage(&mut self, lane: usize, origin: i32, speed: i32, accel: i32) {
+        *self.origin.get_mut(lane).expect("origin") = origin;
+        *self.speed.get_mut(lane).expect("speed") = speed;
+        *self.accel.get_mut(lane).expect("acceleration") = accel;
+    }
+
+    fn write(&mut self, lane: usize, value: (i32, i32)) {
+        *self.drift.get_mut(lane).expect("displacement") = value.0;
+        *self.end.get_mut(lane).expect("final speed") = value.1;
+    }
+
+    fn integrate<I: Integrator>(&mut self, lane: usize, integrator: &I, duration: i64) {
+        let result = integrator.integrate(*self.origin.get(lane).expect("origin"),
+            *self.speed.get(lane).expect("speed"), *self.accel.get(lane).expect("acceleration"), duration);
+        self.write(lane, result);
+    }
+
+    fn result(&self, lane: usize) -> (i32, i32) {
+        (*self.drift.get(lane).expect("displacement"), *self.end.get(lane).expect("final speed"))
+    }
+}
+
+#[derive(Drop)]
+struct MotionBlock {
+    x: AxisBlock,
+    y: AxisBlock,
+    turn: AxisBlock,
+    duration: [i64; LANES],
+    reusable: [bool; LANES],
+}
+
+impl MotionBlock {
+    fn new() -> Self {
+        Self { x: AxisBlock::new(), y: AxisBlock::new(), turn: AxisBlock::new(),
+               duration: [0; LANES], reusable: [false; LANES] }
+    }
+
+    fn read(&self, i: usize) -> Prediction {
+        Prediction {
+            origin: (*self.x.origin.get(i).expect("x"), *self.y.origin.get(i).expect("y"),
+                     *self.turn.origin.get(i).expect("angle")),
+            initial: (*self.x.speed.get(i).expect("vx"), *self.y.speed.get(i).expect("vy"),
+                      *self.turn.speed.get(i).expect("omega")),
+            accel: (*self.x.accel.get(i).expect("ax"), *self.y.accel.get(i).expect("ay"),
+                    *self.turn.accel.get(i).expect("angular acceleration")),
+            x: self.x.result(i), y: self.y.result(i), turn: self.turn.result(i),
+            duration: *self.duration.get(i).expect("duration"),
+            reusable: *self.reusable.get(i).expect("reusable"),
+        }
+    }
+}
+
+// Materialized only when a solver or shortened flight needs all axes.
 #[derive(Drop)]
 struct Prediction {
     origin: (i32, i32, i32),
@@ -45,7 +117,7 @@ struct Flags {
 
 #[derive(Drop)]
 pub(crate) struct Flights {
-    predictions: Vec<Prediction>,
+    predictions: Vec<MotionBlock>,
     paths: Vec<Path>,
     carry: Vec<Pose>,
     flags: Vec<Flags>,
@@ -73,17 +145,15 @@ impl Flights {
     // Carry sub-raw displacement through substeps, never across public ticks.
     pub(crate) fn begin_tick(&mut self) { self.carry.clear(); }
 
-    pub(crate) fn restart(&mut self) {
-        self.predictions.clear();
-        self.paths.clear();
-    }
+    // An empty path list forces every prediction lane to be restaged.
+    pub(crate) fn restart(&mut self) { self.paths.clear(); }
+}
 
-    fn track_load(&mut self, count: usize, island: usize) {
-        if self.timed.is_empty() {
-            for _ in 0..count { self.timed.push(false); }
-        }
-        *self.timed.get_mut(island).expect("island") = true;
+fn track_load(timed: &mut Vec<bool>, count: usize, island: usize) {
+    if timed.is_empty() {
+        for _ in 0..count { timed.push(false); }
     }
+    *timed.get_mut(island).expect("island") = true;
 }
 
 // The average and instantaneous slopes determine a quadratic. Contact
@@ -112,47 +182,74 @@ fn incoming<I: Integrator>(integrator: &I, position: i32, initial: i32, accelera
 fn predict<I: Integrator>(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                            flights: &mut Flights, gravity: i32,
                            duration: i64, integrator: &I, warm: bool) {
-    for (id, b) in bodies.iter_mut().enumerate() {
-        let state = states.get(id).expect("state");
-        let spin = spins.get_mut(id).expect("spin");
-        let active = state.live && !state.sleeping && !state.frozen;
-        let free = active && state.dynamic() && !spin.jointed
-            && (flights.flags.is_empty() || !flights.flags.get(id).expect("contact flag").touching);
-        if !warm && free {
-            let previous = flights.predictions.get(id).expect("previous prediction");
-            if previous.reusable {
-                b.velocity = (previous.x.1, previous.y.1);
-                spin.omega = previous.turn.1;
+    if warm {
+        while flights.carry.len() < bodies.len() { flights.carry.push((0, 0, 0)); }
+    }
+    let mut base = 0usize;
+    let mut lanes = [0usize; LANES];
+    let by_axis = integrator.independent_axes();
+    while base < bodies.len() {
+        let block = base / LANES;
+        if block == flights.predictions.len() { flights.predictions.push(MotionBlock::new()); }
+        let p = flights.predictions.get_mut(block).expect("prediction block");
+        let mut count = 0usize;
+        for i in 0..LANES {
+            let id = base.saturating_add(i);
+            if id >= bodies.len() { break; }
+            let state = states.get(id).expect("state");
+            let b = bodies.get_mut(id).expect("body");
+            let spin = spins.get_mut(id).expect("spin");
+            let active = state.live && !state.sleeping && !state.frozen && state.dynamic();
+            let free = active && !spin.jointed
+                && (flights.flags.is_empty() || !flights.flags.get(id).expect("contact flag").touching);
+            if !warm && free && *p.reusable.get(i).expect("reusable") {
+                b.velocity = (*p.x.end.get(i).expect("vx"), *p.y.end.get(i).expect("vy"));
+                spin.omega = *p.turn.end.get(i).expect("omega");
                 continue;
             }
-        }
-        let origin = (b.position.0, b.position.1, spin.angle);
-        let initial = (b.velocity.0, b.velocity.1, spin.omega);
-        let mut p = Prediction {
-            origin, initial, accel: (0, 0, 0), x: (0, 0), y: (0, 0), turn: (0, 0), duration, reusable: free,
-        };
-        if active && state.dynamic() && (!spin.jointed || warm) {
-            p.accel = body_motion::acceleration(b, spin, gravity, duration);
-            // A remote impact can shorten even a frictionless support
-            // load. Constant-speed free motion needs no impulse journal.
-            if !free && !spin.jointed && (p.accel.0 != 0 || p.accel.1 != 0 || p.accel.2 != 0) {
-                flights.track_load(states.len(), state.island);
+            let integrate = active && (!spin.jointed || warm);
+            let accel = if integrate { body_motion::acceleration(b, spin, gravity, duration) }
+                        else { (0, 0, 0) };
+            if !free && !spin.jointed && (accel.0 != 0 || accel.1 != 0 || accel.2 != 0) {
+                track_load(&mut flights.timed, states.len(), state.island);
             }
-            p.x = integrator.integrate(origin.0, initial.0, p.accel.0, duration);
-            p.y = integrator.integrate(origin.1, initial.1, p.accel.1, duration);
-            p.turn = integrator.integrate(origin.2, initial.2, p.accel.2, duration);
-            if spin.locks.x { p.x = (0, 0); }
-            if spin.locks.y { p.y = (0, 0); }
-            if spin.locks.rotation { p.turn = (0, 0); }
-            b.velocity = (p.x.1, p.y.1);
-            spin.omega = p.turn.1;
+            *p.reusable.get_mut(i).expect("reusable") = free;
+            *p.duration.get_mut(i).expect("duration") = duration;
+            p.x.stage(i, b.position.0, b.velocity.0, accel.0);
+            p.y.stage(i, b.position.1, b.velocity.1, accel.1);
+            p.turn.stage(i, spin.angle, spin.omega, accel.2);
+            if integrate {
+                *lanes.get_mut(count).expect("active lane") = i;
+                count = count.saturating_add(1);
+            } else {
+                p.x.write(i, (0, 0));
+                p.y.write(i, (0, 0));
+                p.turn.write(i, (0, 0));
+            }
         }
-        if warm {
-            flights.predictions.push(p);
-            if id == flights.carry.len() { flights.carry.push((0, 0, 0)); }
+        if by_axis {
+            for i in lanes.iter().take(count) { p.x.integrate(*i, integrator, duration); }
+            for i in lanes.iter().take(count) { p.y.integrate(*i, integrator, duration); }
+            for i in lanes.iter().take(count) { p.turn.integrate(*i, integrator, duration); }
         } else {
-            *flights.predictions.get_mut(id).expect("prediction") = p;
+            for i in lanes.iter().take(count) {
+                p.x.integrate(*i, integrator, duration);
+                p.y.integrate(*i, integrator, duration);
+                p.turn.integrate(*i, integrator, duration);
+            }
         }
+        for lane in lanes.iter().take(count) {
+            let i = *lane;
+            let id = base.saturating_add(i);
+            let b = bodies.get_mut(id).expect("body");
+            let spin = spins.get_mut(id).expect("spin");
+            if spin.locks.x { p.x.write(i, (0, 0)); }
+            if spin.locks.y { p.y.write(i, (0, 0)); }
+            if spin.locks.rotation { p.turn.write(i, (0, 0)); }
+            b.velocity = (*p.x.end.get(i).expect("vx"), *p.y.end.get(i).expect("vy"));
+            spin.omega = *p.turn.end.get(i).expect("omega");
+        }
+        base = base.saturating_add(LANES);
     }
 }
 
@@ -191,7 +288,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         if !steady { flights.flags.get_mut(owner.island).expect("island").resting = false; }
         if (c.friction.static_mu > 0 || c.rolling_resistance > 0)
             && !separating && !owner.sleeping && !owner.frozen {
-            flights.track_load(states.len(), owner.island);
+            track_load(&mut flights.timed, states.len(), owner.island);
         }
     }
     predict(bodies, spins, states, flights, gravity, duration, integrator, warm);
@@ -246,7 +343,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         let b = bodies.get(id).expect("body");
         let state = states.get(id).expect("state");
         let spin = spins.get(id).expect("spin");
-        let p = flights.predictions.get(id).expect("prediction");
+        let p = flights.predictions.get(id / LANES).expect("prediction").read(id % LANES);
         if p.reusable && p.duration > duration {
             flights.paths.get_mut(slot).expect("path").elapsed = p.duration.saturating_sub(duration);
             continue;
@@ -283,7 +380,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
                             colliders, &mut work.refresh, profile);
     if moving {
         // @phase sweep_index
-        index.publish(work.refresh.live.as_slice());
+        index.sweeps(work.refresh.live.as_slice(), flights.paths.as_slice());
         // @phase sweep_pairs
         index.sync_pairs();
     }
@@ -307,7 +404,7 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             let state = states.get(id).expect("state");
             if !state.live || !state.dynamic() || !*timed.get(state.island).expect("island") { continue; }
             let spin = spins.get_mut(id).expect("spin");
-            let p = flights.predictions.get(id).expect("prediction");
+            let p = flights.predictions.get(id / LANES).expect("prediction").read(id % LANES);
             b.velocity.0 = integrator.integrate(p.origin.0, p.initial.0, p.accel.0, time).1;
             b.velocity.1 = integrator.integrate(p.origin.1, p.initial.1, p.accel.1, time).1;
             spin.omega = integrator.integrate(p.origin.2, p.initial.2, p.accel.2, time).1;
@@ -324,9 +421,9 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
         let path = flights.paths.get(colliders.root(id)).expect("path");
         if !state.live || state.sleeping || state.frozen { continue; }
         let spin = spins.get_mut(id).expect("spin");
-        let p = flights.predictions.get(id).expect("prediction");
         if state.dynamic() && !spin.jointed && time < duration
             && !(shortened && *timed.get(state.island).expect("island")) {
+            let p = flights.predictions.get(id / LANES).expect("prediction").read(id % LANES);
             let t = path.elapsed.saturating_add(time);
             b.velocity.0 = incoming(integrator, p.origin.0, p.initial.0, p.accel.0, p.x.1, b.velocity.0, t);
             b.velocity.1 = incoming(integrator, p.origin.1, p.initial.1, p.accel.1, p.y.1, b.velocity.1, t);

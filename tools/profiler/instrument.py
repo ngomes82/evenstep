@@ -8,7 +8,8 @@ import sys
 PHASES = ("setup", "motion", "sweeps", "sweep_index", "sweep_pairs", "ccd",
           "transforms", "proxies", "proxy_pairs", "contacts", "islands",
           "prepare", "iterations", "correction", "sleep")
-COUNTERS = ("manifold_reuses", "transform_reuses", "transform_translations", "transform_builds")
+COUNTERS = ("manifold_reuses", "transform_reuses", "transform_translations", "transform_builds",
+            "linear_sweeps", "prepared_reuses")
 
 DIRECTIVES = {
     "io": "#[unconfined]",

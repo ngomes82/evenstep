@@ -44,6 +44,52 @@ struct Row {
     roll: i128,
 }
 
+// Exact identity for the geometry-dependent part of a contact row.
+// Mass, inertia, geometry, type and lock edits invalidate the row pool.
+// The solver computes lever arms about the quantized body positions,
+// even for a contact detected at a fractional CCD pose.
+#[derive(Drop)]
+struct FaceKey {
+    first: usize,
+    other: usize,
+    wall: bool,
+    a: (i32, i32),
+    b: (i32, i32),
+    point: Pair,
+    second: Option<Pair>,
+    friction: bool,
+    rolling: bool,
+}
+
+fn same_point(a: Pair, b: Pair) -> bool { a.0 == b.0 && a.1 == b.1 }
+
+impl FaceKey {
+    fn new(bodies: &[Body], c: &Contact, m: &Manifold) -> Self {
+        let a = bodies.get(c.a).expect("owner").position;
+        let b = if c.wall { (0, 0) } else { bodies.get(c.b).expect("peer").position };
+        Self { first: c.collider_a, other: c.collider_b, wall: c.wall, a, b,
+               point: m.point, second: m.second, friction: c.friction.static_mu > 0,
+               rolling: c.rolling_resistance > 0 }
+    }
+
+    fn matches(&self, bodies: &[Body], c: &Contact, m: &Manifold) -> bool {
+        if self.first != c.collider_a || self.other != c.collider_b || self.wall != c.wall
+            || self.friction != (c.friction.static_mu > 0) || self.rolling != (c.rolling_resistance > 0)
+            || !same_point(self.point, m.point) { return false; }
+        let a = bodies.get(c.a).expect("owner").position;
+        if a.0 != self.a.0 || a.1 != self.a.1 { return false; }
+        if !c.wall {
+            let b = bodies.get(c.b).expect("peer").position;
+            if b.0 != self.b.0 || b.1 != self.b.1 { return false; }
+        }
+        if let Some(p) = self.second {
+            if let Some(q) = m.second { return same_point(p, q); }
+            return false;
+        }
+        m.second.is_none()
+    }
+}
+
 // One scratch slot per body. At degree one, the XOR of the remaining
 // incident row indices identifies the only possible support.
 #[derive(Drop)]
@@ -66,17 +112,25 @@ impl Support {
 #[derive(Drop)]
 pub(crate) struct Rows {
     contacts: Vec<Row>,
+    // Iterations only touch the hot rows. Keep validation data separate.
+    keys: Vec<FaceKey>,
     joints: Vec<joint_solver::Row>,
     supports: Vec<Support>,
 }
 
 impl Rows {
+    pub(crate) fn invalidate(&mut self) {
+        self.contacts.clear();
+        self.keys.clear();
+    }
+
     pub(crate) fn new() -> Self {
-        Self { contacts: Vec::new(), joints: Vec::new(), supports: Vec::new() }
+        Self { contacts: Vec::new(), keys: Vec::new(), joints: Vec::new(), supports: Vec::new() }
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        bytes(&self.contacts).saturating_add(bytes(&self.joints)).saturating_add(bytes(&self.supports))
+        bytes(&self.contacts).saturating_add(bytes(&self.keys))
+            .saturating_add(bytes(&self.joints)).saturating_add(bytes(&self.supports))
     }
 }
 
@@ -224,11 +278,9 @@ fn bounce(speed: i128, e: i32, threshold: i32) -> i128 {
     } else { 0 }
 }
 
-fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold: i32,
-           warm: bool, incoming: Option<Pair>) -> Row {
+fn build_row(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize) -> Row {
     let m = c.manifold.as_ref().expect("oriented contact");
     let body = bodies.get(c.a).expect("owner");
-    let e = c.restitution;
     let sa = spins.get(c.a).expect("spin");
     let ma = if !sa.motion.dynamic() || sa.locks.rotation { 0 } else { rotation::shape_moment(body, sa) };
     let ka = linear(body, sa, m.direction, m.direction);
@@ -241,11 +293,11 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
         k22: ka.saturating_add(angular(ma, a.1, a.1)),
         target: (0, 0),
         roll_k: 0, roll: 0,
-        load: if warm { (c.impulse, c.impulse2) } else { (0, 0) },
+        load: (0, 0),
         tangent: Tangent {
             axis: tangent(m),
             a: 0, b: 0, cross: (0, 0), k: 0, linear: 0,
-            load: if warm { c.tangent_impulse } else { 0 }, sliding: false,
+            load: 0, sliding: false,
         },
     };
     if !c.wall {
@@ -261,7 +313,6 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
     }
     if c.rolling_resistance > 0 {
         row.roll_k = inverse_inertia(ma).saturating_add(inverse_inertia(mb));
-        if warm && row.roll_k > 0 { row.roll = c.rolling_impulse; }
     }
     if c.friction.static_mu > 0 {
         let point = midpoint(m);
@@ -274,12 +325,24 @@ fn prepare(bodies: &[Body], spins: &[Spin], c: &Contact, index: usize, threshold
             row.tangent.b = rb;
         }
     }
+    row
+}
+
+fn prepare(row: &mut Row, bodies: &[Body], spins: &[Spin], c: &Contact, index: usize,
+           threshold: i32, warm: bool, incoming: Option<Pair>) {
+    // A cached matrix never carries a previous solve's mutable state.
+    row.index = index;
+    row.balanced = false;
+    row.load = if warm { (c.impulse, c.impulse2) } else { (0, 0) };
+    row.tangent.load = if warm { c.tangent_impulse } else { 0 };
+    row.tangent.sliding = false;
+    row.roll = if warm && row.roll_k > 0 { c.rolling_impulse } else { 0 };
+    let e = c.restitution;
     // Gravity can generate a large support impulse from rest. Restitution
     // uses the actual approach before the prediction kick, or the velocity
     // at the accepted time of impact in the end-of-drift pass.
     let v = if let Some(before) = incoming { before } else { relative(bodies, spins, c, row.a, row.b) };
     row.target = (bounce(v.0, e, threshold), bounce(v.1, e, threshold));
-    row
 }
 
 pub(crate) fn push(body: &mut Body, spin: &mut Spin, n: Pair, arms: Pair, r: i128, j: Pair, jt: i128) {
@@ -606,7 +669,8 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
     let joint_rows = &mut scratch.joints;
     joint_solver::prepare(bodies, spins, states, joints, duration, only_islands, joint_rows);
     let rows = &mut scratch.contacts;
-    rows.clear();
+    let keys = &mut scratch.keys;
+    let mut active = 0usize;
     for (index, c) in contacts.iter_mut().enumerate() {
         let owner = states.get(c.participant(states)).expect("owner");
         if let Some(only) = only_islands {
@@ -626,8 +690,28 @@ pub(crate) fn solve(bodies: &mut [Body], spins: &mut [Spin], states: &[Control],
                 }
                 approach = Some(v);
             }
-            rows.push(prepare(bodies, spins, c, index, threshold, warm, approach));
+            let m = c.manifold.as_ref().expect("contact");
+            if active == rows.len() {
+                keys.push(FaceKey::new(bodies, c, m));
+                rows.push(build_row(bodies, spins, c, index));
+            } else {
+                let row = rows.get_mut(active).expect("prepared row");
+                let key = keys.get_mut(active).expect("prepared key");
+                if same_point(row.tangent.axis, tangent(m)) && key.matches(bodies, c, m) {
+                    profile.prepared_reuses = profile.prepared_reuses.saturating_add(1);
+                } else {
+                    *key = FaceKey::new(bodies, c, m);
+                    *row = build_row(bodies, spins, c, index);
+                }
+            }
+            prepare(rows.get_mut(active).expect("active row"), bodies, spins, c, index,
+                    threshold, warm, approach);
+            active = active.saturating_add(1);
         }
+    }
+    while rows.len() > active {
+        let _ = rows.pop();
+        let _ = keys.pop();
     }
     let direct = balance(bodies, spins, states, contacts, rows.as_mut_slice(), &mut scratch.supports);
     if rows.is_empty() && joint_rows.is_empty() {

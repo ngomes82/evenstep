@@ -25,6 +25,10 @@ pub struct StepStats {
     pub transform_reuses: u64,
     pub transform_translations: u64,
     pub transform_builds: u64,
+    /// Physical and sensor searches answered by the linear slab test.
+    pub linear_sweeps: u64,
+    /// Prepared contact rows whose geometry and mass coefficients survived.
+    pub prepared_reuses: u64,
     // @timer field
 }
 
@@ -33,6 +37,7 @@ impl StepStats {
         Self { substeps: 0, flights: 0, refreshes: 0, solves: 0, contact_rows: 0,
                joint_rows: 0, row_visits: 0, manifold_reuses: 0,
                transform_reuses: 0, transform_translations: 0, transform_builds: 0,
+               linear_sweeps: 0, prepared_reuses: 0,
                // @timer init
         }
     }

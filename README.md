@@ -40,6 +40,13 @@ python3 tools/viewer/serve.py --demo wheel-suspension --profile
 The benchmark prints progress and saves one timestamped JSON Lines report
 per run in `benchmarks/`. Run `--scene tower` to check resting loads,
 CCD event counts and the first tick when the whole stack sleeps.
+Use `--suite v5` for the 22 original workload/backend combinations or
+`--suite dense` for grids of 256, 1,024 and 10,000 colliding boxes.
+
+```sh
+docker compose run --rm -T rattle bash /tests/bench.sh --suite v5
+docker compose run --rm -T rattle bash /tests/bench.sh --suite dense
+```
 
 Use the separate [phase profiler](tools/profiler/README.md) to see how
 much time each step spends on motion, collision detection, contact
@@ -48,16 +55,24 @@ generation and solver work. Open the resulting HTML file in
 
 ```sh
 docker compose run --rm -T rattle bash /tools/profiler/run.sh
+docker compose run --rm -T rattle bash /tools/profiler/run.sh --scene dense-1024 --perf
 ```
+
+The phase report separates geometry, tree updates and pair maintenance.
+It counts analytical sweeps and reused solver rows. With Linux `perf` and
+access to the CPU counters, it can also show L1 data and L2 miss rates.
 
 The engine reuses exact collider transforms and translates cached vertices
 and tight bounds on fixed-angle motion. The dynamic tree groups 32 padded
 proxies per block and can reject horizontal misses before loading vertical
-bounds. The phase report separates geometry, tree updates and pair maintenance.
+bounds. Motion prediction groups 32 bodies per block and processes active
+lanes by axis. Both passes run on one thread.
 
 Rigid contacts reuse their geometry when both collider poses match
-exactly. The solver stops iterating when a complete pass changes no
-impulses. The iteration setting remains an upper bound.
+exactly. Matching contact rows also reuse lever arms and effective mass
+coefficients. Each solve refreshes velocity targets and warm-start loads.
+The solver stops iterating when a complete pass changes no impulses.
+The iteration setting remains an upper bound.
 
 Worlds now reuse prediction, contact, solver and CCD buffers across ticks.
 Each joint stores five impulses inline. CCD trajectories refer to geometry
@@ -1111,8 +1126,12 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
 Rigid worlds use [dynamic AABB trees](engine/src/tree.rt) to find
 potential collisions. One tree holds a leaf per moving collider and another holds the
 walls. Each tree uses pooled nodes, perimeter-based insertion and local
-balancing rotations. Moving proxies get 1/16 world unit of padding per
-side so that small movements can reuse the same leaf. After an edit,
+balancing rotations. Moving proxies start with 1/16 world unit of padding
+per side. At initial insertion and on swept updates, translation extends
+the leading side and rotation extends both sides. The lookahead varies
+from three to seven motion increments by collider ID to spread out updates
+for similar movers. Extra padding per side is capped at a quarter of the
+axis extent or a quarter world unit, whichever is smaller. After an edit,
 the tree regroups overlapping branches along the affected path when
 doing so reduces their combined perimeter and preserves balance.
 
@@ -1129,6 +1148,8 @@ trajectories before querying any of them. Bounds include the excursion
 between endpoints from acceleration and spin. Sleeping and temporarily
 stopped bodies stay in the tree. The solver receives candidates in stable
 collider order, walls first, with duplicate IDs removed.
+Custom backends may use `BroadPhase::seed_body` and `update_sweeps` to
+read motion hints. The defaults delegate to `update` and `update_bodies`.
 
 Use `--broad-phase tree` (the default) or `--broad-phase exhaustive` on a
 rigid replay. The exhaustive backend scans live IDs independently of the
@@ -1184,6 +1205,13 @@ The search bounds relative acceleration and rotating corners, then checks
 uncertain intervals in time order at a resolution of 2⁻³⁰ ticks. The
 quadratic follows constant-acceleration RK4 up to rounding. A custom
 integrator with higher-order motion is approximated by the same curve.
+
+For linearly translating axis-aligned boxes, including box walls, the
+engine can solve the entry time along X and Y directly. It checks both
+intervals at the later entry time using fixed-point arithmetic. A resolved
+pair costs one interval visit. Rotation, curved paths, one-way surfaces,
+fractional slopes and ambiguous crossings retain the general search.
+Setting a one-interval budget also keeps the general search for diagnostics.
 
 This box rises under downward gravity, hits a ceiling at a quarter tick
 and falls. Its free trajectory would have ended at the starting height.
@@ -1567,6 +1595,11 @@ displacement to the impact time and applies contact impulses. For a body
 attached to a joint, the integrator updates velocity at the start of each
 substep. The solver then applies constraints and advances the body at the
 solved velocity until the next impact or substep boundary.
+
+RK4 and semi-implicit Euler use a constant-speed path when acceleration
+is zero. Custom integrators receive calls in body order, X then Y then
+angle. Implement `independent_axes()` returning `true` only when changing
+that order within a prediction block has no observable effect.
 
 ## v0.6 · Axis-aligned scenes and sleeping
 

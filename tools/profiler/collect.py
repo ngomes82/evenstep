@@ -7,6 +7,7 @@ from math import ceil
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 from statistics import median
 import subprocess
@@ -25,6 +26,28 @@ from step_profile import read_profile, summary, work_signature  # noqa: E402
 COLUMNS = (*PHASES, "other")
 DEFAULT_EVENTS = ("cycles", "instructions", "L1-dcache-loads", "L1-dcache-load-misses",
                   "cache-references", "cache-misses")
+L1_EVENTS = DEFAULT_EVENTS[2:4]
+# Only select a pair advertised by this perf installation. The generic
+# cache counters have no portable level and are never used for L2.
+L2_PAIRS = (
+    ("l2_rqsts.all_demand_data_rd", "l2_rqsts.demand_data_rd_miss"),
+    ("l2d_cache_rd", "l2d_cache_refill_rd"),
+    ("l2_rqsts.references", "l2_rqsts.miss"),
+)
+
+
+def l2_pair(listing):
+    names = set(re.findall(r"[a-z0-9_.-]+", listing.lower()))
+    return next((pair for pair in L2_PAIRS if names.issuperset(pair)), None)
+
+
+def discover_l2():
+    try:
+        listing = subprocess.run(["perf", "list"], capture_output=True, text=True, timeout=10,
+                                 env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return l2_pair(listing.stdout) if not listing.returncode else None
 
 
 def arguments(tokens):
@@ -51,7 +74,7 @@ def jobs(options):
     if not wanted and not options.input:
         wanted = {"tower", "cluster", "gears", "thin-walls"}
         if options.backend == "tree":
-            wanted.update(("sparse-10000", "mixed-10000"))
+            wanted.update(("sparse-10000", "mixed-10000", "dense-1024"))
     if options.all or wanted:
         for name, ticks, bodies, settings in scenes():
             if options.all and options.backend == "exhaustive" and len(bodies) >= 1000:
@@ -118,6 +141,38 @@ def parse_events(lines):
     return results
 
 
+def cache_rates(events, level, pair):
+    """Pair like-for-like loads and misses, keeping PMUs and modifiers apart."""
+    if not pair:
+        return []
+    grouped = {}
+    for row in events:
+        name = row["event"].lower()
+        for i, alias in enumerate(pair):
+            alias = alias.lower()
+            if name == alias:
+                scope = name.split("/", 1)[0] if "/" in name else ""
+            elif name.startswith(alias + ":"):
+                scope = name[len(alias):]
+            elif name.count("/") == 2 and name.split("/", 2)[1] == alias:
+                pmu, _, modifier = name.split("/")
+                scope = pmu + (":" + modifier if modifier else "")
+            else:
+                continue
+            grouped.setdefault(scope, [[], []])[i].append(row)
+    rates = []
+    for scope, (requests, misses) in grouped.items():
+        if len(requests) != 1 or len(misses) != 1:
+            continue
+        total, missed = requests[0]["count"], misses[0]["count"]
+        if total is None or missed is None or total <= 0 or not 0 <= missed <= total:
+            continue
+        rates.append({"level": level, "scope": scope, "requests": total, "misses": missed,
+                      "request_event": requests[0]["event"], "miss_event": misses[0]["event"],
+                      "miss_rate": missed / total})
+    return rates
+
+
 def hardware(launcher, args, events, reference, baseline):
     """One separate whole-process measurement of the ordinary replay."""
     with TemporaryDirectory() as tmp:
@@ -131,7 +186,8 @@ def hardware(launcher, args, events, reference, baseline):
         except OSError as exc:
             return {"unavailable": str(exc)}
         if run.returncode:
-            return {"unavailable": run.stderr.strip()[:500] or f"perf exited with {run.returncode}"}
+            message = run.stderr.strip() or (output.read_text().strip() if output.exists() else "")
+            return {"unavailable": message[:500] or f"perf exited with {run.returncode}"}
         _, frames, steps = decode(run.stdout.splitlines())
         if frames != reference or work_signature(steps) != work_signature(baseline):
             raise ValueError("hardware counter replay diverged from the ordinary replay")
@@ -139,6 +195,48 @@ def hardware(launcher, args, events, reference, baseline):
         if not counters:
             return {"unavailable": "perf returned no counters"}
         return {"scope": "whole_process", "events": counters}
+
+
+def measure_caches(options, args, reference, baseline):
+    events = options.perf_event or DEFAULT_EVENTS
+    l2 = options.l2_events
+    selected = list(dict.fromkeys([*events, *(l2 or ())]))
+    report = hardware(options.reference, args, selected, reference, baseline)
+    if "unavailable" in report and l2 and selected != list(events):
+        # An unsupported symbolic event can make perf reject the entire list.
+        reason = report["unavailable"]
+        report = hardware(options.reference, args, events, reference, baseline)
+        report["l2_error"] = reason
+    if "events" in report:
+        rows = report["events"]
+        report["cache_rates"] = cache_rates(rows, "L1D", L1_EVENTS) + cache_rates(rows, "L2", l2)
+        report["l2_events"] = l2
+    return report
+
+
+def compare_caches(current, previous):
+    """Attach miss-rate changes only to counters measuring the same events."""
+    hw = current["hardware"]
+    if "events" not in hw:
+        return
+    matches = [p["hardware"] for p in previous
+               if all(p.get(k) == current[k] for k in ("scene", "backend", "ticks", "final_hash"))
+               and p.get("hardware", {}).get("scope") == hw["scope"]]
+    if len(matches) != 1:
+        hw["comparison"] = "Expected one matching hardware profile with identical final state."
+        return
+    # Also accept older phase reports containing raw perf rows only.
+    old = matches[0].get("events", [])
+    pairs = cache_rates(old, "L1D", L1_EVENTS) + cache_rates(old, "L2", hw["l2_events"])
+    compared = 0
+    for row in hw["cache_rates"]:
+        for prior in pairs:
+            if all(row[k] == prior[k] for k in ("level", "request_event", "miss_event")):
+                row["baseline_miss_rate"] = prior["miss_rate"]
+                row["change_pp"] = 100 * (row["miss_rate"] - prior["miss_rate"])
+                compared += 1
+    if not compared:
+        hw["comparison"] = "No comparable cache counter pairs."
 
 
 def measure(name, args, options):
@@ -158,9 +256,8 @@ def measure(name, args, options):
         timers.append(rows)
 
     result = summary(samples)
-    if options.perf or options.perf_event:
-        result["hardware"] = hardware(options.reference, args, options.perf_event or DEFAULT_EVENTS,
-                                      reference, baseline)
+    if options.perf or options.perf_event or options.l2_events:
+        result["hardware"] = measure_caches(options, args, reference, baseline)
         if "unavailable" in result["hardware"]:
             print("  Hardware counters unavailable. Details saved in report.", flush=True)
     total = sum(result["step_loop_samples_ns"])
@@ -207,10 +304,25 @@ def main():
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--perf", action="store_true", help="also collect Linux perf stat for the reference process")
     parser.add_argument("--perf-event", action="append", help="replace the default perf events, repeatable")
+    parser.add_argument("--l2-events", nargs=2, metavar=("REQUESTS", "MISSES"),
+                        help="add an explicit matching perf event pair for L2")
+    parser.add_argument("--cache-baseline", type=Path,
+                        help="compare perf miss rates to an earlier phase profile JSONL")
     options = parser.parse_args()
+    if options.cache_baseline:
+        options.perf = True
+    if options.l2_events and options.l2_events[0].lower() == options.l2_events[1].lower():
+        parser.error("L2 requests and misses must be distinct events")
+    if options.perf and not options.perf_event and not options.l2_events:
+        options.l2_events = discover_l2()
     if options.samples < 1:
         parser.error("expected a positive sample count")
     try:
+        if options.cache_baseline:
+            previous = [json.loads(line) for line in options.cache_baseline.read_text().splitlines()
+                        if line.strip()]
+            if not any(p.get("hardware", {}).get("events") for p in previous):
+                raise ValueError("cache baseline needs a profiler JSONL with recorded perf counters")
         cases = list(jobs(options))
         directory = Path(os.environ.get("EVENSTEP_BENCH_DIR", ROOT / "benchmarks")) / "profiles"
         directory.mkdir(parents=True, exist_ok=True)
@@ -222,6 +334,9 @@ def main():
             for i, (name, args) in enumerate(cases, 1):
                 print(f"[{i}/{len(cases)}] {name} ({options.samples} samples)", flush=True)
                 result = measure(name, args, options)
+                if options.cache_baseline:
+                    result["hardware"]["baseline"] = options.cache_baseline.name
+                    compare_caches(result, previous)
                 reports.append(result)
                 print(json.dumps(result), file=output, flush=True)
         partial.rename(data)

@@ -28,11 +28,12 @@ impl PhaseClock {
     }
 
     #[unconfined]
-    pub fn report(&self, tick: u32, reused: u64, hits: u64, shifts: u64, builds: u64) {
+    pub fn report(&self, tick: u32, reused: u64, hits: u64, shifts: u64, builds: u64,
+                  linear: u64, prepared: u64) {
         let [setup, motion, sweeps, sweep_index, sweep_pairs, ccd, transforms, proxies, proxy_pairs,
              contacts, islands, prepare, iterations, correction, sleep] = self.totals;
-        println!("PT,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, setup, motion,
+        println!("PT,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}", tick, setup, motion,
                  sweeps, sweep_index, sweep_pairs, ccd, transforms, proxies, proxy_pairs,
-                 contacts, islands, prepare, iterations, correction, sleep, reused, hits, shifts, builds);
+                 contacts, islands, prepare, iterations, correction, sleep, reused, hits, shifts, builds, linear, prepared);
     }
 }

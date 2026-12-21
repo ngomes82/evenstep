@@ -10,9 +10,13 @@ pub const TICK: i64 = 1073741824;
 /// requests the instantaneous slope for contacts at the end of a tick.
 pub trait Integrator {
     fn integrate(&self, position: i32, velocity: i32, acceleration: i32, duration: i64) -> (i32, i32);
+    /// Opt in to evaluating a block one axis at a time. Custom integrators
+    /// retain body order and X/Y/angle call order by default.
+    fn independent_axes(&self) -> bool { false }
 }
 
 fn scaled(acceleration: i32, duration: i64) -> i32 {
+    if duration == TICK { return acceleration; }
     coordinate((acceleration as i64).saturating_mul(duration) / TICK)
 }
 
@@ -20,19 +24,15 @@ fn scaled(acceleration: i32, duration: i64) -> i32 {
 pub struct Rk4 {}
 
 impl Integrator for Rk4 {
+    fn independent_axes(&self) -> bool { true }
+
     fn integrate(&self, _position: i32, velocity: i32, acceleration: i32, duration: i64) -> (i32, i32) {
-        // x' = v, v' = a. All four velocity derivatives are the same under
-        // uniform gravity. Scale the position slopes by 120 to keep both
-        // midpoint evaluations exact, even for a negative odd acceleration.
+        if acceleration == 0 || duration == 0 { return (velocity / 60, velocity); }
+        // For constant acceleration the weighted RK4 numerator is
+        // 6*(120*v + scaled_a). Cancel 6 before the one signed division.
         let acceleration = scaled(acceleration, duration);
-        let a = acceleration as i64;
-        let k1 = (velocity as i64).saturating_mul(120);
-        let k2 = k1.saturating_add(a);
-        let k3 = k1.saturating_add(a);
-        let k4 = k1.saturating_add(a.saturating_mul(2));
-        let weighted = k1.saturating_add(k2.saturating_mul(2))
-            .saturating_add(k3.saturating_mul(2)).saturating_add(k4);
-        let displacement = coordinate(weighted / 43200);
+        let displacement = coordinate((velocity as i64).saturating_mul(120)
+            .saturating_add(acceleration as i64) / 7200);
         (displacement, advance_axis(velocity, acceleration))
     }
 }
@@ -41,7 +41,10 @@ impl Integrator for Rk4 {
 pub struct SemiImplicitEuler {}
 
 impl Integrator for SemiImplicitEuler {
+    fn independent_axes(&self) -> bool { true }
+
     fn integrate(&self, _position: i32, velocity: i32, acceleration: i32, duration: i64) -> (i32, i32) {
+        if acceleration == 0 || duration == 0 { return (velocity / 60, velocity); }
         let speed = advance_axis(velocity, scaled(acceleration, duration));
         (speed / 60, speed)
     }

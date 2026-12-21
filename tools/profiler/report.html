@@ -44,6 +44,7 @@ section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}section:
 <section>
 <div class="line"><h2 id="title"></h2><small id="work"></small></div>
 <p id="transforms"></p>
+<p id="reuse"></p>
 <p id="tree"></p>
 <table><thead><tr><th>Phase</th><th></th><th>Share</th><th>Mean</th><th>P95</th></tr></thead><tbody id="rows"></tbody></table>
 <p>Times include instrumentation. Bars show each phase’s share of total measured time. Select a tick to inspect the samples behind a spike.</p>
@@ -51,6 +52,7 @@ section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}section:
 <section id="hardware" hidden>
 <h2>Hardware counters</h2>
 <p id="counterInfo"></p>
+<p id="rates"></p>
 <table><thead><tr><th>Event</th><th>Count</th><th>Time running</th></tr></thead><tbody id="events"></tbody></table>
 </section>
 <footer id="identity"></footer>
@@ -106,6 +108,7 @@ function inspect(t){
   $("work").textContent=count(point?point.visits:run.work.row_visits)+" row visits · "+count(point?point.reused:run.manifold_reuses)+" reused manifolds";
   const data=point||run, tree=point||run.broad_phase;
   $("transforms").textContent=count(data.transform_reuses)+" unchanged poses · "+count(data.transform_translations)+" translations · "+count(data.transform_builds)+" full transforms";
+  $("reuse").textContent=count(data.linear_sweeps)+" analytical sweeps · "+count(data.prepared_reuses)+" reused constraint rows";
   $("tree").textContent=count(tree.reinserts)+" reinsertions · "+count(tree.rotations)+" tree rotations · "+count(point?point.node_visits:tree.visits)+" index visits";
   $("rows").replaceChildren();
   for(const {i,mean_ns,share,p95_ns} of parts.sort((a,b)=>b.share-a.share)){
@@ -123,6 +126,18 @@ function choose(){
   $("events").replaceChildren();
   if(run.hardware){
     $("counterInfo").textContent=run.hardware.unavailable||"One separate reference run, including launcher, scene loading and output. Counts cover all ticks.";
+    const rates=run.hardware.cache_rates||[];
+    const labels=rates.map(r=>{
+      const change=Number.isFinite(r.change_pp)?" ("+(r.change_pp>0?"+":"")+r.change_pp.toFixed(2)+" pp)":"";
+      return r.level+" "+r.scope+" "+(100*r.miss_rate).toFixed(2)+"% misses ("+count(r.misses)+" of "+count(r.requests)+")"+change;
+    });
+    for(const level of ["L1D","L2"]){
+      if(!rates.some(r=>r.level===level))labels.push(level+" rate unavailable");
+    }
+    if(run.hardware.baseline)labels.push("Baseline "+run.hardware.baseline);
+    if(run.hardware.comparison)labels.push(run.hardware.comparison);
+    $("rates").textContent=labels.join(" · ");
+    $("rates").title=run.hardware.l2_error||rates.map(r=>r.miss_event+" / "+r.request_event).join("\n");
     $("events").parentElement.hidden=!!run.hardware.unavailable;
     for(const e of run.hardware.events||[]){
       const row=$("events").insertRow();

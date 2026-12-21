@@ -12,9 +12,26 @@ def tick(launcher, bodies, wall=()):
 
 
 def check(launcher):
+    speed = 240 * ONE
+    # Reach a face on the final time quantum. Both slab directions take
+    # one analytical visit, and the impact must be solved before return.
+    for vx, vy, wall in ((speed, 0, (5 * ONE, -ONE, 6 * ONE, ONE)),
+                         (0, -speed, (-ONE, -6 * ONE, ONE, -5 * ONE))):
+        frame = replay(launcher, 1, [box(vx=vx, vy=vy, e=ONE)], wall=wall, stats=True)[1]
+        assert frame["stats"]["intervals"] == frame["stats"]["impacts"] == 1, frame
+        assert frame["B"][0][:4] == (vx // 60, vy // 60, -vx, -vy), frame
+        assert not frame["limited"], frame
+
+    # The first box has already left the X slab when the second enters Y.
+    # Their swept AABBs intersect, but no time belongs to both slabs.
+    movers = [box(-ONE, 0, vx=speed, w=64, h=64), box(0, 3 * ONE, vy=-speed, w=64, h=64)]
+    miss = replay(launcher, 1, movers, stats=True)[1]
+    assert miss["stats"]["pairs"] and not miss["stats"]["impacts"] and not miss["limited"], miss
+    assert miss["stats"]["intervals"] == 1, miss
+    assert miss["B"][0][:2] == (3 * ONE, 0) and miss["B"][1][:2] == (0, -ONE), miss
+
     # A two-raw-unit half width versus a one-raw-unit wall. The rebound
     # must travel the unused portion of the tick, in either direction.
-    speed = 240 * ONE
     d = ONE + 123
     for sign in (1, -1):
         left = d if sign > 0 else -d - 1

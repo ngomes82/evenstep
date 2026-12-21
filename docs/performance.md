@@ -22,7 +22,8 @@ suite on each revision first.
 
 ```sh
 docker compose run --rm rattle
-docker compose run --rm -T rattle bash /tests/bench.sh --samples 30
+docker compose run --rm -T rattle bash /tests/bench.sh --suite v5 --samples 30
+docker compose run --rm -T rattle bash /tests/bench.sh --suite dense --samples 5
 ```
 
 | Workload | What it exercises |
@@ -34,11 +35,21 @@ docker compose run --rm -T rattle bash /tests/bench.sh --samples 30
 | `cluster` | Dense touching boxes with friction |
 | `gears` | 32 pinned shafts, paired gear rows, motors and four substeps |
 | `sparse-1024`, `mixed-1024`, `sparse-10000`, `mixed-10000` | Large grids, tree only |
+| `dense-256`, `dense-1024`, `dense-10000` | Twelve ticks of simultaneous elastic impacts in parallel rows. Bodies exchange velocities and rebound from the two side walls |
 
-Omit `--scene` for the full set. Omit `--backend` to compare tree and
+The default `--suite all` combines both sets. Use `--suite v5` to match
+the local `benchmarks/baseline-v5.jsonl` by `scene` and `backend`
+(13 tree runs and nine exhaustive runs). The dense suite adds three tree
+runs and an exhaustive run at 256 bodies. Each dense run must stay active,
+solve contact rows, record at least one impact per body on average and
+avoid CCD stops. Keep its totals separate when comparing to v5.
+
+Use `--scene` to select individual workloads. Omit `--backend` to compare tree and
 exhaustive traversal on small workloads. The benchmark checks repeated
 output, compares profiled and ordinary final frames, and checks tree output
-against exhaustive output when running the exhaustive workload.
+against exhaustive output when running the exhaustive workload. Profiled
+repeats and both backends must agree on `final_hash`, stored as a decimal
+string. Tree contents and work counters are excluded from this hash.
 
 ## Reading the numbers
 
@@ -68,6 +79,11 @@ The benchmark makes separate runs for end-to-end timing and profiling.
   searches for dense lists. Cached pairs can contribute `candidates`
   without any tree visits. Compare `reinserts` and step times alongside
   visits to see how much work moving proxies require.
+- In the [phase report](../tools/profiler/README.md), compare the timeline
+  of `reinserts` on `mixed-10000`, `motion` on `sparse-10000`,
+  `linear_sweeps` and CCD time on `thin-walls`, and `prepared_reuses`
+  and preparation time on `cluster`. Check the new `dense-1024` workload
+  for interaction costs. The v5 benchmark has no hardware counters.
 - `peak_tracked_bytes` is the largest sum of the seven tracked categories
   at a tick boundary. `final_capacity_bytes` gives the final breakdown.
   `capacity_growth_ticks_after_first` counts ticks when any category grew
@@ -123,8 +139,8 @@ element size on the current target, including unused slots.
 | Bodies | Body, control, spin and per-body friction arrays |
 | Joints | Joint slots including the five inline impulse values |
 | Contacts | Both generations of contacts, previous collider poses, overlap pairs and one-way crossing state |
-| Flights | Predictions, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, vertices, seams, exact pose and tight bounds cache, owner and live slot arrays, and AABB paths |
-| Solver | Contact blocks, support graph, scalar joint rows, watched loads, AABB rows and index lists |
+| Flights | Motion blocks, paths, fractional carry, flags, saved impulses, impact candidates, transformed shapes, vertices, seams, exact pose and tight bounds cache, owner and live slot arrays, and AABB paths |
+| Solver | Contact blocks including their reuse keys, support graph, scalar joint rows, watched loads, AABB rows and index lists |
 | CCD | Interval stack, physical and sensor hits, sensor candidates, frozen-island flags and budgets |
 | Other | Previous positions, activation flags, quiet timers, gravity loads, AABB normals and packed proxy blocks |
 
@@ -142,15 +158,33 @@ is read-only and tree edits commit in collider ID order. Processing remains
 single-threaded. These derived blocks stay with the index across
 `release_scratch()` and are rebuilt on demand after a fork or restore.
 
-When comparing with baseline v4, allow for the new transform and block
-storage in the capacity totals. See the [phase profiler](../tools/profiler/README.md)
-for per-tick cache use, reinsertions and optional Linux hardware counters.
+Initial and reinserted swept leaves use the direction of travel and
+angular reach to extend their base margin. A staggered horizon helps
+avoid synchronized escapes. Tight and swept tests still use the actual
+collider bounds. Watch both reinsertions and candidate counts because
+more padding can increase the number of cached neighbors.
+
+Rigid motion predictions use an array of structures of arrays (AoSoA).
+Each block has 32 body slots with separate arrays for origin, velocity,
+acceleration, displacement and final velocity on X, Y and angle. A local
+list selects the lanes that need integration. The remaining slots in a
+partial block still count toward retained capacity. Original predictions
+remain available when an unrelated CCD impact splits a flight.
 
 When the exact collider centers and orientations match, the engine can
 reuse the previous contact manifold. Filters, one-way checks and sensor
 transitions still run. Geometry edits clear the stored poses.
 `world.step_stats().manifold_reuses` counts hits and can differ after a
 cold restore. It stays outside hashes and the standard replay rows.
+
+The solver also keeps prepared contact rows across passes and ticks.
+Reuse requires the same collider pair, body positions, normal, contact
+points and enabled friction and rolling terms in the same active row.
+Geometry, mass, type or lock changes invalidate preparation. The solver
+always refreshes targets and loads. `world.step_stats().prepared_reuses`
+counts reused rows. `linear_sweeps` counts physical and sensor searches
+resolved analytically, including certified misses. The phase profiler
+reports both counters without changing the ordinary replay format.
 
 Worlds retain working buffers for reuse. Call `world.release_scratch()`
 between episodes to discard these buffers after an unusually large scene.

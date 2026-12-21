@@ -19,6 +19,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from step_profile import read_profile, summary  # noqa: E402
 
 
+def dense_grid(side):
+    """Elastic rows with exactly representable head-on impacts and rebounds."""
+    pitch = 5 * ONE // 4
+    edge = side * pitch // 2
+    bodies = []
+    for row in range(side):
+        for col in range(side):
+            x = col * pitch + pitch // 2 - edge
+            y = row * pitch + pitch // 2 - edge
+            speed = 60 * (ONE // 8)
+            bodies.append(box(x, y, vx=speed if col % 2 == 0 else -speed,
+                              w=ONE // 2, h=ONE // 2, e=ONE))
+    walls = (-edge - ONE, -edge, -edge, edge, edge, -edge, edge + ONE, edge)
+    return bodies, {"wall": walls}
+
+
 def scenes():
     # Same density at each size. The individual rotors cannot touch.
     for count in (16, 64, 128):
@@ -54,6 +70,12 @@ def scenes():
             label = "mixed" if mixed else "sparse"
             yield f"{label}-{count}", 10, grid(count, mixed), {}
 
+    # Keep the v5 workload names and inputs unchanged. Each dense row
+    # alternates between simultaneous neighbor hits and boundary rebounds.
+    for side in (16, 32, 100):
+        bodies, settings = dense_grid(side)
+        yield f"dense-{len(bodies)}", 12, bodies, settings
+
 
 def measure(launcher, name, ticks, bodies, options, backend, repeats):
     large = len(bodies) >= 1000
@@ -69,24 +91,31 @@ def measure(launcher, name, ticks, bodies, options, backend, repeats):
 
     # Preserve the original end-to-end series. Collect engine timings in
     # separate processes so profile output cannot inflate that baseline.
-    samples, profiles = [], []
+    samples, profiles, hashes = [], [], []
     for _ in range(repeats):
         start = perf_counter_ns()
         result = subprocess.check_output(cmd)
         samples.append(perf_counter_ns() - start)
         assert result == reference, name
-        raw = subprocess.check_output([*cmd[:3], "--profile", *cmd[3:]])
+        raw = subprocess.check_output([*cmd[:3], "--profile", "--hashes", *cmd[3:]])
         rows = raw.splitlines(keepends=True)
-        assert b"".join(r for r in rows if not r.startswith((b"PF,", b"PW,", b"PM,"))) == reference, name
+        assert b"".join(r for r in rows if not r.startswith((b"PF,", b"PW,", b"PM,", b"HS,"))) == reference, name
+        final, = [r.strip().split(b",")[-1].decode("ascii") for r in rows if r.startswith(b"HS,")]
+        hashes.append(final)
         steps = read_profile(r.decode("ascii") for r in rows)
         assert len(steps) == ticks
         profiles.append(steps)
 
-    return {"scene": name, "backend": backend, "bodies": len(bodies),
+    assert len(set(hashes)) == 1, name
+    result = summary(profiles)
+    if name.startswith("dense-"):
+        assert result["totals"]["impacts"] >= len(bodies) and result["work"]["contact_rows"] > 0, name
+        assert not result["totals"]["limited_bodies"] and not result["idle_ticks"], name
+    return {"scene": name, "backend": backend, "bodies": len(bodies), "final_hash": hashes[0],
             "first_all_asleep": sleep, "counter_scope": "all_ticks", "final_quality": quality,
             "median_process_ns": median(samples), "samples_ns": samples,
             "machine": platform.machine(), "rattle_revision": os.environ.get("RATTLE_REV"),
-            **summary(profiles)}
+            **result}
 
 
 def main():
@@ -95,12 +124,16 @@ def main():
     parser.add_argument("--scene", action="append", help="restrict to a named workload, repeatable")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--backend", choices=("tree", "exhaustive"))
+    parser.add_argument("--suite", choices=("all", "v5", "dense"), default="all",
+                        help="select original v5 workloads or the moving collision grids")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     jobs = []
     for case in scenes():
         name, _, bodies, _ = case
+        if args.suite != "all" and name.startswith("dense-") != (args.suite == "dense"):
+            continue
         if args.scene and name not in args.scene:
             continue
         backends = ("tree", "exhaustive") if len(bodies) < 1000 else ("tree",)
@@ -120,10 +153,12 @@ def main():
     # Flush each completed workload to the bind mount. Only complete runs
     # should match *.jsonl when collecting reports for comparison.
     with partial.open("x", encoding="utf-8") as stream:
+        hashes = {}
         print(f"Writing {partial} ({args.samples} samples per workload)", flush=True)
         for index, (case, backend) in enumerate(jobs, 1):
             print(f"[{index}/{len(jobs)}] {case[0]} ({backend})", flush=True)
             result = measure(args.launcher, *case, backend, args.samples)
+            assert hashes.setdefault(case[0], result["final_hash"]) == result["final_hash"], case[0]
             print(json.dumps(result, sort_keys=True), file=stream, flush=True)
     partial.rename(report)
     print(f"Saved {report}", flush=True)

@@ -2,6 +2,7 @@
 
 Run from the repository root. The default set covers the tower, dense
 cluster, gears and fast impacts against thin walls, with three samples each.
+The tree backend also includes the two 10,000-body grids.
 
 ```sh
 docker compose run --rm -T rattle bash /tools/profiler/run.sh
@@ -39,10 +40,14 @@ There are no clock reads inside the per-pair or per-row loops.
 | Phase | Work included |
 | --- | --- |
 | Setup | Active bodies, substep scheduling, drives, breaks and final load bookkeeping |
-| Motion | Prediction, flight paths, accepted poses and quantized transforms |
-| Sweeps | CCD endpoint transforms, conservative bounds, proxy publication and pair maintenance |
+| Motion | Prediction, flight paths, accepted poses and cold scratch initialization |
+| Sweeps | Shared endpoint transforms and conservative swept bounds |
+| Sweep index | Swept proxy containment, insertion, removal and balancing |
+| Sweep pairs | Neighbor discovery and pruning after swept bounds are committed |
 | CCD | Swept candidate enumeration, impact and sensor searches, shortened endpoints and budgets |
-| Proxies | Tight bounds, contact proxy publication and pair maintenance |
+| Transforms | Matching or updating the quantized pose after integration and position correction |
+| Proxies | Tight bound publication and index updates |
+| Proxy pairs | Neighbor discovery and pruning after tight bounds are committed |
 | Contacts | Candidate enumeration, filters, manifold generation or reuse, event and load reconciliation |
 | Islands | Material mixing, island construction, activation and propagation |
 | Prepare | Solver rows, direct support balancing, warm starts, result storage and impact reporting |
@@ -54,7 +59,16 @@ There are no clock reads inside the per-pair or per-row loops.
 The legacy `scene` path groups both axis solves under iterations and its
 contact refresh and support work under contacts. Use `rigid` for the
 detailed breakdown. Candidate lookups are interleaved with narrow-phase
-work. The proxies phase alone measures only tight index updates.
+work. To compare with older reports, combine `sweeps`, `sweep_index`
+and `sweep_pairs` for the former sweep time. Combine `proxies` with
+`proxy_pairs` and `motion` with `transforms` for the corresponding totals.
+
+Select a tick to compare unchanged poses, translated geometry, full
+transform builds and tree activity. Counts cover shared endpoint and
+quantization requests. They exclude edit-time initialization and private
+shapes used by interval searches. A collider may be sampled several times
+per step. Pose reuse measures work saved by the engine. CPU cache misses
+require hardware counters.
 
 Phase shares use the sum of all samples divided by total measured step
 time. The timeline shows the mean for each tick. The table uses all
@@ -62,6 +76,27 @@ samples in the current selection and nearest-rank p95. In JSON,
 `ticks_data[].phase_ns` contains one array per sample, in the order of the
 `phases` keys. All times are nanoseconds. Work counts describe one
 rollout. The final hash is a decimal string to preserve all bits.
+
+## Optional hardware counters
+
+On Linux with a compatible `perf` executable and access to CPU events,
+add `--perf` to run one separate `perf stat` measurement per scene.
+
+```sh
+docker compose run --rm -T rattle bash /tools/profiler/run.sh --scene mixed-10000 --perf
+```
+
+The measurement covers the whole ordinary replay process, including the
+launcher, setup and output. It stays separate from step times. By default
+the tool requests cycles, instructions, L1 data loads and misses, and
+generic cache references and misses. Generic events do not identify L2
+misses. To select CPU-specific events from `perf list`, repeat
+`--perf-event NAME` for each requested event. This replaces the defaults.
+Hybrid CPU event rows remain separate.
+
+The compiler image may lack `perf`, and Docker or WSL may restrict events.
+The report records unavailable counters and retains the phase timings.
+The tool leaves system permissions and container privileges unchanged.
 
 ## How it works
 

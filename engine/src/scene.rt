@@ -188,8 +188,9 @@ impl<B: BroadPhase> IndexedWorld<B> {
         } else {
             // Edits can change geometry, seams or eligibility at an identical pose.
             work.poses.clear();
-            obb::transform(self.bodies.as_slice(), self.spins.as_slice(), &self.colliders, work);
-            obb::publish(work.shapes.as_slice(), self.states.as_slice(), &mut self.index, &self.colliders);
+            obb::reset(self.bodies.as_slice(), self.spins.as_slice(), self.states.as_slice(), &self.colliders, work);
+            obb::publish(work, &mut self.index);
+            self.index.sync_pairs();
             self.detect_rigid();
         }
         self.install();
@@ -207,12 +208,20 @@ impl<B: BroadPhase> IndexedWorld<B> {
     // shapes in the buffer, including fractional positions before rounding.
     // @timer io
     fn refresh_step(&mut self, quantized: bool) {
+        let mut publish = true;
         if quantized {
-            // @phase motion
-            obb::transform(self.bodies.as_slice(), self.spins.as_slice(), &self.colliders, &mut self.work.refresh);
+            // @phase transforms
+            publish = obb::quantize(self.bodies.as_slice(), self.spins.as_slice(), &self.colliders,
+                                    &mut self.work.refresh, &mut self.profile);
         }
-        // @phase proxies
-        obb::publish(self.work.refresh.shapes.as_slice(), self.states.as_slice(), &mut self.index, &self.colliders);
+        // The swept pass must always restore tight bounds. A subsequent
+        // identical quantized pose can use those already published pairs.
+        if publish {
+            // @phase proxies
+            obb::publish(&self.work.refresh, &mut self.index);
+            // @phase proxy_pairs
+            self.index.sync_pairs();
+        }
         // @phase contacts
         self.detect_rigid();
         // @phase islands

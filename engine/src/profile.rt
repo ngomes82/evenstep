@@ -20,6 +20,11 @@ pub struct StepStats {
     pub row_visits: u64,
     /// Successful exact-pose manifold lookups. A cold branch starts empty.
     pub manifold_reuses: u64,
+    /// Exact pose hits, translations and full builds of the shared
+    /// collider transforms during flights and contact refreshes.
+    pub transform_reuses: u64,
+    pub transform_translations: u64,
+    pub transform_builds: u64,
     // @timer field
 }
 
@@ -27,6 +32,7 @@ impl StepStats {
     pub(crate) fn empty() -> Self {
         Self { substeps: 0, flights: 0, refreshes: 0, solves: 0, contact_rows: 0,
                joint_rows: 0, row_visits: 0, manifold_reuses: 0,
+               transform_reuses: 0, transform_translations: 0, transform_builds: 0,
                // @timer init
         }
     }
@@ -64,6 +70,11 @@ pub(crate) fn bytes<T: Drop>(v: &Vec<T>) -> usize {
 #[derive(Drop)]
 pub(crate) struct Refresh {
     pub shapes: Vec<obb::Rect>,
+    pub transforms: Vec<obb::Transform>,
+    // Keep traversal metadata contiguous. A no-contact pass can read
+    // these arrays without fetching polygon, material or filter records.
+    pub owners: Vec<usize>,
+    pub live: Vec<bool>,
     // Collider center and local X axis at the last contact refresh.
     pub poses: Vec<((i128, i128), (i128, i128))>,
     pub contacts: Vec<Contact>,
@@ -93,7 +104,8 @@ pub(crate) struct Workspace {
 impl Workspace {
     pub(crate) fn new() -> Self {
         Self {
-            refresh: Refresh { shapes: Vec::new(), poses: Vec::new(), contacts: Vec::new(), pairs: Vec::new(),
+            refresh: Refresh { shapes: Vec::new(), transforms: Vec::new(), owners: Vec::new(), live: Vec::new(),
+                               poses: Vec::new(), contacts: Vec::new(), pairs: Vec::new(),
                                passing: Vec::new(), count: 0 },
             flights: rigid::Flights::new(), solver: rigid_solver::Rows::new(), ccd: ccd::Scratch::new(),
             watched: Vec::new(), previous: Vec::new(), changed: Vec::new(), quiet: Vec::new(),
@@ -112,7 +124,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
     pub fn memory_stats(&self) -> MemoryStats {
         let w = &self.work;
         let r = &w.refresh;
-        let mut shapes = bytes(&r.shapes);
+        let mut shapes = bytes(&r.shapes).saturating_add(bytes(&r.transforms))
+            .saturating_add(bytes(&r.owners)).saturating_add(bytes(&r.live));
         for shape in r.shapes.iter() {
             shapes = shapes.saturating_add(bytes(&shape.edges)).saturating_add(bytes(&shape.seams));
         }
@@ -127,7 +140,8 @@ impl<B: BroadPhase> IndexedWorld<B> {
             solver_bytes: w.solver.bytes().saturating_add(bytes(&w.watched))
                 .saturating_add(bytes(&w.axes)).saturating_add(bytes(&w.active)).saturating_add(bytes(&w.order)),
             ccd_bytes: w.ccd.bytes(),
-            other_bytes: bytes(&w.previous).saturating_add(bytes(&w.changed)).saturating_add(bytes(&w.quiet))
+            other_bytes: self.index.backend.proxy_cache_bytes()
+                .saturating_add(bytes(&w.previous)).saturating_add(bytes(&w.changed)).saturating_add(bytes(&w.quiet))
                 .saturating_add(bytes(&w.loads)).saturating_add(bytes(&w.normals)),
         }
     }

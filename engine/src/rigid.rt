@@ -275,13 +275,21 @@ pub(crate) fn advance<I: Integrator, B: BroadPhase>(
             *flights.paths.get_mut(slot).expect("path") = path;
         }
     }
-    let shapes = &mut work.refresh.shapes;
-    crate::obb::fit(shapes, flights.paths.len());
+    if work.refresh.transforms.len() != flights.paths.len() {
+        crate::obb::reset(bodies, spins, states, colliders, &mut work.refresh);
+    }
     // @phase sweeps
-    let moving = ccd::publish(flights.paths.as_slice(), states, duration, index, colliders, shapes.as_mut_slice());
+    let moving = ccd::sweep(flights.paths.as_slice(), duration, index.bounds.as_mut_slice(),
+                            colliders, &mut work.refresh, profile);
+    if moving {
+        // @phase sweep_index
+        index.publish(work.refresh.live.as_slice());
+        // @phase sweep_pairs
+        index.sync_pairs();
+    }
     // @phase ccd
     let time = ccd::earliest(flights.paths.as_slice(), solids, states, duration, limits, stats,
-                             index, colliders, tracker, &mut work.ccd, shapes.as_mut_slice(), moving);
+                             index, colliders, tracker, &mut work.ccd, &mut work.refresh, moving, profile);
     // @phase motion
     let shortened = time < duration && !saved.is_empty();
     if shortened {

@@ -1094,7 +1094,16 @@ Rigid worlds use [dynamic AABB trees](engine/src/tree.rt) to find
 potential collisions. One tree holds a leaf per moving collider and another holds the
 walls. Each tree uses pooled nodes, perimeter-based insertion and local
 balancing rotations. Moving proxies get 1/16 world unit of padding per
-side so that small movements can reuse the same leaf.
+side so that small movements can reuse the same leaf. After an edit,
+the tree regroups overlapping branches along the affected path when
+doing so reduces their combined perimeter and preserves balance.
+
+The tree caches overlaps between padded leaves. A new, removed or
+reinserted leaf updates its potential pairs. Each sweep and contact
+refresh still checks the current bounds against those neighbors, so
+two colliders can meet or separate inside the padding. A collider with
+more than 64 lower-ID neighbors or 64 walls uses a direct tree search
+for that list. This bounds cache storage without capping collisions.
 
 Scene validation, edits, contact refresh and continuous collision
 detection share the index. Each sweep publishes bounds for all remaining
@@ -1228,6 +1237,10 @@ safe. `Bounds` uses inclusive left, bottom, right and top coordinates in
 raw Q16.16 units with 30 extra fractional bits. The engine handles ordering
 and exact shape tests. The optional `cast` method can prune candidates
 along a path. Its default implementation queries the swept bounds.
+Backends may implement `sync_pairs` and `pairs` to reuse potential pairs.
+The engine calls `sync_pairs` after publishing all proxies for a pass.
+By default `pairs` delegates to `query`. Scene validation and spatial
+queries work independently of the pair cache.
 
 `//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
 for the CLI. From this repository, build the library with
@@ -1466,8 +1479,10 @@ The last four fields report the tick's
 average force on A, direct torque and signed motor effort in Q16.16.
 
 The `Q` work counters cover both sweeps and contact refreshes. They reset
-at the start of each step. Visits count tree nodes or exhaustive slots.
-Candidates count unique hits per query. Height counts edges. Perimeter
+at the start of each step. Queries count tree searches or exhaustive
+scans. Visits count tree nodes or exhaustive slots. Candidates count
+unique hits returned to each caller, including hits from cached lists.
+A step can have candidates with zero searches. Height counts edges. Perimeter
 ratios are the sum of all node perimeters divided by the root perimeter,
 scaled by 1000. `World::broad_phase_stats()` returns work counters.
 `World::broad_phase_quality(wall)` computes height and ratio on demand.

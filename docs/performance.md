@@ -60,6 +60,10 @@ The benchmark makes separate runs for end-to-end timing and profiling.
 - `work`, `broad_phase` and `totals` sum one rollout. The tool checks
   work counts and tracked capacity for agreement across repeats. Inspect
   CCD safety limits and state hashes before accepting a timing change.
+- Tree `queries` count searches to update potential pairs and direct
+  searches for dense lists. Cached pairs can contribute `candidates`
+  without any tree visits. Compare `reinserts` and step times alongside
+  visits to see how much work moving proxies require.
 - `peak_tracked_bytes` is the largest sum of the seven tracked categories
   at a tick boundary. `final_capacity_bytes` gives the final breakdown.
   `capacity_growth_ticks_after_first` counts ticks when any category grew
@@ -118,18 +122,20 @@ element size on the current target, including unused slots.
 | CCD | Interval stack, physical and sensor hits, sensor candidates, frozen-island flags and budgets |
 | Other | Previous positions, activation flags, quiet timers, gravity loads and AABB normals |
 
-This is a partial view of retained storage. It excludes the index, source
-collider geometry, solids, event queues, stack space, allocator metadata
-and short-lived geometry such as individual pair search endpoints. It
-cannot establish total heap use or a count of allocator calls.
+This is a partial view of retained storage. It excludes the index and its
+pair cache, source collider geometry, solids, event queues, stack space,
+allocator metadata and short-lived geometry such as individual pair search
+endpoints. It cannot establish total heap use or a count of allocator calls.
 
 Worlds retain working buffers for reuse. Call `world.release_scratch()`
 between episodes to discard these buffers after an unusually large scene.
 The next step refills them. Current contacts, active pairs, cached loads and
-stable IDs remain live. Forks and restored snapshots start with empty
-scratch and zeroed step counters. Existing EVSN format 2 bytes still encode
-a joint's five impulses with a length prefix. The profiler and spare
-capacity have no representation in the state hash.
+stable IDs remain live. Forks copy the potential pairs. Restoring a snapshot
+rebuilds them from the validated tree without adding to the saved work
+counters. Both start with empty simulation scratch and zeroed step
+counters. EVSN format 2 still encodes a joint's five impulses with a
+length prefix. The profiler and spare capacity have no representation in
+the state hash.
 
 Use `--check-rollback` to compare the running world's next snapshot against
 a fork, a rewound branch and a fresh decode at each tick. For timing runs,

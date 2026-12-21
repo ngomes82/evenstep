@@ -17,7 +17,8 @@ def sparse(launcher):
             assert 0 < q["body_height"] <= 2 * count.bit_length(), q
             assert q["body_ratio"] > 1000 and q["wall_height"] == 0, q
             assert q["candidates"] == q["reinserts"] == 0, q
-            assert 0 < q["visits"] < count * (count - 1) // 2, q
+            # Three ticks of drift fit inside the initial padded leaves.
+            assert q["queries"] == q["visits"] == 0, q
             assert frames[tick]["stats"]["pairs"] == 0, frames[tick]["stats"]
         scan = replay(launcher, 1, bodies, stats=True, broad_phase="exhaustive")[1]
         assert scan["stats"]["pairs"] == count * (count - 1) // 2, scan["stats"]
@@ -25,10 +26,47 @@ def sparse(launcher):
     replay(launcher, 0, [box()], broad_phase="missing", invalid=True)
 
 
+def cached_pairs(launcher):
+    # Neither tight AABB initially reaches the opposite fat leaf. Both
+    # bodies can still touch and separate without any proxy reinsertion.
+    speed = 1500 * 60
+    bodies = [box(vx=speed), box(2 * ONE + 6000, vx=-speed)]
+    trace = replay(launcher, 3, bodies, (3, "velocity", 0, -speed, 0, 0),
+                   (3, "velocity", 1, speed, 0, 0),
+                   colliders=[("filter", 0, 1, 1, 0, 1)], report=True, stats=True)
+    assert "E" not in trace[1] and trace[2]["E"] == [(1, 0, 0, 1, 1)], trace
+    assert trace[3]["E"] == [(1, 0, 0, 1, 0)] and "S" not in trace[3], trace
+    for tick in (1, 2, 3):
+        q = trace[tick]["broad"]
+        assert q["reinserts"] == q["visits"] == q["queries"] == 0, q
+
+    # With the filter removed the same pair needs a physical CCD hit.
+    hit = replay(launcher, 2, bodies, stats=True)[2]
+    assert hit["stats"]["impacts"] == 1 and hit["P"] and not hit["limited"], hit
+    assert hit["broad"]["queries"] == 0 and hit["broad"]["candidates"] > 0, hit
+
+    # Static geometry has no padding. Check the moving leaf's full range.
+    trace = replay(launcher, 2, [box(-ONE - 3000, vx=speed)], wall=(0, -ONE, ONE, ONE),
+                   colliders=[("wall-filter", 0, 1, 1, 0, 1)], report=True, stats=True)
+    assert "E" not in trace[1] and trace[2]["E"] == [(0, 0, 1, 1, 1)], trace
+    assert trace[2]["broad"]["visits"] == 0, trace[2]
+
+    # One high-ID sensor exceeds the row cache. Removing lower IDs brings
+    # it back under the cap without dropping, duplicating or reordering hits.
+    bodies = [box((i - 33) * ONE, w=ONE // 8) for i in range(66)]
+    bodies.append(box(w=40 * ONE))
+    trace = replay(launcher, 3, bodies, (1, "remove", 0), (2, "remove", 1),
+                   colliders=[("filter", 66, 1, 1, 0, 1)], report=True, stats=True)
+    for t in (1, 2):
+        assert trace[t]["E"] == [(66, t - 1, 0, 1, 0)], trace[t]
+        assert trace[t]["S"] == [(66, i, 0) for i in range(t, 66)], trace[t]
+    assert trace[1]["broad"]["visits"] > 0 and trace[3]["broad"]["visits"] == 0, trace[3]
+
+
 def edits(launcher):
     # Identical touching walls deliberately generate a long unordered list
     # of hits, with overlapping IDs in the dynamic and static namespaces.
-    walls = (-2 * ONE, -ONE, 2 * ONE, 0) * 31
+    walls = (-2 * ONE, -ONE, 2 * ONE, 0) * 67
     bodies = [box(y=ONE), box(x=5 * ONE, y=ONE), box(x=9 * ONE, y=ONE)]
     events = [(1, "remove-solid", 0), (1, "remove-solid", 15),
               (1, "remove-solid", 30), (1, "remove", 1),
@@ -36,7 +74,7 @@ def edits(launcher):
               (4, "remove", 0), (5, "remove", 2)]
     frames = replay(launcher, 5, bodies, *events, wall=walls, stats=True)
     for tick in (0, 1, 2, 3):
-        expected = [i for i in range(31) if tick == 0 or i not in (0, 15, 30)]
+        expected = [i for i in range(67) if tick == 0 or i not in (0, 15, 30)]
         rows = frames[tick]["P"]
         assert [p[1] for p in rows if p[2]] == [i for i in expected for _ in range(2)], rows
         assert [(p[0], p[1]) for p in rows if not p[2]] == ([(2, 0)] * 2 if tick == 2 else [])
@@ -116,6 +154,21 @@ def grid(count, mixed=False):
     return bodies
 
 
+def moving_grid(launcher):
+    # Every proxy moves, but only those leaving their padded bounds
+    # require a search. No grid neighbors are close enough to touch.
+    count, ticks = 256, 10
+    frames = replay(launcher, ticks, grid(count, True), stats=True, broad_phase="tree")
+    updates = 0
+    for frame in frames.values():
+        q = frame["broad"]
+        assert q["queries"] == q["reinserts"] and q["candidates"] == 0, q
+        assert not frame["P"] and not frame["limited"], frame
+        updates += q["queries"]
+    # Some boxes outgrow their padding more than once over ten ticks.
+    assert 0 < updates < count * ticks, updates
+
+
 def stress(launcher):
     for mixed in (False, True):
         bodies = grid(10_000, mixed)
@@ -124,15 +177,18 @@ def stress(launcher):
         q = f["broad"]
         assert len(f["B"]) == len(bodies) and not f["P"] and not f["limited"]
         assert q["body_height"] <= 2 * len(bodies).bit_length() and q["candidates"] == 0, q
+        assert q["visits"] == q["queries"] == 0, q
         assert all(f["B"][i][0] == b[0] + 3 for i, b in enumerate(bodies))
 
 
 if __name__ == "__main__":
     sparse(sys.argv[1])
+    cached_pairs(sys.argv[1])
+    moving_grid(sys.argv[1])
     edits(sys.argv[1])
     sleeper(sys.argv[1])
     randomized(sys.argv[1])
     if "--stress" in sys.argv[2:]:
         stress(sys.argv[1])
-    print("Broad-phase ordering, edits, sleeping proxies and swept candidates match.")
+    print("Cached pairs, moving proxies, dense fallback, edits and swept candidates match.")
 

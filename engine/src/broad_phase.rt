@@ -59,6 +59,16 @@ pub trait BroadPhase: Drop {
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats);
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
              stats: &mut BroadPhaseStats);
+    /// Finish publishing a set of proxies before enumerating simulation
+    /// pairs. Derived caches must be reproducible from the live proxies.
+    fn sync_pairs(&mut self, _stats: &mut BroadPhaseStats) {}
+    /// Optional acceleration for a published body against walls or lower
+    /// collider IDs. Arbitrary spatial queries and validation use query.
+    fn pairs(&mut self, _id: usize, wall: bool, bounds: Bounds, end: usize,
+             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
+        stats.queries = stats.queries.saturating_add(1);
+        self.query(wall, bounds, end, out, stats);
+    }
     /// Optional cast acceleration. A region query is always a safe fallback.
     fn cast(&mut self, wall: bool, start: Bounds, delta: (i128, i128), end: usize,
             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
@@ -200,6 +210,21 @@ impl<B: BroadPhase> Index<B> {
 
     pub(crate) fn remove(&mut self, wall: bool, id: usize) {
         self.backend.remove(wall, id, &mut self.stats);
+    }
+
+    pub(crate) fn sync_pairs(&mut self) {
+        self.backend.sync_pairs(&mut self.stats);
+    }
+
+    pub(crate) fn pairs(&mut self, id: usize, wall: bool, end: usize) -> &[usize] {
+        self.hits.clear();
+        if end > 0 {
+            let area = self.body_bounds(id);
+            self.backend.pairs(id, wall, area, end, &mut self.hits, &mut self.stats);
+            canonical(&mut self.hits, end);
+            self.stats.candidates = self.stats.candidates.saturating_add(self.hits.len() as u64);
+        }
+        self.hits.as_slice()
     }
 
     // External queries may reuse scratch storage but must leave the

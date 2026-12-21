@@ -466,6 +466,7 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, 
     for (a, r) in boxes.iter().enumerate() {
         if colliders.live(a) && states.get(colliders.owner(a)).expect("owner").live { index.update(false, a, bounds(r)); }
     }
+    index.sync_pairs();
     let next = &mut work.contacts;
     let pairs = &mut work.pairs;
     let passing = &mut work.passing;
@@ -475,8 +476,7 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, 
     for (a, r) in boxes.iter().enumerate() {
         if !colliders.live(a) || !states.get(colliders.owner(a)).expect("owner").live { continue; }
         let dynamic = states.get(colliders.owner(a)).expect("owner").dynamic();
-        let area = index.body_bounds(a);
-        for b in index.query(true, area, solids.len()).iter() {
+        for b in index.pairs(a, true, solids.len()).iter() {
             let target = wall(*b, solids, colliders);
             if let Some(edge) = colliders.edge(*b) {
                 if !edge.front(r.center) || tracker.passes(a, *b) {
@@ -486,7 +486,7 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut crate::profile::Refresh, 
             }
             detect(next, pairs, colliders, a, *b, true, r, &target, dynamic);
         }
-        for b in index.query(false, area, a).iter() {
+        for b in index.pairs(a, false, a).iter() {
             let responsive = dynamic || states.get(colliders.owner(*b)).expect("peer").dynamic();
             detect(next, pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
         }

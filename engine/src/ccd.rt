@@ -145,6 +145,11 @@ impl Path {
 
     fn pose(&self, t: i64) -> Pose {
         let time = self.elapsed.saturating_add(t);
+        if time == 0 { return self.start; }
+        if time == self.duration {
+            return (self.start.0.saturating_add(self.delta.0), self.start.1.saturating_add(self.delta.1),
+                    self.start.2.saturating_add(self.delta.2));
+        }
         (self.start.0.saturating_add(offset(self.delta.0, self.curve.0, time, self.duration)),
          self.start.1.saturating_add(offset(self.delta.1, self.curve.1, time, self.duration)),
          self.start.2.saturating_add(offset(self.delta.2, self.curve.2, time, self.duration)))
@@ -184,10 +189,21 @@ impl Path {
     // Bound each corner's departure from its endpoint chord with the
     // same translation and rotation error bounds as the interval search.
     // pose() includes elapsed time on flights reused across impact splits.
-    fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect) -> Bounds {
-        self.resample(0, r, colliders);
-        let start = obb::bounds(r);
-        if self.stationary() { return start; }
+    fn swept(&self, span: i64, colliders: &Colliders, r: &mut Rect, published: Bounds) -> Bounds {
+        // After a refresh the index holds tight bounds for the public pose.
+        // A fractional carry or a previously split flight can start elsewhere.
+        let aligned = self.elapsed == 0 && self.start.0 % UNIT == 0
+            && self.start.1 % UNIT == 0 && self.start.2 % UNIT == 0;
+        if self.stationary() {
+            self.resample(0, r, colliders);
+            return if aligned { published } else { obb::bounds(r) };
+        }
+        let start = if aligned { published } else {
+            self.resample(0, r, colliders);
+            obb::bounds(r)
+        };
+        // Leave the endpoint in the shared shape buffer. Only a shorter
+        // accepted flight needs another transform before contact refresh.
         self.resample(span, r, colliders);
         let end = obb::bounds(r);
         let bend = self.angular_bound(span).saturating_add(12);
@@ -563,21 +579,28 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
             break;
         }
     }
-    if !moving { return duration; }
+    if !moving {
+        for (path, r) in paths.iter().zip(shapes.iter_mut()) {
+            path.resample(0, r, colliders);
+        }
+        return duration;
+    }
     // Publish every remaining trajectory before querying any pair.
     // Two moving bodies may meet outside both of their starting bounds.
     for (id, path) in paths.iter().enumerate() {
         if colliders.live(id) && states.get(colliders.owner(id)).expect("body").live {
-            index.update(false, id, path.swept(duration, colliders, shapes.get_mut(id).expect("shape")));
+            let area = path.swept(duration, colliders, shapes.get_mut(id).expect("shape"), index.body_bounds(id));
+            index.update(false, id, area);
         }
     }
+    index.sync_pairs();
     for (id, a) in paths.iter().enumerate() {
         let owner = colliders.owner(id);
         let state = states.get(owner).expect("owner");
         if !colliders.live(id) || !state.live { continue; }
         let area = index.body_bounds(id);
         if !state.sleeping && !state.frozen && !a.stationary() {
-            for b in index.query(true, area, solids.len()).iter() {
+            for b in index.pairs(id, true, solids.len()).iter() {
                 if let Some(edge) = colliders.edge(*b) {
                     if tracker.passes(id, *b) { continue; }
                     if !edge.front(a.shape(0, colliders).center) {
@@ -593,7 +616,7 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
                        limits, stats, colliders.sides(id, true, *b), &mut scratch.pending, colliders);
             }
         }
-        for peer in index.query(false, area, id).iter() {
+        for peer in index.pairs(id, false, id).iter() {
             let other = states.get(colliders.owner(*peer)).expect("peer");
             let b = paths.get(*peer).expect("peer path");
             if a.stationary() && b.stationary() { continue; }
@@ -613,6 +636,11 @@ pub(crate) fn earliest<B: BroadPhase>(paths: &[Path], solids: &[Aabb], states: &
         } else {
             let b = paths.get(pair.collider_b).expect("sensor peer");
             observe(a, b, pair, best.time, limits, tracker, stats, &mut scratch.observed, &mut scratch.pending, colliders);
+        }
+    }
+    if best.time < duration {
+        for (path, r) in paths.iter().zip(shapes.iter_mut()) {
+            if !path.stationary() { path.resample(best.time, r, colliders); }
         }
     }
     best.time

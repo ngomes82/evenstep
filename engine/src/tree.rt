@@ -51,12 +51,41 @@ pub(crate) struct Tree {
     pub(crate) free: Vec<usize>,
     pub(crate) leaves: Vec<usize>,
     pub(crate) stack: Vec<usize>,
+    // Deduplicate edits until all tight or swept bounds are published.
+    pub(crate) changed: Vec<bool>,
+    pub(crate) moved: Vec<usize>,
 }
 
 impl Tree {
     fn new() -> Self {
         Self { root: NONE, nodes: Vec::new(), free: Vec::new(),
-               leaves: Vec::new(), stack: Vec::new() }
+               leaves: Vec::new(), stack: Vec::new(), changed: Vec::new(), moved: Vec::new() }
+    }
+
+    fn mark(&mut self, id: usize) {
+        while self.changed.len() <= id { self.changed.push(false); }
+        let flag = self.changed.get_mut(id).expect("proxy flag");
+        if !*flag {
+            *flag = true;
+            self.moved.push(id);
+        }
+    }
+
+    fn dirty(&self, id: usize) -> bool {
+        if let Some(flag) = self.changed.get(id) { *flag } else { false }
+    }
+
+    fn finish(&mut self) {
+        for id in self.moved.iter() {
+            *self.changed.get_mut(*id).expect("proxy flag") = false;
+        }
+        self.moved.clear();
+    }
+
+    fn proxy(&self, id: usize) -> Option<Bounds> {
+        let slot = *self.leaves.get(id)?;
+        if slot == NONE { return None; }
+        Some(self.node(slot).bounds)
     }
 
     fn node(&self, index: usize) -> &Node {
@@ -148,9 +177,52 @@ impl Tree {
         tall
     }
 
+    fn merged_cost(&self, a: usize, b: usize) -> i128 {
+        cost(union(self.node(a).bounds, self.node(b).bounds))
+    }
+
+    // Height balancing alone can leave two branches covering the same
+    // region. Rebuild only overlapping branches on the edited path. Keep
+    // the parent, leaf handles and subtree height. A tie keeps the old tree.
+    fn refine(&mut self, root: usize, stats: &mut BroadPhaseStats) {
+        let left = self.node(root).left;
+        let right = self.node(root).right;
+        let l = self.node(left);
+        let r = self.node(right);
+        if !overlaps(l.bounds, r.bounds) { return; }
+        if l.height == r.height {
+            if l.height == 0 { return; }
+            // For two AVL siblings of equal height, the four grandchildren
+            // differ by at most one level. All three pairings are legal.
+            let (a, b, c, d) = (l.left, l.right, r.left, r.right);
+            let current = cost(l.bounds).saturating_add(cost(r.bounds));
+            let across = self.merged_cost(a, c).saturating_add(self.merged_cost(b, d));
+            let diagonal = self.merged_cost(a, d).saturating_add(self.merged_cost(b, c));
+            if current <= across && current <= diagonal { return; }
+            let (x, y) = if across <= diagonal { (c, d) } else { (d, c) };
+            self.join(left, a, x);
+            self.join(right, b, y);
+            self.join(root, left, right);
+        } else {
+            // Exchange a grandchild with its uncle only at equal height.
+            let (tall, short) = if l.height > r.height { (left, right) } else { (right, left) };
+            let (a, b) = (self.node(tall).left, self.node(tall).right);
+            let height = self.node(short).height;
+            let current = cost(self.node(tall).bounds);
+            let ca = if self.node(a).height == height { self.merged_cost(b, short) } else { current };
+            let cb = if self.node(b).height == height { self.merged_cost(a, short) } else { current };
+            if current <= ca && current <= cb { return; }
+            let (up, stay) = if ca <= cb { (a, b) } else { (b, a) };
+            self.join(tall, stay, short);
+            self.join(root, tall, up);
+        }
+        stats.rotations = stats.rotations.saturating_add(1);
+    }
+
     fn repair(&mut self, mut root: usize, stats: &mut BroadPhaseStats) {
         while root != NONE {
             let top = self.balance(root, stats);
+            self.refine(top, stats);
             root = self.node(top).parent;
         }
     }
@@ -164,9 +236,14 @@ impl Tree {
             if node.left == NONE { return index; }
             let a = self.node(node.left);
             let b = self.node(node.right);
-            let ca = cost(union(bounds, a.bounds)).saturating_sub(cost(a.bounds));
-            let cb = cost(union(bounds, b.bounds)).saturating_sub(cost(b.bounds));
-            let left = if ca != cb { ca < cb } else if a.height != b.height {
+            let base_a = cost(a.bounds);
+            let base_b = cost(b.bounds);
+            let ca = cost(union(bounds, a.bounds)).saturating_sub(base_a);
+            let cb = cost(union(bounds, b.bounds)).saturating_sub(base_b);
+            // For equal enlargement, prefer the tighter enclosing branch.
+            let left = if ca != cb { ca < cb } else if base_a != base_b {
+                base_a < base_b
+            } else if a.height != b.height {
                 a.height < b.height
             } else { node.left < node.right };
             index = if left { node.left } else { node.right };
@@ -206,20 +283,22 @@ impl Tree {
     fn update(&mut self, id: usize, bounds: Bounds, margin: i128, stats: &mut BroadPhaseStats) {
         while self.leaves.len() <= id { self.leaves.push(NONE); }
         let leaf = *self.leaves.get(id).expect("proxy slot");
-        let fat = expand(bounds, margin, margin);
         if leaf == NONE {
-            let index = self.allocate(Node::leaf(fat, id));
+            let index = self.allocate(Node::leaf(expand(bounds, margin, margin), id));
             *self.leaves.get_mut(id).expect("proxy slot") = index;
             self.attach(index, stats);
+            self.mark(id);
             return;
         }
         let old = self.node(leaf).bounds;
         // Retain a useful fat proxy, but shrink a long obsolete sweep
         // once the object slows down or teleports to a smaller region.
-        if contains(old, bounds) && cost(old) <= cost(fat).saturating_mul(2) { return; }
+        if contains(old, bounds)
+            && cost(old) <= cost(bounds).saturating_add(margin.saturating_mul(4)).saturating_mul(2) { return; }
         self.detach(leaf, stats);
-        self.edit(leaf).bounds = fat;
+        self.edit(leaf).bounds = expand(bounds, margin, margin);
         self.attach(leaf, stats);
+        self.mark(id);
         stats.reinserts = stats.reinserts.saturating_add(1);
     }
 
@@ -230,6 +309,7 @@ impl Tree {
                 *slot = NONE;
                 self.detach(leaf, stats);
                 self.release(leaf);
+                self.mark(id);
             }
         }
     }
@@ -268,16 +348,108 @@ impl Tree {
     }
 }
 
+// A pair can enter and leave contact without either padded leaf changing.
+// The higher collider ID owns the pair. Each list uses its 65th entry
+// as an overflow marker and falls back to a direct tree search.
+const CACHE_LIMIT: usize = 64;
+
+#[derive(Drop)]
+pub(crate) struct Neighbors {
+    pub(crate) bodies: Vec<usize>,
+    pub(crate) walls: Vec<usize>,
+}
+
+fn remember(rows: &mut [Neighbors], populated: &mut Vec<usize>, owner: usize, wall: bool, id: usize) {
+    let row = rows.get_mut(owner).expect("owner");
+    if row.bodies.is_empty() && row.walls.is_empty() { populated.push(owner); }
+    let ids = if wall { &mut row.walls } else { &mut row.bodies };
+    let mut i = ids.len();
+    if i > CACHE_LIMIT { return; }
+    ids.push(id);
+    // Neighbor discovery is unique. Sort once for all future reads.
+    while i > 0 {
+        let previous = *ids.get(i.saturating_sub(1)).expect("previous neighbor");
+        if previous <= id { break; }
+        *ids.get_mut(i).expect("neighbor") = previous;
+        i = i.saturating_sub(1);
+    }
+    *ids.get_mut(i).expect("neighbor") = id;
+}
+
+fn prune(ids: &mut Vec<usize>, tree: &Tree) {
+    if tree.moved.is_empty() { return; }
+    let mut keep = 0usize;
+    for i in 0..ids.len() {
+        let id = *ids.get(i).expect("neighbor");
+        if !tree.dirty(id) {
+            if keep != i { *ids.get_mut(keep).expect("kept neighbor") = id; }
+            keep = keep.saturating_add(1);
+        }
+    }
+    while ids.len() > keep { let _ = ids.pop(); }
+}
+
+// Query changed bodies in both directions. If both endpoints changed,
+// only the higher endpoint records the pair.
+fn discover(bodies: &mut Tree, walls: &mut Tree, rows: &mut [Neighbors],
+            populated: &mut Vec<usize>, hits: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
+    let count = bodies.leaves.len();
+    let fixed = walls.leaves.len();
+    for i in 0..bodies.moved.len() {
+        let id = *bodies.moved.get(i).expect("changed body");
+        if let Some(area) = bodies.proxy(id) {
+            if count > 1 {
+                hits.clear();
+                stats.queries = stats.queries.saturating_add(1);
+                bodies.query(area, (0, 0), count, hits, stats);
+                for peer in hits.iter() {
+                    if *peer < id {
+                        remember(rows, populated, id, false, *peer);
+                    } else if *peer > id && !bodies.dirty(*peer) {
+                        remember(rows, populated, *peer, false, id);
+                    }
+                }
+            }
+            if walls.root != NONE {
+                hits.clear();
+                stats.queries = stats.queries.saturating_add(1);
+                walls.query(area, (0, 0), fixed, hits, stats);
+                for wall in hits.iter() { remember(rows, populated, id, true, *wall); }
+            }
+        }
+    }
+    // New geometry can also affect unchanged or sleeping bodies.
+    if bodies.moved.len() == count || bodies.root == NONE { return; }
+    for id in walls.moved.iter() {
+        if let Some(area) = walls.proxy(*id) {
+            hits.clear();
+            stats.queries = stats.queries.saturating_add(1);
+            bodies.query(area, (0, 0), count, hits, stats);
+            for peer in hits.iter() {
+                if !bodies.dirty(*peer) {
+                    remember(rows, populated, *peer, true, *id);
+                }
+            }
+        }
+    }
+}
+
 /// Default backend. Static geometry has exact proxies. Moving shapes get
 /// padding of 1/16 world unit on each side to absorb small movements.
 #[derive(Drop)]
 pub struct DynamicTree {
     pub(crate) bodies: Tree,
     pub(crate) walls: Tree,
+    pub(crate) neighbors: Vec<Neighbors>,
+    pub(crate) populated: Vec<usize>,
+    pub(crate) hits: Vec<usize>,
 }
 
 impl DynamicTree {
-    pub fn new() -> Self { Self { bodies: Tree::new(), walls: Tree::new() } }
+    pub fn new() -> Self {
+        Self { bodies: Tree::new(), walls: Tree::new(), neighbors: Vec::new(),
+               populated: Vec::new(), hits: Vec::new() }
+    }
 }
 
 impl BroadPhase for DynamicTree {
@@ -291,6 +463,65 @@ impl BroadPhase for DynamicTree {
 
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats) {
         if wall { self.walls.remove(id, stats); } else { self.bodies.remove(id, stats); }
+    }
+
+    fn sync_pairs(&mut self, stats: &mut BroadPhaseStats) {
+        // Newly allocated slots and decoded trees both start without rows.
+        while self.neighbors.len() < self.bodies.leaves.len() {
+            let id = self.neighbors.len();
+            self.neighbors.push(Neighbors { bodies: Vec::new(), walls: Vec::new() });
+            if self.bodies.proxy(id).is_some() { self.bodies.mark(id); }
+        }
+        if self.bodies.moved.is_empty() && self.walls.moved.is_empty() { return; }
+        // A dense row omits neighbors. Rebuild it on edits so it can
+        // safely return to cached reads when the overlap count drops.
+        for id in self.populated.iter() {
+            let row = self.neighbors.get(*id).expect("populated row");
+            if row.bodies.len() > CACHE_LIMIT || row.walls.len() > CACHE_LIMIT {
+                self.bodies.mark(*id);
+            }
+        }
+        // In a sparse world, moving one proxy should not sweep the entire
+        // slot table. Only rows containing old edges can need pruning.
+        let mut keep = 0usize;
+        for i in 0..self.populated.len() {
+            let id = *self.populated.get(i).expect("populated row");
+            let row = self.neighbors.get_mut(id).expect("owner");
+            if self.bodies.dirty(id) {
+                row.bodies.clear();
+                row.walls.clear();
+            } else {
+                prune(&mut row.bodies, &self.bodies);
+                prune(&mut row.walls, &self.walls);
+                if !row.bodies.is_empty() || !row.walls.is_empty() {
+                    *self.populated.get_mut(keep).expect("retained row") = id;
+                    keep = keep.saturating_add(1);
+                }
+            }
+        }
+        while self.populated.len() > keep { let _ = self.populated.pop(); }
+        discover(&mut self.bodies, &mut self.walls, self.neighbors.as_mut_slice(),
+                 &mut self.populated, &mut self.hits, stats);
+        self.bodies.finish();
+        self.walls.finish();
+    }
+
+    fn pairs(&mut self, id: usize, wall: bool, bounds: Bounds, end: usize,
+             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
+        let row = self.neighbors.get(id).expect("published proxy");
+        let ids = if wall { &row.walls } else { &row.bodies };
+        let tree = if wall { &mut self.walls } else { &mut self.bodies };
+        if ids.len() > CACHE_LIMIT {
+            stats.queries = stats.queries.saturating_add(1);
+            tree.query(bounds, (0, 0), end, out, stats);
+            return;
+        }
+        // Preserve the original tight-owner versus padded-peer test.
+        for peer in ids.iter() {
+            if *peer < end && overlaps(bounds, tree.proxy(*peer).expect("live neighbor")) {
+                out.push(*peer);
+            }
+        }
     }
 
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,

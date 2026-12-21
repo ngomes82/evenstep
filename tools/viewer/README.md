@@ -24,6 +24,25 @@ on the same host. **Ctrl+C** stops the server.
 The default [tower scene](tower-strike.txt) has 14 dynamic bodies and three static
 walls. At normal speed, 600 ticks take ten seconds if the source keeps up.
 
+### Inspect step cost
+
+```sh
+python3 tools/viewer/serve.py --demo wheel-suspension --profile
+```
+
+For a breakdown by physics phase, the separate
+[profiler](../profiler/README.md) accepts these same scene files.
+
+After tick zero the **Step profile** panel shows engine time, substeps,
+CCD flights, contact refreshes, solver calls, contact and joint rows, row
+visits, CCD intervals and selected vector capacities. Pause and step
+through an impact to compare its cost with adjacent ticks. Browser drawing
+and playback speed are outside the timer. For a recorded stream, supply
+`--profile` when the CSV contains `PF`, `PW` and `PM` rows. See the
+[profiling guide](../../docs/performance.md) for workloads and units.
+
+### Choose a scene
+
 To switch scenes, stop the server, start it with a different `--demo` name
 and reload the page. Try the [contact demos](#contact-demos),
 [body motion demos](#body-motion-demos),

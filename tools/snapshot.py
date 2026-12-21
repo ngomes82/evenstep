@@ -121,6 +121,10 @@ class Reader:
             return self.read(("i32", "i32"))
         if kind == "Bounds":
             return self.read(("i128",) * 4)
+        if kind == "JointCache":
+            if self.read("usize") != 5:
+                raise ValueError("invalid joint cache length")
+            return self.read(("i128",) * 5)
         if kind not in self.records:
             raise ValueError(f"unknown snapshot record {kind}")
         result = {}

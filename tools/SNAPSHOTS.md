@@ -5,11 +5,16 @@ self-contained for a world at a public API boundary. The
 [replay commands](../README.md#save-once-try-two-actions) and the library
 use the same encoding. Both persistent AABB scenes and rigid scenes support it.
 
-Evenstep v0.8.14 writes format 2. It preserves the gear ratio and reference
+Evenstep v0.8.14 introduced format 2. It preserves the gear ratio and reference
 phase, suspension and drive settings, fractional ramp setpoint, break limits
 and the ordered `world.breaks` events for the current tick. A live ramp
 stores its Q16.16 speed multiplied by `60 × 2³⁰` so even very small speed
 increments survive rollback.
+
+v0.8.15 keeps format 2. The inline joint cache still writes a length of
+five followed by five signed 128-bit loads. Per-step profiling counters,
+clock readings and reusable buffers are excluded from snapshots and
+state hashes. Forked and restored worlds allocate their own buffers on demand.
 
 The engine and inspector can read format 1 from v0.8.13. Fields with a
 default in the codec take that value when reading an older file. Existing

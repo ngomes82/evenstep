@@ -112,7 +112,7 @@ pub fn shape_inertia(body: &Body, spin: &Spin) -> i128 {
 }
 
 pub(crate) fn acceleration(body: &Body, spin: &Spin) -> i32 {
-    if spin.locks.rotation { return 0; }
+    if spin.locks.rotation || spin.torque == 0 { return 0; }
     velocity(spin.torque.saturating_mul(3).saturating_mul(ONE)
         .saturating_mul(ONE).saturating_mul(ONE), shape_moment(body, spin))
 }

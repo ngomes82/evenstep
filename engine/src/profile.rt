@@ -1,0 +1,153 @@
+//! Diagnostics and reusable storage. Nothing here is an input to a solve.
+//! Wall clock measurements belong to the replay executable.
+
+use crate::broad_phase::BroadPhase;
+use crate::collider::ContactPair;
+use crate::contacts::Contact;
+use crate::scene::IndexedWorld;
+use crate::{ccd, constraints, dynamics, obb, rigid, rigid_solver};
+
+/// Work performed in the last public step. A two-point contact is one
+/// block row. An instantaneous impact pass counts as another solve.
+#[derive(Drop)]
+pub struct StepStats {
+    pub substeps: u64,
+    pub flights: u64,
+    pub refreshes: u64,
+    pub solves: u64,
+    pub contact_rows: u64,
+    pub joint_rows: u64,
+    pub row_visits: u64,
+    /// Successful exact-pose manifold lookups. A cold branch starts empty.
+    pub manifold_reuses: u64,
+    /// Exact pose hits, translations and full builds of the shared
+    /// collider transforms during flights and contact refreshes.
+    pub transform_reuses: u64,
+    pub transform_translations: u64,
+    pub transform_builds: u64,
+    /// Physical and sensor searches answered by the linear slab test.
+    pub linear_sweeps: u64,
+    /// Prepared contact rows whose geometry and mass coefficients survived.
+    pub prepared_reuses: u64,
+    // @timer field
+}
+
+impl StepStats {
+    pub(crate) fn empty() -> Self {
+        Self { substeps: 0, flights: 0, refreshes: 0, solves: 0, contact_rows: 0,
+               joint_rows: 0, row_visits: 0, manifold_reuses: 0,
+               transform_reuses: 0, transform_translations: 0, transform_builds: 0,
+               linear_sweeps: 0, prepared_reuses: 0,
+               // @timer init
+        }
+    }
+
+    pub(crate) fn solve(&mut self, contacts: usize, joints: usize, iterations: u32, direct: usize) {
+        self.solves = self.solves.saturating_add(1);
+        self.contact_rows = self.contact_rows.saturating_add(contacts as u64);
+        self.joint_rows = self.joint_rows.saturating_add(joints as u64);
+        let rows = (contacts.saturating_sub(direct) as u64).saturating_add(joints as u64);
+        self.row_visits = self.row_visits.saturating_add(direct as u64)
+            .saturating_add(rows.saturating_mul(iterations as u64));
+    }
+}
+
+/// Selected vector capacities in bytes, including spare slots and the
+/// refresh buffer's transformed vertices. Excludes source geometry, tree
+/// nodes, allocator overhead and stack space.
+#[derive(Drop)]
+pub struct MemoryStats {
+    pub body_bytes: usize,
+    pub joint_bytes: usize,
+    pub contact_bytes: usize,
+    pub flight_bytes: usize,
+    pub solver_bytes: usize,
+    pub ccd_bytes: usize,
+    pub other_bytes: usize,
+}
+
+pub(crate) fn bytes<T: Drop>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+// Both buffers in each pair are owned by the same world. Reconciliation
+// reads the old data to completion before exchanging the two allocations.
+#[derive(Drop)]
+pub(crate) struct Refresh {
+    pub shapes: Vec<obb::Rect>,
+    pub transforms: Vec<obb::Transform>,
+    // Keep traversal metadata contiguous. A no-contact pass can read
+    // these arrays without fetching polygon, material or filter records.
+    pub owners: Vec<usize>,
+    pub live: Vec<bool>,
+    // Collider center and local X axis at the last contact refresh.
+    pub poses: Vec<((i128, i128), (i128, i128))>,
+    pub contacts: Vec<Contact>,
+    pub pairs: Vec<ContactPair>,
+    pub passing: Vec<(usize, usize)>,
+    pub count: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Workspace {
+    pub refresh: Refresh,
+    pub flights: rigid::Flights,
+    pub solver: rigid_solver::Rows,
+    pub ccd: ccd::Scratch,
+    pub watched: Vec<(usize, (i128, i128), i128)>,
+    pub previous: Vec<(i32, i32)>,
+    pub changed: Vec<bool>,
+    pub quiet: Vec<u32>,
+    pub loads: Vec<i32>,
+    pub normals: Vec<(i32, i32)>,
+    pub order: Vec<usize>,
+    pub active: Vec<usize>,
+    pub axes: Vec<constraints::Row>,
+    pub paths: Vec<dynamics::Flight>,
+}
+
+impl Workspace {
+    pub(crate) fn new() -> Self {
+        Self {
+            refresh: Refresh { shapes: Vec::new(), transforms: Vec::new(), owners: Vec::new(), live: Vec::new(),
+                               poses: Vec::new(), contacts: Vec::new(), pairs: Vec::new(),
+                               passing: Vec::new(), count: 0 },
+            flights: rigid::Flights::new(), solver: rigid_solver::Rows::new(), ccd: ccd::Scratch::new(),
+            watched: Vec::new(), previous: Vec::new(), changed: Vec::new(), quiet: Vec::new(),
+            loads: Vec::new(), normals: Vec::new(), order: Vec::new(), active: Vec::new(),
+            axes: Vec::new(), paths: Vec::new(),
+        }
+    }
+}
+
+impl<B: BroadPhase> IndexedWorld<B> {
+    pub fn step_stats(&self) -> &StepStats { &self.profile }
+
+    /// Drop spare step buffers between rollouts without changing simulation state.
+    pub fn release_scratch(&mut self) { self.work = Workspace::new(); }
+
+    pub fn memory_stats(&self) -> MemoryStats {
+        let w = &self.work;
+        let r = &w.refresh;
+        let mut shapes = bytes(&r.shapes).saturating_add(bytes(&r.transforms))
+            .saturating_add(bytes(&r.owners)).saturating_add(bytes(&r.live));
+        for shape in r.shapes.iter() {
+            shapes = shapes.saturating_add(bytes(&shape.edges)).saturating_add(bytes(&shape.seams));
+        }
+        MemoryStats {
+            body_bytes: bytes(&self.bodies).saturating_add(bytes(&self.states))
+                .saturating_add(bytes(&self.spins)).saturating_add(bytes(&self.body_friction)),
+            joint_bytes: bytes(&self.joints),
+            contact_bytes: bytes(&self.contacts).saturating_add(bytes(&r.contacts)).saturating_add(bytes(&r.poses))
+                .saturating_add(bytes(&self.tracker.pairs)).saturating_add(bytes(&r.pairs))
+                .saturating_add(bytes(&self.tracker.passing)).saturating_add(bytes(&r.passing)),
+            flight_bytes: w.flights.bytes().saturating_add(shapes).saturating_add(bytes(&w.paths)),
+            solver_bytes: w.solver.bytes().saturating_add(bytes(&w.watched))
+                .saturating_add(bytes(&w.axes)).saturating_add(bytes(&w.active)).saturating_add(bytes(&w.order)),
+            ccd_bytes: w.ccd.bytes(),
+            other_bytes: self.index.backend.proxy_cache_bytes()
+                .saturating_add(bytes(&w.previous)).saturating_add(bytes(&w.changed)).saturating_add(bytes(&w.quiet))
+                .saturating_add(bytes(&w.loads)).saturating_add(bytes(&w.normals)),
+        }
+    }
+}

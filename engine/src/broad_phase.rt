@@ -7,6 +7,22 @@ use crate::rotation::UNIT;
 /// 30 additional fractional bits. Expanded bounds may exceed the world.
 pub type Bounds = (i128, i128, i128, i128);
 
+/// Signed translation and a nonnegative rotational reach estimate in
+/// bounds units. Only padding uses this hint. The exact sweep is mandatory.
+pub type Drift = (i128, i128, i128);
+
+/// Borrowed so backends can sample just the leaves needing reinsertion.
+#[derive(Drop)]
+pub struct SweepMotion<'a> {
+    pub(crate) paths: &'a [crate::ccd::Path],
+}
+
+impl<'a> SweepMotion<'a> {
+    pub fn drift(&self, id: usize) -> Drift {
+        self.paths.get(id).expect("moving proxy").drift()
+    }
+}
+
 pub(crate) fn low(a: i128, b: i128) -> i128 { if a < b { a } else { b } }
 pub(crate) fn high(a: i128, b: i128) -> i128 { if a > b { a } else { b } }
 
@@ -56,9 +72,35 @@ impl BroadPhaseStats {
 /// overlap, including edge contact. The caller queries in collider ID order.
 pub trait BroadPhase: Drop {
     fn update(&mut self, wall: bool, id: usize, bounds: Bounds, stats: &mut BroadPhaseStats);
+    fn seed_body(&mut self, id: usize, bounds: Bounds, _drift: Drift, stats: &mut BroadPhaseStats) {
+        self.update(false, id, bounds, stats);
+    }
+    fn update_sweeps(&mut self, bounds: &[Bounds], live: &[bool], _motion: &SweepMotion<'_>,
+                     stats: &mut BroadPhaseStats) {
+        self.update_bodies(bounds, live, stats);
+    }
+    /// Commit one complete batch in stable collider slot order. Retired
+    /// slots keep their indices and are excluded by the live mask.
+    fn update_bodies(&mut self, bounds: &[Bounds], live: &[bool], stats: &mut BroadPhaseStats) {
+        for (id, area) in bounds.iter().enumerate() {
+            if *live.get(id).expect("proxy mask") { self.update(false, id, *area, stats); }
+        }
+    }
     fn remove(&mut self, wall: bool, id: usize, stats: &mut BroadPhaseStats);
     fn query(&mut self, wall: bool, bounds: Bounds, end: usize, out: &mut Vec<usize>,
              stats: &mut BroadPhaseStats);
+    /// Finish publishing a set of proxies before enumerating simulation
+    /// pairs. Derived caches must be reproducible from the live proxies.
+    fn sync_pairs(&mut self, _stats: &mut BroadPhaseStats) {}
+    /// Retained storage for derived leaf bounds, if the backend keeps any.
+    fn proxy_cache_bytes(&self) -> usize { 0 }
+    /// Optional acceleration for a published body against walls or lower
+    /// collider IDs. Arbitrary spatial queries and validation use query.
+    fn pairs(&mut self, _id: usize, wall: bool, bounds: Bounds, end: usize,
+             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
+        stats.queries = stats.queries.saturating_add(1);
+        self.query(wall, bounds, end, out, stats);
+    }
     /// Optional cast acceleration. A region query is always a safe fallback.
     fn cast(&mut self, wall: bool, start: Bounds, delta: (i128, i128), end: usize,
             out: &mut Vec<usize>, stats: &mut BroadPhaseStats) {
@@ -198,8 +240,37 @@ impl<B: BroadPhase> Index<B> {
         *self.bounds.get(id).expect("live body bounds")
     }
 
+    pub(crate) fn seed(&mut self, id: usize, bounds: Bounds, drift: Drift) {
+        // Initial validation visits every slot once in ascending order.
+        self.bounds.push(bounds);
+        self.backend.seed_body(id, bounds, drift, &mut self.stats);
+    }
+
+    pub(crate) fn sweeps(&mut self, live: &[bool], paths: &[crate::ccd::Path]) {
+        self.backend.update_sweeps(self.bounds.as_slice(), live, &SweepMotion { paths }, &mut self.stats);
+    }
+
+    pub(crate) fn publish(&mut self, live: &[bool]) {
+        self.backend.update_bodies(self.bounds.as_slice(), live, &mut self.stats);
+    }
+
     pub(crate) fn remove(&mut self, wall: bool, id: usize) {
         self.backend.remove(wall, id, &mut self.stats);
+    }
+
+    pub(crate) fn sync_pairs(&mut self) {
+        self.backend.sync_pairs(&mut self.stats);
+    }
+
+    pub(crate) fn pairs(&mut self, id: usize, wall: bool, end: usize) -> &[usize] {
+        self.hits.clear();
+        if end > 0 {
+            let area = self.body_bounds(id);
+            self.backend.pairs(id, wall, area, end, &mut self.hits, &mut self.stats);
+            canonical(&mut self.hits, end);
+            self.stats.candidates = self.stats.candidates.saturating_add(self.hits.len() as u64);
+        }
+        self.hits.as_slice()
     }
 
     // External queries may reuse scratch storage but must leave the

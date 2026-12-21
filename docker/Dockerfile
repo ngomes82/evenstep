@@ -5,7 +5,7 @@ RUN test "$(uname -m)" = x86_64 && grep -qw avx2 /proc/cpuinfo || \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates clang curl diffutils file gawk git \
-        libssl-dev lld musl-tools pkg-config python3 rsync time unzip xz-utils zip zstd \
+        libssl-dev linux-perf lld musl-tools pkg-config python3 rsync time unzip xz-utils zip zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Bazelisk selects Bazel for the upstream workspace.

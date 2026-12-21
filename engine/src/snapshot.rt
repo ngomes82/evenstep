@@ -17,7 +17,7 @@ use crate::rotation::Spin;
 use crate::scene::{IndexedWorld, Settings};
 use crate::snapshot_check;
 use crate::terrain::Edge;
-use crate::tree::{DynamicTree, Node, Tree};
+use crate::tree::{DynamicTree, Neighbors, Node, Tree};
 
 pub const SNAPSHOT_VERSION: u32 = 2;
 const MAGIC: u32 = 0x4e535645;
@@ -207,6 +207,24 @@ macro_rules! record {
 
 type V = (i128, i128);
 type Point = (i32, i32);
+
+// Preserve EVSN's length-prefixed encoding even though the solver now
+// stores these slots inline. Reject a wrong length before reading loads.
+type JointCache = [i128; 5];
+
+impl Binary for JointCache {
+    fn put(&self, out: &mut Writer) {
+        5usize.put(out);
+        for load in self.iter() { load.put(out); }
+    }
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        if usize::read(input)? != 5 { return None; }
+        let mut slots = [0i128; 5];
+        for load in slots.iter_mut() { *load = i128::read(input)?; }
+        Some(slots)
+    }
+    fn replica(&self) -> Self { *self }
+}
 
 record!(BodyMotion {
     kind: u8,
@@ -405,7 +423,7 @@ record!(Joint {
     def: JointDef,
     live: bool,
     reference: i128,
-    cache: Vec<i128>,
+    cache: JointCache,
     linear: (i128, i128),
     angular: i128,
     motor_impulse: i128,
@@ -498,12 +516,18 @@ record!(Tree {
     nodes: Vec<Node>,
     free: Vec<usize>,
     leaves: Vec<usize>,
-} stack);
+} stack, changed, moved, packed);
+
+// The pair cache is copied on in-memory forks but absent from EVSN.
+record!(Neighbors {
+    bodies: Vec<usize>,
+    walls: Vec<usize>,
+});
 
 record!(DynamicTree {
     bodies: Tree,
     walls: Tree,
-});
+} neighbors, populated, hits);
 
 /// A custom broad phase opts into persistence by preserving its own proxy
 /// state and defining a unique format tag. Its bytes are outside state_hash.
@@ -516,7 +540,7 @@ pub trait SnapshotBackend: BroadPhase {
 }
 
 macro_rules! backend {
-    ($name:ident, $id:literal, $check:ident) => {
+    ($name:ident, $id:literal, $check:ident $(, $cache:ident)*) => {
         impl SnapshotBackend for $name {
             fn snapshot_tag() -> u32 { $id }
 
@@ -533,7 +557,11 @@ macro_rules! backend {
                 Some(result)
             }
 
-            fn fork_backend(&self) -> Self { self.replica() }
+            fn fork_backend(&self) -> Self {
+                let mut result = self.replica();
+                $(result.$cache = self.$cache.replica();)*
+                result
+            }
 
             fn check_backend(&self, bodies: &[Option<Bounds>], walls: &[Option<Bounds>]) -> bool {
                 snapshot_check::$check(self, bodies, walls)
@@ -542,7 +570,7 @@ macro_rules! backend {
     };
 }
 
-backend!(DynamicTree, 1, dynamic);
+backend!(DynamicTree, 1, dynamic, neighbors, populated);
 backend!(Exhaustive, 2, exhaustive);
 
 macro_rules! world_fields {
@@ -559,6 +587,8 @@ macro_rules! world_fields {
             pub fn fork(&self) -> Self {
                 Self {
                     $($key: self.$key.replica(),)*
+                    work: crate::profile::Workspace::new(),
+                    profile: crate::profile::StepStats::empty(),
                     ccd_stats: self.ccd_stats.replica(),
                     index: Index {
                         backend: self.index.backend.fork_backend(),
@@ -586,11 +616,17 @@ macro_rules! world_fields {
                 let stats = BroadPhaseStats::read(&mut input)?;
                 let bounds = field::<Vec<Bounds>>(&mut input)?;
                 let backend = B::read_backend(input.bytes)?;
-                let result = Self {
+                let mut result = Self {
                     $($key,)*
+                    work: crate::profile::Workspace::new(),
+                    profile: crate::profile::StepStats::empty(),
                     ccd_stats, index: Index { backend, bounds, stats, hits: Vec::new() },
                 };
                 snapshot_check::world(&result)?;
+                // Traverse only a validated tree. Reconstruction is outside
+                // the simulation and must not change the saved counters.
+                let mut work = BroadPhaseStats::empty();
+                result.index.backend.sync_pairs(&mut work);
                 Some(result)
             }
         }

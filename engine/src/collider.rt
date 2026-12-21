@@ -651,7 +651,7 @@ impl Tracker {
         self.events.push(pair.event(false));
     }
 
-    pub(crate) fn reconcile(&mut self, next: Vec<ContactPair>) {
+    pub(crate) fn reconcile(&mut self, next: &mut Vec<ContactPair>) {
         let mut previous = self.pairs.iter();
         let mut old = previous.next();
         for pair in next.iter() {
@@ -673,6 +673,6 @@ impl Tracker {
             self.events.push(p.event(false));
             old = previous.next();
         }
-        self.pairs = next;
+        std::mem::swap(&mut self.pairs, next);
     }
 }

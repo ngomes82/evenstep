@@ -52,7 +52,8 @@ impl BodyMotion {
     }
 
     pub(crate) fn gravity(&self, gravity: i32) -> i32 {
-        if !self.dynamic() { return 0; }
+        if !self.dynamic() || gravity == 0 || self.gravity_scale == 0 { return 0; }
+        if self.gravity_scale == 65536 { return gravity; }
         velocity((gravity as i128).saturating_mul(self.gravity_scale as i128), ONE)
     }
 }
@@ -71,6 +72,9 @@ fn damp(speed: i32, acceleration: i128, coefficient: i32, duration: i64) -> i32 
 pub(crate) fn acceleration(body: &Body, spin: &Spin, gravity: i32, duration: i64) -> (i32, i32, i32) {
     let m = &spin.motion;
     if !m.dynamic() { return (0, 0, 0); }
+    if m.linear == 0 && m.angular == 0 && m.force.0 == 0 && m.force.1 == 0 && spin.torque == 0 {
+        return (0, m.gravity(gravity), 0);
+    }
     let mass = body.mass as i128;
     let ax = m.force.0.saturating_mul(ONE).checked_div(mass).expect("positive mass");
     let ay = m.force.1.saturating_mul(ONE).checked_div(mass).expect("positive mass")

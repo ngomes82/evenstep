@@ -97,6 +97,12 @@ def coverage(launcher, folder):
     snap = folder / "case.evs"
     # Capture pending inputs and restore before integration on each step.
     cases = [
+        # Recreate cached potential pairs from padded leaves even before
+        # the first actual overlap. A new wall also reaches unchanged IDs.
+        (0, 5, 2, *box(vx=90000), *box(2 * ONE + 6000, vx=-90000),
+         "filter", 0, 1, 1, 0, 1,
+         "at", 2, "add-trigger", -ONE, -ONE, ONE, ONE,
+         "at", 4, "remove-solid", 0, "at", 5, "remove", 0),
         (0, 4, 1, *box(mass=12 * ONE), *outline(U),
          "at", 1, "torque", 0, 4 * ONE, "at", 2, "force-at", 0, ONE, ONE, 0, ONE),
         (0, 4, 1, *box(), "joint", "revolute", 0, -1, 0, 0, 0, 0,

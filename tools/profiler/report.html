@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evenstep • Phase profiler</title>
+<style>
+:root{color-scheme:dark;--surface:#141e26;--edge:#2a3a46;--soft:#a7bac5;--mint:#69e3be}
+*{box-sizing:border-box}
+body{margin:0;background:#0c131a;color:#edf5f6;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto;padding:32px 24px}
+header,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+h1,h2,p{margin:0}h1{font-size:28px;letter-spacing:-1px}h2{font-size:17px}
+small,p,th{font-size:13px;color:var(--soft);font-weight:450}
+b{color:var(--mint);letter-spacing:2px;font:600 12px monospace}
+select,button{font:inherit;background:#1b2a35;border:1px solid #435564;border-radius:7px;padding:7px 13px;color:inherit;cursor:pointer;max-width:100%}
+button:hover,select:hover{border-color:var(--mint)}
+button:disabled{opacity:.6;cursor:default}
+section,.metric{background:var(--surface);border:1px solid var(--edge);border-radius:12px;padding:20px;margin-top:16px}
+#metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+strong{display:block;font-size:24px;font-weight:550;letter-spacing:-.8px}
+canvas{width:100%;height:138px;display:block;margin:16px 0 8px;cursor:crosshair;background:#101921}
+input{width:100%;accent-color:var(--mint);margin:3px 0 10px}
+table{width:100%;border-collapse:collapse;margin:12px 0}
+th,td{text-align:right;padding:7px 0 7px 10px;border-bottom:1px solid var(--edge);white-space:nowrap}
+td:first-child,th:first-child{text-align:left;padding-left:0}
+#rows td:nth-child(2){width:42%}
+i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:9px}
+.bar{height:8px;border-radius:2px;min-width:1px}
+footer{margin:16px 0;color:var(--soft);font:12px monospace;overflow-wrap:anywhere}
+@media(max-width:700px){main{padding:18px 10px}#metrics{grid-template-columns:1fr 1fr;gap:4px 10px}
+section,.metric{padding:12px}strong{font-size:20px}table{font-size:12px}section:not(#hardware) td:nth-child(2),section:not(#hardware) th:nth-child(2){display:none}th{font-size:11px}}
+#hardware{overflow-x:auto}#counterInfo{overflow-wrap:anywhere}
+</style>
+<main>
+<header><div><b>EVENSTEP</b><h1>Phase profiler</h1><p id="meta"></p></div>
+<select id="run" aria-label="Workload"></select></header>
+<div id="metrics"></div>
+<section>
+<div class="line"><h2>Step time by tick</h2><small id="peak"></small></div>
+<canvas id="trace" aria-label="Stacked phase times by tick. Use the slider to select a tick."></canvas>
+<input type="range" id="tick" min="1" step="1" aria-label="Inspect a tick">
+<div class="line"><p id="scope"></p><button id="reset">All ticks</button></div>
+</section>
+<section>
+<div class="line"><h2 id="title"></h2><small id="work"></small></div>
+<p id="transforms"></p>
+<p id="reuse"></p>
+<p id="tree"></p>
+<table><thead><tr><th>Phase</th><th></th><th>Share</th><th>Mean</th><th>P95</th></tr></thead><tbody id="rows"></tbody></table>
+<p>Times include instrumentation. Bars show each phase’s share of total measured time. Select a tick to inspect the samples behind a spike.</p>
+</section>
+<section id="hardware" hidden>
+<h2>Hardware counters</h2>
+<p id="counterInfo"></p>
+<p id="rates"></p>
+<table><thead><tr><th>Event</th><th>Count</th><th>Time running</th></tr></thead><tbody id="events"></tbody></table>
+</section>
+<footer id="identity"></footer>
+</main>
+<script type="application/json" id="data">__PROFILE_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), {keys,runs}=JSON.parse($("data").textContent);
+const style={
+  setup:["Step setup","#83a5c2"], motion:["Motion & paths","#68c1f4"], sweeps:["Sweep geometry","#8a9bf6"],
+  sweep_index:["Swept proxy updates","#497dce"], sweep_pairs:["Swept pair maintenance","#aebefa"],
+  ccd:["CCD search","#c397ff"], transforms:["Quantized transforms","#ea94de"],
+  proxies:["Tight proxy updates","#66c6b2"], proxy_pairs:["Tight pair maintenance","#25a599"],
+  contacts:["Contact generation","#69e3be"], islands:["Islands & materials","#a7cf81"],
+  prepare:["Solver setup & storage","#ffcb74"], iterations:["Solver iterations","#ff9566"],
+  correction:["Position correction","#ee859d"], sleep:["Sleep","#97adbd"], other:["Other","#667987"]
+};
+const names=keys.map(k=>style[k][0]),colors=keys.map(k=>style[k][1]);
+const sum=a=>a.reduce((x,y)=>x+y,0), count=x=>x.toLocaleString("en-US");
+const time=v=>v>=1e6?(v/1e6).toFixed(2)+" ms":v>=1000?(v/1000).toFixed(2)+" µs":Math.round(v)+" ns";
+const p95=a=>a.slice().sort((a,b)=>a-b)[Math.ceil(a.length*.95)-1];
+let run,means,peak,selected;
+function chart(){
+  const canvas=$("trace"), ratio=window.devicePixelRatio||1;
+  const w=canvas.width=Math.round(canvas.clientWidth*ratio), h=canvas.height=Math.round(canvas.clientHeight*ratio);
+  const ctx=canvas.getContext("2d"),dx=w/means.length;
+  means.forEach((row,t)=>{
+    let y=h;
+    ctx.globalAlpha=selected===null||selected===t?1:.45;
+    row.forEach((v,i)=>{
+      if(!v)return;
+      const height=h*v/(peak||1);
+      ctx.fillStyle=colors[i];
+      ctx.fillRect(dx*t,y-height,Math.max(1,dx-(dx>5?1:0)),height);
+      y-=height;
+    });
+  });
+  if(selected!==null){
+    ctx.globalAlpha=1;ctx.strokeStyle="white";ctx.lineWidth=ratio;
+    ctx.strokeRect(selected*dx,0,Math.max(dx,1),h);
+  }
+}
+function inspect(t){
+  selected=t;
+  const point=run.ticks_data[t], total=point?sum(means[t]):0;
+  const parts=keys.map((key,i)=>point?{
+    mean_ns:means[t][i],share:means[t][i]/(total||1),p95_ns:p95(point.phase_ns.map(row=>row[i])),i
+  }:{...run.phases[key],i});
+  $("reset").disabled=!point;
+  $("title").textContent=point?"Tick "+point.tick+" · "+time(total):"All ticks";
+  $("scope").textContent=point?count(point.active)+" active · "+count(point.impacts)+" impacts · "+count(point.candidates)+" candidates":
+    "Ticks 1–"+run.ticks+" · "+run.idle_ticks+" idle · Mean time across samples";
+  $("work").textContent=count(point?point.visits:run.work.row_visits)+" row visits · "+count(point?point.reused:run.manifold_reuses)+" reused manifolds";
+  const data=point||run, tree=point||run.broad_phase;
+  $("transforms").textContent=count(data.transform_reuses)+" unchanged poses · "+count(data.transform_translations)+" translations · "+count(data.transform_builds)+" full transforms";
+  $("reuse").textContent=count(data.linear_sweeps)+" analytical sweeps · "+count(data.prepared_reuses)+" reused constraint rows";
+  $("tree").textContent=count(tree.reinserts)+" reinsertions · "+count(tree.rotations)+" tree rotations · "+count(point?point.node_visits:tree.visits)+" index visits";
+  $("rows").replaceChildren();
+  for(const {i,mean_ns,share,p95_ns} of parts.sort((a,b)=>b.share-a.share)){
+    if(!mean_ns)continue;
+    const row=$("rows").insertRow(), tag=document.createElement("i"),bar=document.createElement("div");
+    tag.style.background=bar.style.background=colors[i];bar.className="bar";bar.style.width=(share*100)+"%";
+    row.insertCell().append(tag,names[i]);row.insertCell().append(bar);
+    for(const v of [(share*100).toFixed(1)+"%",time(mean_ns),time(p95_ns)]) row.insertCell().textContent=v;
+  }
+  chart();
+}
+function choose(){
+  run=runs[$("run").selectedIndex];
+  $("hardware").hidden=!run.hardware;
+  $("events").replaceChildren();
+  if(run.hardware){
+    $("counterInfo").textContent=run.hardware.unavailable||"One separate reference run, including launcher, scene loading and output. Counts cover all ticks.";
+    const rates=run.hardware.cache_rates||[];
+    const labels=rates.map(r=>{
+      const change=Number.isFinite(r.change_pp)?" ("+(r.change_pp>0?"+":"")+r.change_pp.toFixed(2)+" pp)":"";
+      return r.level+" "+r.scope+" "+(100*r.miss_rate).toFixed(2)+"% misses ("+count(r.misses)+" of "+count(r.requests)+")"+change;
+    });
+    for(const level of ["L1D","L2"]){
+      if(!rates.some(r=>r.level===level))labels.push(level+" rate unavailable");
+    }
+    if(run.hardware.baseline)labels.push("Baseline "+run.hardware.baseline);
+    if(run.hardware.comparison)labels.push(run.hardware.comparison);
+    $("rates").textContent=labels.join(" · ");
+    $("rates").title=run.hardware.l2_error||rates.map(r=>r.miss_event+" / "+r.request_event).join("\n");
+    $("events").parentElement.hidden=!!run.hardware.unavailable;
+    for(const e of run.hardware.events||[]){
+      const row=$("events").insertRow();
+      for(const value of [e.event,e.count===null?e.status:count(e.count)+" "+e.unit,e.running_percent?e.running_percent+"%":"—"])row.insertCell().textContent=value;
+    }
+  }
+  means=run.ticks_data.map(t=>keys.map((_,i)=>sum(t.phase_ns.map(row=>row[i]))/run.repeats));
+  peak=means.reduce((m,row)=>Math.max(m,sum(row)),0);
+  $("peak").textContent="Peak mean "+time(peak);
+  $("meta").textContent=run.backend+" · "+run.ticks+" ticks × "+run.repeats+" samples · Replay matched";
+  $("identity").textContent="Final hash "+run.final_hash+"   /   Rattle "+(run.rattle_revision||"local");
+  $("metrics").replaceChildren();
+  for(const [name,value] of [["Median step",time(run.median_step_ns)],["P95 step",time(run.p95_step_ns)],["Median active",run.median_active_step_ns===null?"—":time(run.median_active_step_ns)],["Steps per second",run.steps_per_second===null?"—":count(Math.round(run.steps_per_second))]]){
+    const box=document.createElement("div"),label=document.createElement("small"),v=document.createElement("strong");
+    box.className="metric";label.textContent=name;v.textContent=value;box.append(label,v);$("metrics").append(box);
+  }
+  $("tick").max=run.ticks;$("tick").value=1;inspect(null);
+}
+for(const r of runs)$("run").add(new Option(r.scene+" · "+r.backend));
+$("run").onchange=choose;$("reset").onclick=()=>inspect(null);
+$("tick").oninput=()=>inspect(Number($("tick").value)-1);
+$("trace").onclick=e=>{
+  const i=Math.min(means.length-1,Math.floor(e.offsetX*means.length/$("trace").clientWidth));
+  $("tick").value=i+1;inspect(i);
+};
+window.addEventListener("resize",chart);
+choose();
+</script>
+</html>

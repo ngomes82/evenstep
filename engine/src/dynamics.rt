@@ -29,7 +29,7 @@ impl Control {
 }
 
 #[derive(Drop)]
-struct Flight {
+pub(crate) struct Flight {
     axis: Axis,
     mass: i32,
     restitution: i32,
@@ -292,8 +292,8 @@ fn sweep<I: Integrator>(paths: &mut [Flight], integrator: &I, gravity: i32) {
 
 pub(crate) fn axis_step<I: Integrator>(bodies: &mut [Body], solids: &[Aabb], integrator: &I,
                             vertical: bool, gravity: i32, normals: &mut [(i32, i32)],
-                            controls: &mut [Control], threshold: i32) {
-    let mut paths = Vec::new();
+                            controls: &mut [Control], threshold: i32, paths: &mut Vec<Flight>) {
+    paths.clear();
     for (id, body) in bodies.iter().enumerate() {
         let axis = project(body, solids, vertical);
         let mut path = Flight {
@@ -366,8 +366,9 @@ pub fn step_with<I: Integrator>(bodies: &mut [Body], gravity: i32, solids: &[Aab
     for _ in bodies.iter() {
         normals.push((0, 0));
     }
-    axis_step(bodies, solids, integrator, false, 0, normals.as_mut_slice(), controls.as_mut_slice(), 0);
-    axis_step(bodies, solids, integrator, true, gravity, normals.as_mut_slice(), controls.as_mut_slice(), 0);
+    let mut paths = Vec::new();
+    axis_step(bodies, solids, integrator, false, 0, normals.as_mut_slice(), controls.as_mut_slice(), 0, &mut paths);
+    axis_step(bodies, solids, integrator, true, gravity, normals.as_mut_slice(), controls.as_mut_slice(), 0, &mut paths);
     normals
 }
 

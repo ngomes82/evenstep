@@ -8,6 +8,7 @@ use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::contacts::{self, Contact, Manifold};
 use crate::convex;
 use crate::polygon::Polygon;
+use crate::profile::{Refresh, StepStats};
 use crate::rounded;
 use crate::dynamics::Control;
 use crate::friction::Friction;
@@ -57,11 +58,28 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
-    pub(crate) fn attach(&mut self, polygon: Option<&Polygon>) {
+    pub(crate) fn empty() -> Self {
+        Self { center: (0, 0), u: (UNIT, 0), v: (0, UNIT), w: 0, h: 0,
+               round: 0, edges: Vec::new(), seams: Vec::new() }
+    }
+
+    pub(crate) fn set(&mut self, center: V, u: V, w: i128, h: i128, round: i128,
+                      polygon: Option<&Polygon>) {
+        self.center = center;
+        self.u = u;
+        self.v = tangent(u);
+        self.w = w;
+        self.h = h;
+        self.round = round;
+        self.edges.clear();
+        self.seams.clear();
+        self.attach(polygon);
+    }
+
+    fn attach(&mut self, polygon: Option<&Polygon>) {
         if let Some(p) = polygon {
             self.round = wide(p.radius());
             p.transform(self.center, self.u, self.v, &mut self.edges);
-            self.seams.clear();
             for link in p.seams.iter() {
                 let n = (dot(link.2, (self.u.0, self.v.0)), dot(link.2, (self.u.1, self.v.1)));
                 self.seams.push((link.0, n));
@@ -75,15 +93,60 @@ pub(crate) fn oriented(center: V, angle: i128, w: i128, h: i128) -> Rect {
     Rect { center, u, v: tangent(u), w, h, round: 0, edges: Vec::new(), seams: Vec::new() }
 }
 
-pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
-    let u = rotation::axis(spin.angle);
+// The key is the owner's full precision pose, before rotating any local
+// attachment. Geometry, local offsets and seams are immutable between
+// edits. The matching Rect owns the orientation and transformed vertices.
+#[derive(Drop)]
+pub(crate) struct Transform {
+    pose: crate::ccd::Pose,
+    pub tight: Bounds,
+}
+
+impl Transform {
+    pub(crate) fn new(pose: crate::ccd::Pose, r: &Rect) -> Self {
+        Self { pose, tight: bounds(r) }
+    }
+
+    pub(crate) fn reuse(&mut self, r: &mut Rect, pose: crate::ccd::Pose, stats: &mut StepStats) -> bool {
+        if self.pose.2 != pose.2 {
+            stats.transform_builds = stats.transform_builds.saturating_add(1);
+            return false;
+        }
+        if self.pose.0 == pose.0 && self.pose.1 == pose.1 {
+            stats.transform_reuses = stats.transform_reuses.saturating_add(1);
+            return true;
+        }
+        // Translation commutes with the fixed-point local-to-world
+        // transform. Normals, seams, radius and projection guards stay put.
+        let d = (pose.0.saturating_sub(self.pose.0), pose.1.saturating_sub(self.pose.1));
+        r.center = add(r.center, d);
+        for edge in r.edges.iter_mut() { edge.0 = add(edge.0, d); }
+        let b = self.tight;
+        self.tight = (b.0.saturating_add(d.0), b.1.saturating_add(d.1),
+                      b.2.saturating_add(d.0), b.3.saturating_add(d.1));
+        self.pose = pose;
+        stats.transform_translations = stats.transform_translations.saturating_add(1);
+        true
+    }
+}
+
+// Stable slots let the swept and quantized poses reuse the same vertex
+// and seam allocations. A restored or forked world starts with no slots.
+fn fit(shapes: &mut Vec<Rect>, count: usize) {
+    while shapes.len() < count { shapes.push(Rect::empty()); }
+    while shapes.len() > count { let _ = shapes.pop(); }
+}
+
+fn moving_into(r: &mut Rect, body: &Body, spin: &Spin) {
     let round = if spin.rounded { wide(body.half_size.1) } else { 0 };
-    let mut r = Rect {
-        center: (wide(body.position.0), wide(body.position.1)),
-        u, v: tangent(u), w: wide(body.half_size.0).saturating_sub(round),
-        h: wide(body.half_size.1).saturating_sub(round), round, edges: Vec::new(), seams: Vec::new(),
-    };
-    r.attach(spin.polygon());
+    r.set((wide(body.position.0), wide(body.position.1)), rotation::axis(spin.angle),
+          wide(body.half_size.0).saturating_sub(round), wide(body.half_size.1).saturating_sub(round),
+          round, spin.polygon());
+}
+
+pub(crate) fn moving(body: &Body, spin: &Spin) -> Rect {
+    let mut r = Rect::empty();
+    moving_into(&mut r, body, spin);
     r
 }
 
@@ -120,13 +183,16 @@ pub(crate) fn placed(body: &Body, spin: &Spin, c: &Collider) -> Rect {
 }
 
 pub(crate) fn attached(position: (i32, i32), angle: i32, c: &Collider, offset: (i32, i32)) -> Rect {
+    let mut r = Rect::empty();
+    attached_into(&mut r, position, angle, c, offset);
+    r
+}
+
+fn attached_into(r: &mut Rect, position: (i32, i32), angle: i32, c: &Collider, offset: (i32, i32)) {
     let center = local_center((wide(position.0), wide(position.1)), wide(angle), offset);
     let round = if c.is_circle() || c.is_capsule() { wide(c.size.1) } else { 0 };
-    let mut r = oriented(center, wide(angle).saturating_add(wide(c.angle)),
-                         wide(c.size.0).saturating_sub(round), wide(c.size.1).saturating_sub(round));
-    r.round = round;
-    r.attach(c.geometry());
-    r
+    r.set(center, rotation::axis_at(wide(angle).saturating_add(wide(c.angle))),
+          wide(c.size.0).saturating_sub(round), wide(c.size.1).saturating_sub(round), round, c.geometry());
 }
 
 pub(crate) fn at(id: usize, bodies: &[Body], spins: &[Spin], colliders: &Colliders) -> Rect {
@@ -311,7 +377,51 @@ fn manifold(a: &Rect, b: &Rect) -> Option<Manifold> {
     Some(Manifold { direction, point, second, depth: raw(face.depth), feature, second_feature: 0 })
 }
 
-fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders,
+// Candidate and contact lists have the same canonical order. Walk the
+// previous contacts once, including when a pair disappears or is added.
+// The shapes buffer itself can already contain a predicted CCD endpoint.
+#[derive(Drop)]
+struct Previous<'a> {
+    contacts: &'a [Contact],
+    poses: &'a [(V, V)],
+    cursor: usize,
+    reused: u64,
+}
+
+fn unchanged(poses: &[(V, V)], id: usize, r: &Rect) -> bool {
+    if let Some(p) = poses.get(id) {
+        p.0.0 == r.center.0 && p.0.1 == r.center.1 && p.1.0 == r.u.0 && p.1.1 == r.u.1
+    } else { false }
+}
+
+impl<'a> Previous<'a> {
+    fn lookup(&mut self, a: usize, b: usize, wall: bool, first: &Rect, other: &Rect) -> Option<Manifold> {
+        if self.poses.is_empty() { return None; }
+        while let Some(c) = self.contacts.get(self.cursor) {
+            if c.collider_a > a { break; }
+            if c.collider_a == a {
+                if !c.wall && wall { break; }
+                if c.wall == wall && c.collider_b >= b {
+                    if c.collider_b != b { break; }
+                    self.cursor = self.cursor.saturating_add(1);
+                    if !unchanged(self.poses, a, first) || (!wall && !unchanged(self.poses, b, other)) {
+                        return None;
+                    }
+                    let m = c.manifold.as_ref()?;
+                    self.reused = self.reused.saturating_add(1);
+                    return Some(Manifold {
+                        direction: m.direction, point: m.point, second: m.second, depth: m.depth,
+                        feature: m.feature, second_feature: m.second_feature,
+                    });
+                }
+            }
+            self.cursor = self.cursor.saturating_add(1);
+        }
+        None
+    }
+}
+
+fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Colliders, previous: &mut Previous<'_>,
           a: usize, b: usize, wall: bool, first: &Rect, other: &Rect, responsive: bool) {
     let owner = colliders.filter(false, a);
     if !wall && colliders.excluded(a, b) { return; }
@@ -336,7 +446,11 @@ fn detect(out: &mut Vec<Contact>, pairs: &mut Vec<ContactPair>, colliders: &Coll
         if !material::front(first, other, sides)
             || !material::facing(first, other, sides, separation(first, other).1) { return; }
     }
-    if let Some(m) = manifold(first, other) {
+    // Filters, sensors, terrain and one-way decisions always run. Reuse
+    // only geometry. The usual reconciliation still owns impulses and events.
+    let cached = previous.lookup(a, b, wall, first, other);
+    let face = if cached.is_some() { cached } else { manifold(first, other) };
+    if let Some(m) = face {
         let pair = ContactPair::new(colliders, a, b, wall, false);
         // The support graph needs only the sign of the upward component.
         let vertical = m.direction.1 != 0;
@@ -382,7 +496,13 @@ pub(crate) fn valid_scene<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids
                 return false;
             }
         }
-        index.update(false, id, area);
+        let c = colliders.get(id).expect("collider");
+        let v = bodies.get(c.owner).expect("owner").velocity;
+        let spin = spins.get(c.owner).expect("spin");
+        let reach = r.w.saturating_add(r.h).saturating_add(magnitude(wide(c.offset.0)))
+            .saturating_add(magnitude(wide(c.offset.1)));
+        let turn = reach.saturating_mul(magnitude(spin.omega as i128)) / ONE / 60;
+        index.seed(id, area, (wide(v.0 / 60), wide(v.1 / 60), turn));
     }
     true
 }
@@ -414,30 +534,83 @@ pub(crate) fn valid_edit<B: BroadPhase>(id: usize, body: &Body, spin: &Spin, dyn
     true
 }
 
-pub(crate) fn refresh<B: BroadPhase>(bodies: &[Body], spins: &[Spin], solids: &[Aabb],
-                                     states: &mut [Control], old: &[Contact],
-                                     index: &mut Index<B>, colliders: &Colliders,
-                                     tracker: &mut Tracker) -> Vec<Contact> {
-    let boxes = shapes(bodies, spins, colliders);
-    refresh_shapes(boxes.as_slice(), solids, states, old, index, colliders, tracker)
+fn body_pose(b: &Body, s: &Spin) -> crate::ccd::Pose {
+    (wide(b.position.0), wide(b.position.1), wide(s.angle))
 }
 
-pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], states: &mut [Control],
-                                            old: &[Contact], index: &mut Index<B>,
-                                            colliders: &Colliders, tracker: &mut Tracker) -> Vec<Contact> {
-    // Refresh even sleeping and frozen proxies. Their contacts still
-    // carry cached loads, connect islands and participate in wake-up.
-    for (a, r) in boxes.iter().enumerate() {
-        if colliders.live(a) && states.get(colliders.owner(a)).expect("owner").live { index.update(false, a, bounds(r)); }
+// Edits invalidate even identical poses (e.g. a different compound
+// layout). Restored worlds and released workspaces enter here cold.
+pub(crate) fn reset(bodies: &[Body], spins: &[Spin], states: &[Control],
+                    colliders: &Colliders, work: &mut Refresh) {
+    fit(&mut work.shapes, colliders.slots());
+    work.transforms.clear();
+    work.owners.clear();
+    work.live.clear();
+    for (id, r) in work.shapes.iter_mut().enumerate() {
+        let c = colliders.get(id).expect("collider");
+        let b = bodies.get(c.owner).expect("owner");
+        let s = spins.get(c.owner).expect("spin");
+        if s.compound.0 == 0 { moving_into(r, b, s); }
+        else { attached_into(r, b.position, s.angle, c, c.offset); }
+        work.transforms.push(Transform::new(body_pose(b, s), r));
+        work.owners.push(c.owner);
+        work.live.push(colliders.live(id) && states.get(c.owner).expect("state").live);
     }
-    let mut next = Vec::new();
-    let mut pairs = Vec::new();
-    let mut passing = Vec::new();
+}
+
+// A public pose can differ from the accepted CCD endpoint by a fraction
+// of a raw unit. Reuse only on an exact match, including after correction.
+pub(crate) fn quantize(bodies: &[Body], spins: &[Spin], colliders: &Colliders,
+                       work: &mut Refresh, stats: &mut StepStats) -> bool {
+    let mut changed = false;
+    for (id, transform) in work.transforms.iter_mut().enumerate() {
+        if !*work.live.get(id).expect("live slot") { continue; }
+        let owner = *work.owners.get(id).expect("owner");
+        let b = bodies.get(owner).expect("body");
+        let s = spins.get(owner).expect("spin");
+        let pose = body_pose(b, s);
+        let r = work.shapes.get_mut(id).expect("shape");
+        let old = transform.pose;
+        if old.0 != pose.0 || old.1 != pose.1 || old.2 != pose.2 { changed = true; }
+        if !transform.reuse(r, pose, stats) {
+            if s.compound.0 == 0 { moving_into(r, b, s); }
+            else {
+                let c = colliders.get(id).expect("collider");
+                attached_into(r, b.position, s.angle, c, c.offset);
+            }
+            *transform = Transform::new(pose, r);
+        }
+    }
+    changed
+}
+
+pub(crate) fn publish<B: BroadPhase>(work: &Refresh, index: &mut Index<B>) {
+    // Preserve retired slots in the serialized bounds array. Sleeping
+    // and frozen colliders still participate in contacts and wake-up.
+    for (id, transform) in work.transforms.iter().enumerate() {
+        if !*work.live.get(id).expect("live slot") { continue; }
+        while index.bounds.len() <= id { index.bounds.push(transform.tight); }
+        *index.bounds.get_mut(id).expect("tight bounds") = transform.tight;
+    }
+    index.publish(work.live.as_slice());
+}
+
+pub(crate) fn refresh_shapes<B: BroadPhase>(work: &mut Refresh, solids: &[Aabb], states: &mut [Control],
+                                            old: &[Contact], index: &mut Index<B>,
+                                            colliders: &Colliders, tracker: &mut Tracker) -> u64 {
+    let boxes = work.shapes.as_slice();
+    let mut previous = Previous { contacts: old, poses: work.poses.as_slice(), cursor: 0, reused: 0 };
+    let next = &mut work.contacts;
+    let pairs = &mut work.pairs;
+    let passing = &mut work.passing;
+    next.clear();
+    pairs.clear();
+    passing.clear();
     for (a, r) in boxes.iter().enumerate() {
-        if !colliders.live(a) || !states.get(colliders.owner(a)).expect("owner").live { continue; }
-        let dynamic = states.get(colliders.owner(a)).expect("owner").dynamic();
-        let area = index.body_bounds(a);
-        for b in index.query(true, area, solids.len()).iter() {
+        if !*work.live.get(a).expect("live slot") { continue; }
+        let owner = *work.owners.get(a).expect("owner");
+        let dynamic = states.get(owner).expect("state").dynamic();
+        for b in index.pairs(a, true, solids.len()).iter() {
             let target = wall(*b, solids, colliders);
             if let Some(edge) = colliders.edge(*b) {
                 if !edge.front(r.center) || tracker.passes(a, *b) {
@@ -445,14 +618,20 @@ pub(crate) fn refresh_shapes<B: BroadPhase>(boxes: &[Rect], solids: &[Aabb], sta
                     continue;
                 }
             }
-            detect(&mut next, &mut pairs, colliders, a, *b, true, r, &target, dynamic);
+            detect(next, pairs, colliders, &mut previous, a, *b, true, r, &target, dynamic);
         }
-        for b in index.query(false, area, a).iter() {
-            let responsive = dynamic || states.get(colliders.owner(*b)).expect("peer").dynamic();
-            detect(&mut next, &mut pairs, colliders, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
+        for b in index.pairs(a, false, a).iter() {
+            let responsive = dynamic || states.get(*work.owners.get(*b).expect("peer")).expect("state").dynamic();
+            detect(next, pairs, colliders, &mut previous, a, *b, false, r, boxes.get(*b).expect("peer"), responsive);
         }
     }
-    tracker.passing = passing;
+    std::mem::swap(&mut tracker.passing, passing);
     tracker.reconcile(pairs);
-    contacts::cache(states, old, next)
+    contacts::cache(states, old, next.as_mut_slice());
+    let reused = previous.reused;
+    work.poses.clear();
+    if !next.is_empty() {
+        for r in boxes.iter() { work.poses.push((r.center, r.u)); }
+    }
+    reused
 }

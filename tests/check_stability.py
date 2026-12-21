@@ -4,7 +4,86 @@ from fractions import Fraction
 import random
 import sys
 
-from check_rotation import DIAGONAL, ONE, box, replay
+from check_rotation import DIAGONAL, FLOOR, ONE, box, replay
+
+
+def tower(launcher):
+    # The benchmark used to spend 691 impacts and exhaust an island's
+    # budget on this initially motionless stack. Check every public tick.
+    boxes = [box(y=(2 * i + 1) * ONE) for i in range(8)]
+    floor = (-4 * ONE, -ONE, 4 * ONE, 0)
+    gravity = -642908
+    trace = replay(launcher, 240, boxes, gravity=gravity, wall=floor, stats=True,
+                   report=True, impact_threshold=0)
+    for tick in range(1, 241):
+        f = trace[tick]
+        assert not f["limited"] and not any(f["stats"].values()), (tick, f)
+        assert not f.get("IM") and not f.get("E"), (tick, f)
+        assert f["active"] == (8 if tick <= 30 else 0), (tick, f)
+        assert len(f["P"]) == 16, (tick, f)
+        for i, body in enumerate(boxes):
+            assert f["B"][i][:4] == body[:4] and f["R"][i][:2] == (0, 0), (tick, f)
+            assert f["B"][i][-1] == int(tick >= 30), (tick, f)
+            weight = (8 - i) * ONE * (abs(gravity) // 60)
+            assert [p[-1] for p in f["P"] if p[0] == i] == [weight // 2] * 2, (tick, f)
+
+    # Reverse the graph, use a single iteration and minimum CCD budgets,
+    # then wake the sleeping component by taking away its foundation.
+    trace = replay(launcher, 33, boxes[::-1], (32, "remove-solid", 0), gravity=gravity,
+                   wall=floor, iterations=1, stats=True, limits=(1, 1))
+    assert trace[31]["active"] == 0 and trace[32]["active"] == 8, trace[32]
+    for i, body in enumerate(boxes[::-1]):
+        assert trace[32]["B"][i][:4] == (0, body[1] - 89, 0, -10715), trace[32]
+    assert not any(f["limited"] for f in trace.values()), trace[32]
+
+    # A frictionless stack can translate as a unit without losing height
+    # or being put to sleep. Its floor contact still has tangential travel.
+    sliding = [box(y=b[1], vx=60 * 128) for b in boxes]
+    f = replay(launcher, 36, sliding, gravity=gravity, wall=floor, stats=True, iterations=1)[36]
+    assert not f["limited"] and not f["stats"]["impacts"] and f["active"] == 8, f
+    for i, body in enumerate(sliding):
+        assert f["B"][i][:4] == (36 * 128, body[1], body[2], 0), f
+
+    # A stack in free flight must still hit the floor. It lands halfway
+    # through the tick, transfers the impulse and needs no repeat impact.
+    falling = [box(y=b[1] + ONE, vy=-120 * ONE) for b in boxes]
+    f = replay(launcher, 1, falling, wall=floor, stats=True, report=True, iterations=1)[1]
+    assert not f["limited"] and f["stats"]["impacts"] == 1, f
+    assert len(f["IM"]) == 1 and f["IM"][0][-2:] == (120 * ONE, 8 * 120 * ONE**2), f
+    assert all(f["B"][i][:4] == b[:4] for i, b in enumerate(boxes)), f
+
+
+def support_loads(launcher):
+    # Two unequal branches load opposite ends of a wider base. The
+    # elastic material must not turn gravity into a restitution kick.
+    for sign in (1, -1):
+        bodies = [box(x=ONE, y=sign * 3 * ONE, w=ONE // 2, mass=2 * ONE, e=ONE),
+                  box(x=-ONE, y=sign * 3 * ONE, w=ONE // 2, e=ONE),
+                  box(y=sign * ONE, w=2 * ONE, mass=3 * ONE, e=ONE)]
+        wall = FLOOR if sign == 1 else (-5 * ONE, 0, 5 * ONE, ONE)
+        trace = replay(launcher, 36, bodies, gravity=-sign * 60 * ONE, wall=wall,
+                       stats=True, report=True, iterations=1)
+        f = trace[1]
+        base = [p for p in f["P"] if p[2]]
+        assert len(base) == 2 and sum(p[-1] for p in base) == 6 * ONE**2, f
+        assert sum(p[3] * p[-1] for p in base) == ONE**3, f
+        assert trace[36]["active"] == 0, trace[36]
+        assert all(not frame.get("IM") and not frame["limited"] for frame in trace.values())
+
+    # A contact entirely to the left of the COM cannot balance this box.
+    f = replay(launcher, 1, [box(x=ONE // 2, y=ONE)], gravity=-3600,
+               wall=(-4 * ONE, -ONE, 0, 0), stats=True)[1]
+    assert f["B"][0][3] < 0 and f["R"][0][1] < 0, f
+
+    # A distant projectile splits a frictionless support load in two.
+    # Allow one raw speed quantum of rounding per half.
+    shot = box(8 * ONE, 4 * ONE, vx=120 * ONE, w=ONE // 4, h=ONE // 4)
+    wall = 9 * ONE + ONE // 4
+    f = replay(launcher, 1, [box(y=ONE), shot], gravity=-60 * ONE, stats=True,
+               wall=(*FLOOR, wall, 2 * ONE, wall + ONE, 6 * ONE))[1]
+    assert f["stats"]["impacts"] == 1 and not f["limited"], f
+    assert f["B"][0][:4] == (0, ONE, 0, 0), f
+    assert abs(sum(p[-1] for p in f["P"] if p[0] == 0) - ONE**2) <= 2 * ONE, f
 
 
 def accelerated(launcher):
@@ -168,9 +247,11 @@ def seeded(launcher):
 
 
 if __name__ == "__main__":
+    tower(sys.argv[1])
+    support_loads(sys.argv[1])
     accelerated(sys.argv[1])
     isolation(sys.argv[1])
     turning_contact(sys.argv[1])
     conservation(sys.argv[1])
     seeded(sys.argv[1])
-    print("Accelerated CCD, island isolation, conservation and seeded replays match.")
+    print("Stack equilibrium, wake-up, accelerated CCD, isolation and conservation match.")

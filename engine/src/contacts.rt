@@ -95,26 +95,26 @@ fn changed(states: &mut [Control], c: &Contact) {
 
 /// Match only the same pair, axis and side. Never carry impulses across separation.
 pub(crate) fn refresh(bodies: &[Body], solids: &[Aabb], states: &mut [Control],
-                      old: &[Contact]) -> Vec<Contact> {
-    let mut next = Vec::new();
+                      old: &[Contact], next: &mut Vec<Contact>) {
+    next.clear();
     for (a, body) in bodies.iter().enumerate() {
         if !states.get(a).expect("owner").live {
             continue;
         }
         for (b, s) in solids.iter().enumerate() {
             if s.x.0 < s.x.1 {
-                detect(&mut next, a, b, true, body, (s.x.0 as i64, s.x.1 as i64),
+                detect(next, a, b, true, body, (s.x.0 as i64, s.x.1 as i64),
                        (s.y.0 as i64, s.y.1 as i64));
             }
         }
         for (b, other) in bodies.iter().take(a).enumerate() {
             if states.get(b).expect("partner").live {
-                detect(&mut next, a, b, false, body, span(other.position.0, other.half_size.0),
+                detect(next, a, b, false, body, span(other.position.0, other.half_size.0),
                        span(other.position.1, other.half_size.1));
             }
         }
     }
-    cache(states, old, next)
+    cache(states, old, next.as_mut_slice());
 }
 
 fn same_face(p: &Contact, c: &Contact) -> bool {
@@ -144,7 +144,7 @@ fn cached_load(c: &Contact, old: &Manifold, id: i32) -> i128 {
     else { 0 }
 }
 
-pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Contact>) -> Vec<Contact> {
+pub(crate) fn cache(states: &mut [Control], old: &[Contact], next: &mut [Contact]) {
     let mut previous = old.iter();
     let mut pending = previous.next();
     for c in next.iter_mut() {
@@ -182,7 +182,6 @@ pub(crate) fn cache(states: &mut [Control], old: &[Contact], mut next: Vec<Conta
         changed(states, p);
         pending = previous.next();
     }
-    next
 }
 
 fn root(states: &[Control], mut i: usize) -> usize {
@@ -232,13 +231,13 @@ pub(crate) fn islands(states: &mut [Control], contacts: &[Contact], joints: &[Jo
 
 // Return support edges in foundation-to-top order. Only a contact opposing
 // gravity can support a body. A side contact alone cannot put it to sleep.
-pub(crate) fn supports(states: &mut [Control], contacts: &[Contact], gravity: i32) -> Vec<usize> {
-    let mut order = Vec::new();
+pub(crate) fn supports(states: &mut [Control], contacts: &[Contact], gravity: i32, order: &mut Vec<usize>) {
+    order.clear();
     for s in states.iter_mut() {
         s.supported = gravity == 0;
     }
     if gravity == 0 {
-        return order;
+        return;
     }
     loop {
         let mut progress = false;
@@ -262,7 +261,7 @@ pub(crate) fn supports(states: &mut [Control], contacts: &[Contact], gravity: i3
             }
         }
         if !progress {
-            return order;
+            return;
         }
     }
 }

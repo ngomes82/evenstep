@@ -238,8 +238,19 @@ function updateInspector(frame) {
   text('awakeCount', bodies.reduce((n, b) => n + !b.sleep, 0));
   text('contacts', frame === preview ? '—' : frame.P.length + frame.C.length);
   text('gravity', frame.gravity.toFixed(2));
-  text('candidates', frame.Q?.[2] ?? '—');
-  text('impacts', frame.D?.[2] ?? '—');
+  text('candidates', frame.Q?.[2] ?? frame.PW?.[2] ?? '—');
+  text('impacts', frame.D?.[2] ?? frame.PW?.[7] ?? '—');
+  el('profilePanel').hidden = !frame.PF;
+  if (frame.PF) {
+    const [ns, , substeps, flights, refreshes, solves, contacts, joints, visits] = frame.PF;
+    text('stepTime', (ns / 1e6).toFixed(3) + ' ms');
+    text('stepFlights', substeps + ' / ' + flights);
+    text('stepSolves', refreshes + ' / ' + solves);
+    text('stepRows', contacts + ' / ' + joints);
+    text('rowVisits', visits.toLocaleString());
+    text('stepIntervals', frame.PW[6].toLocaleString());
+    text('stepCapacity', (frame.PM.reduce((sum, n) => sum + n, 0) / 1024).toFixed(1) + ' KiB');
+  }
   text('hitCount', meta.report && frame !== preview ? frame.IM.length : '—');
   text('sensorCount', meta.report && frame !== preview ? frame.S.length : '—');
   el('hashLabel').hidden = el('stateHash').hidden = !frame.stateHash;

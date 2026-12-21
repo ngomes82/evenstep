@@ -27,7 +27,64 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
 
-## v0.8.14 · Advanced constraints
+## v0.8.15 · Performance profiling and memory reuse
+
+Measure step latency, solver work and retained buffer capacity on your own
+machine. Run a single workload or inspect a mechanism in the viewer.
+
+```sh
+docker compose run --rm -T rattle bash /tests/bench.sh --scene gears --backend tree
+python3 tools/viewer/serve.py --demo wheel-suspension --profile
+```
+
+The benchmark prints progress and saves one timestamped JSON Lines report
+per run in `benchmarks/`. Run `--scene tower` to check resting loads,
+CCD event counts and the first tick when the whole stack sleeps.
+Use `--suite v5` for the 22 original workload/backend combinations or
+`--suite dense` for grids of 256, 1,024 and 10,000 colliding boxes.
+
+```sh
+docker compose run --rm -T rattle bash /tests/bench.sh --suite v5
+docker compose run --rm -T rattle bash /tests/bench.sh --suite dense
+```
+
+Use the separate [phase profiler](tools/profiler/README.md) to see how
+much time each step spends on motion, collision detection, contact
+generation and solver work. Open the resulting HTML file in
+`benchmarks/profiles/` to inspect individual ticks.
+
+```sh
+docker compose run --rm -T rattle bash /tools/profiler/run.sh
+docker compose run --rm -T rattle bash /tools/profiler/run.sh --scene dense-1024 --perf
+```
+
+The phase report separates geometry, tree updates and pair maintenance.
+It counts analytical sweeps and reused solver rows. With Linux `perf` and
+access to the CPU counters, it can also show L1 data and L2 miss rates.
+
+The engine reuses exact collider transforms and translates cached vertices
+and tight bounds on fixed-angle motion. The dynamic tree groups 32 padded
+proxies per block and can reject horizontal misses before loading vertical
+bounds. Motion prediction groups 32 bodies per block and processes active
+lanes by axis. Both passes run on one thread.
+
+Rigid contacts reuse their geometry when both collider poses match
+exactly. Matching contact rows also reuse lever arms and effective mass
+coefficients. Each solve refreshes velocity targets and warm-start loads.
+The solver stops iterating when a complete pass changes no impulses.
+The iteration setting remains an upper bound.
+
+Worlds now reuse prediction, contact, solver and CCD buffers across ticks.
+Each joint stores five impulses inline. CCD trajectories refer to geometry
+by stable slot and reuse transformed polygon storage. Scratch storage stays
+out of snapshots, forks and state hashes. EVSN stays at format 2.
+
+Use `world.step_stats()` for deterministic work counts, `world.memory_stats()`
+for selected capacity totals and `world.release_scratch()` to discard spare
+step buffers after a large rollout. The [profiling guide](docs/performance.md)
+explains the timing boundary, benchmark workloads and memory accounting.
+
+## Advanced constraints
 
 Build a sprung axle, couple two shafts or release a load when its joint
 fails. The new [joint settings](#motors-servos-and-limits) include brakes,
@@ -1069,8 +1126,21 @@ filter includes sleeping bodies and walls. Set `bodies`, `walls` or
 Rigid worlds use [dynamic AABB trees](engine/src/tree.rt) to find
 potential collisions. One tree holds a leaf per moving collider and another holds the
 walls. Each tree uses pooled nodes, perimeter-based insertion and local
-balancing rotations. Moving proxies get 1/16 world unit of padding per
-side so that small movements can reuse the same leaf.
+balancing rotations. Moving proxies start with 1/16 world unit of padding
+per side. At initial insertion and on swept updates, translation extends
+the leading side and rotation extends both sides. The lookahead varies
+from three to seven motion increments by collider ID to spread out updates
+for similar movers. Extra padding per side is capped at a quarter of the
+axis extent or a quarter world unit, whichever is smaller. After an edit,
+the tree regroups overlapping branches along the affected path when
+doing so reduces their combined perimeter and preserves balance.
+
+The tree caches overlaps between padded leaves. A new, removed or
+reinserted leaf updates its potential pairs. Each sweep and contact
+refresh still checks the current bounds against those neighbors, so
+two colliders can meet or separate inside the padding. A collider with
+more than 64 lower-ID neighbors or 64 walls uses a direct tree search
+for that list. This bounds cache storage without capping collisions.
 
 Scene validation, edits, contact refresh and continuous collision
 detection share the index. Each sweep publishes bounds for all remaining
@@ -1078,6 +1148,8 @@ trajectories before querying any of them. Bounds include the excursion
 between endpoints from acceleration and spin. Sleeping and temporarily
 stopped bodies stay in the tree. The solver receives candidates in stable
 collider order, walls first, with duplicate IDs removed.
+Custom backends may use `BroadPhase::seed_body` and `update_sweeps` to
+read motion hints. The defaults delegate to `update` and `update_bodies`.
 
 Use `--broad-phase tree` (the default) or `--broad-phase exhaustive` on a
 rigid replay. The exhaustive backend scans live IDs independently of the
@@ -1133,6 +1205,13 @@ The search bounds relative acceleration and rotating corners, then checks
 uncertain intervals in time order at a resolution of 2⁻³⁰ ticks. The
 quadratic follows constant-acceleration RK4 up to rounding. A custom
 integrator with higher-order motion is approximated by the same curve.
+
+For linearly translating axis-aligned boxes, including box walls, the
+engine can solve the entry time along X and Y directly. It checks both
+intervals at the later entry time using fixed-point arithmetic. A resolved
+pair costs one interval visit. Rotation, curved paths, one-way surfaces,
+fractional slopes and ambiguous crossings retain the general search.
+Setting a one-interval budget also keeps the general search for diagnostics.
 
 This box rises under downward gravity, hits a ceiling at a quarter tick
 and falls. Its free trajectory would have ended at the starting height.
@@ -1204,6 +1283,13 @@ safe. `Bounds` uses inclusive left, bottom, right and top coordinates in
 raw Q16.16 units with 30 extra fractional bits. The engine handles ordering
 and exact shape tests. The optional `cast` method can prune candidates
 along a path. Its default implementation queries the swept bounds.
+Backends may implement `sync_pairs` and `pairs` to reuse potential pairs.
+The optional `update_bodies` hook receives a complete batch of bounds
+and a live-slot mask. Its default calls `update` in ascending live ID order.
+Backends can report derived bounds storage with `proxy_cache_bytes`.
+The engine calls `sync_pairs` after publishing all proxies for a pass.
+By default `pairs` delegates to `query`. Scene validation and spatial
+queries work independently of the pair cache.
 
 `//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
 for the CLI. From this repository, build the library with
@@ -1213,7 +1299,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.14` produces the tag `v0.8.14`. Unchanged versions
+commit. For example, `0.8.15` produces the tag `v0.8.15`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
@@ -1241,7 +1327,7 @@ the full replay suite from the repository root, use `docker compose run --rm rat
 ### Scene format
 
 ```text
-rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+rigid [--profile] [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [--impact-threshold speed] [--substeps N] [--iterations N]
   [--broad-phase tree|exhaustive] [--limits events intervals]
   [--friction static_mu dynamic_mu]
@@ -1273,7 +1359,7 @@ rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [at T action args...]...
   [query T filters... operation args...]...
 
-rigid [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
+rigid [--profile] [--stats] [--events] [--hashes] [--check-rollback] [--save T PATH]
   [--broad-phase tree|exhaustive] [rk4|euler] --load PATH ticks
   [at T action args...]... [query T filters... operation args...]...
 ```
@@ -1380,6 +1466,7 @@ report zero distance. For penetration the points can lie on opposing surfaces.
 | --- | --- |
 | `W` | tick, number of bodies active at the start of the step |
 | `HS` | with `--hashes`, local tick, absolute world tick, unsigned decimal state hash |
+| `PF`, `PW`, `PM` | with `--profile`, [timing, work and capacity](docs/performance.md#replay-rows) after each completed step, including in final-only mode |
 | `L` | tick where at least one island stopped early, omitted on complete ticks |
 | `D` | with `--stats`, tick, pair checks, interval visits, swept impacts, island event limits, pair search limits, time precision stops, limited body count |
 | `Q` | with `--stats`, tick, queries, visits, candidates, reinserts, rotations, body height, wall height, body perimeter ratio, wall perimeter ratio |
@@ -1441,8 +1528,10 @@ The last four fields report the tick's
 average force on A, direct torque and signed motor effort in Q16.16.
 
 The `Q` work counters cover both sweeps and contact refreshes. They reset
-at the start of each step. Visits count tree nodes or exhaustive slots.
-Candidates count unique hits per query. Height counts edges. Perimeter
+at the start of each step. Queries count tree searches or exhaustive
+scans. Visits count tree nodes or exhaustive slots. Candidates count
+unique hits returned to each caller, including hits from cached lists.
+A step can have candidates with zero searches. Height counts edges. Perimeter
 ratios are the sum of all node perimeters divided by the root perimeter,
 scaled by 1000. `World::broad_phase_stats()` returns work counters.
 `World::broad_phase_quality(wall)` computes height and ratio on demand.
@@ -1476,6 +1565,14 @@ two contact points when parallel sides meet. The
 [solver](engine/src/rigid_solver.rt) uses velocity at each contact point
 and solves both ends of a face together.
 
+For a flat stack on a stationary foundation, the solver works from the
+leaves down, balancing vertical momentum and torque at each support.
+If any face would need to pull, the load lies outside the contact patch,
+or the island has competing supports, the whole island uses the iterative
+solver. Restitution uses approach speeds measured before the gravity kick.
+Stationary trajectories need no continuous search. Moving bodies still
+sweep against the entire stack, including sleepers.
+
 For [polygon contacts](engine/src/convex.rt), the separating axis test
 (SAT) finds the reference face. Edge clipping produces up to two points.
 Feature IDs let the solver reuse the impulse for a point that persists
@@ -1487,7 +1584,7 @@ the engine checks vertex and edge pairs directly.
 The [rigid integrator](engine/src/rigid.rt) preserves fractional motion
 between impacts. For sustained sliding without joints it uses the average of initial and
 solved speeds on constrained axes. If an impact shortens a sweep, the
-engine recomputes frictional loads for the elapsed time and updates
+engine recomputes support and friction loads for the elapsed time and updates
 the swept bounds for the next interval.
 
 `World::step` defaults to RK4. `World::step_with` accepts a custom
@@ -1498,6 +1595,11 @@ displacement to the impact time and applies contact impulses. For a body
 attached to a joint, the integrator updates velocity at the start of each
 substep. The solver then applies constraints and advances the body at the
 solved velocity until the next impact or substep boundary.
+
+RK4 and semi-implicit Euler use a constant-speed path when acceleration
+is zero. Custom integrators receive calls in body order, X then Y then
+angle. Implement `independent_axes()` returning `true` only when changing
+that order within a prediction block has no observable effect.
 
 ## v0.6 · Axis-aligned scenes and sleeping
 
@@ -1602,9 +1704,9 @@ To include the optional 10,000-body workloads, run
 `docker compose run --rm rattle bash /tests/check-rattle.sh --stress`.
 
 Use `docker compose run --rm rattle bash /tests/check-rattle.sh --bench`
-for optional JSON benchmark results. Small scenes run on both backends.
-The 1,024 and 10,000 body grids use the tree and report final-tick counters
-to keep trace size bounded. The [engineering targets](docs/engine-direction.md)
+to save optional benchmark results under `benchmarks/`. Small scenes run on both backends.
+The 1,024 and 10,000 body grids use the tree. Profiles include every tick
+even when the replay only prints the final body poses. The [engineering targets](docs/engine-direction.md)
 describe how to evaluate each subsystem against Box2D and Rapier. No
 cross-engine performance comparison has been established.
 

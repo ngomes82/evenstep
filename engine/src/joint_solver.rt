@@ -182,8 +182,8 @@ fn stop(rows: &mut Vec<Row>, id: usize, j: &Joint, slot: usize, g: &Geometry, up
 }
 
 pub(crate) fn prepare(bodies: &[Body], spins: &[Spin], states: &[Control], joints: &[Joint],
-                       duration: i64, only: Option<&[bool]>) -> Vec<Row> {
-    let mut rows = Vec::new();
+                       duration: i64, only: Option<&[bool]>, rows: &mut Vec<Row>) {
+    rows.clear();
     let free = (neg(UNBOUNDED), UNBOUNDED);
     for (id, j) in joints.iter().enumerate() {
         if !j.live { continue; }
@@ -196,36 +196,36 @@ pub(crate) fn prepare(bodies: &[Body], spins: &[Spin], states: &[Control], joint
         let g = geometry(j, bodies, spins);
         let delta = sub(g.a, g.b);
         if d.kind == GEAR {
-            append(&mut rows, id, j, 0, &g, (0, 0), (bias(g.coordinate, duration), UNIT),
+            append(rows, id, j, 0, &g, (0, 0), (bias(g.coordinate, duration), UNIT),
                    free, duration, bodies, spins);
             continue;
         }
         if d.kind == REVOLUTE || d.kind == WELD {
-            append(&mut rows, id, j, 0, &g, (ONE, 0), (bias(delta.0, duration), UNIT),
+            append(rows, id, j, 0, &g, (ONE, 0), (bias(delta.0, duration), UNIT),
                    free, duration, bodies, spins);
-            append(&mut rows, id, j, 1, &g, (0, ONE), (bias(delta.1, duration), UNIT),
+            append(rows, id, j, 1, &g, (0, ONE), (bias(delta.1, duration), UNIT),
                    free, duration, bodies, spins);
         } else if d.kind == PRISMATIC || d.kind == WHEEL {
             let side = tangent(g.axis);
-            append(&mut rows, id, j, 0, &g, side, (bias(dot(delta, side), duration), UNIT),
+            append(rows, id, j, 0, &g, side, (bias(dot(delta, side), duration), UNIT),
                    free, duration, bodies, spins);
             if d.kind == WHEEL && d.hertz > 0 && duration > 0 {
                 let error = g.coordinate.saturating_sub(d.length as i128);
-                append(&mut rows, id, j, 1, &g, g.axis, spring(error, d.hertz, d.damping, duration),
+                append(rows, id, j, 1, &g, g.axis, spring(error, d.hertz, d.damping, duration),
                        free, duration, bodies, spins);
             }
         } else if d.kind == ROPE {
-            stop(&mut rows, id, j, 4, &g, true, d.length, duration, bodies, spins);
+            stop(rows, id, j, 4, &g, true, d.length, duration, bodies, spins);
         } else {
             let error = g.coordinate.saturating_sub(d.length as i128);
             if d.kind == SPRING && duration == 0 { continue; }
             let target = if d.kind == SPRING { spring(error, d.hertz, d.damping, duration) }
                 else { (bias(error, duration), UNIT) };
-            append(&mut rows, id, j, 0, &g, g.axis, target, free, duration, bodies, spins);
+            append(rows, id, j, 0, &g, g.axis, target, free, duration, bodies, spins);
         }
         if d.kind == WELD || d.kind == PRISMATIC {
             let slot = if d.kind == WELD { 2usize } else { 1usize };
-            append(&mut rows, id, j, slot, &g, (0, 0), (bias(angular_error(j, spins), duration), UNIT),
+            append(rows, id, j, slot, &g, (0, 0), (bias(angular_error(j, spins), duration), UNIT),
                    free, duration, bodies, spins);
         }
         let motor = &d.motor;
@@ -246,14 +246,13 @@ pub(crate) fn prepare(bodies: &[Body], spins: &[Spin], states: &[Control], joint
             } else if motor.mode == 4 {
                 target.0 = j.ramp_speed().expect("ramp initialized");
             }
-            append(&mut rows, id, j, 2, &g, motor_axis(j, &g), target, bounds, duration, bodies, spins);
+            append(rows, id, j, 2, &g, motor_axis(j, &g), target, bounds, duration, bodies, spins);
         }
         if let Some((lo, hi)) = d.limits {
-            stop(&mut rows, id, j, 3, &g, false, lo, duration, bodies, spins);
-            stop(&mut rows, id, j, 4, &g, true, hi, duration, bodies, spins);
+            stop(rows, id, j, 3, &g, false, lo, duration, bodies, spins);
+            stop(rows, id, j, 4, &g, true, hi, duration, bodies, spins);
         }
     }
-    rows
 }
 
 fn apply(bodies: &mut [Body], spins: &mut [Spin], r: &Row, impulse: i128) {
@@ -267,28 +266,35 @@ fn apply(bodies: &mut [Body], spins: &mut [Spin], r: &Row, impulse: i128) {
 }
 
 fn speed(bodies: &[Body], spins: &[Spin], id: usize, n: V, arm: i128) -> i128 {
-    let v = bodies.get(id).expect("joint body").velocity;
-    let w = spins.get(id).expect("spin").omega as i128;
-    dot(point(v), n).saturating_add(w.saturating_mul(arm) / ONE)
+    let angular = if arm == 0 { 0 } else {
+        (spins.get(id).expect("spin").omega as i128).saturating_mul(arm) / ONE
+    };
+    if n.0 == 0 && n.1 == 0 { return angular; }
+    dot(point(bodies.get(id).expect("joint body").velocity), n).saturating_add(angular)
 }
 
 pub(crate) fn warm_start(bodies: &mut [Body], spins: &mut [Spin], rows: &[Row]) {
     for r in rows.iter() { apply(bodies, spins, r, r.impulse); }
 }
 
-pub(crate) fn iterate(bodies: &mut [Body], spins: &mut [Spin], rows: &mut [Row]) {
+pub(crate) fn iterate(bodies: &mut [Body], spins: &mut [Spin], rows: &mut [Row]) -> bool {
+    let mut changed = false;
     for r in rows.iter_mut() {
         let mut v = speed(bodies, spins, r.a, r.axis, r.ra);
         if let Some(b) = r.b {
             v = v.saturating_sub(speed(bodies, spins, b, r.axis, r.rb));
         }
+        if v == r.target && r.impulse == 0 { continue; }
         let correction = r.target.saturating_sub(v).saturating_mul(SCALE)
             .checked_div(r.k).expect("joint effective mass");
         let total = r.impulse.saturating_add(correction).saturating_mul(r.mix) / UNIT;
         let next = low(r.max, high(r.min, total));
+        if next == r.impulse { continue; }
+        changed = true;
         apply(bodies, spins, r, next.saturating_sub(r.impulse));
         r.impulse = next;
     }
+    changed
 }
 
 pub(crate) fn store(joints: &mut [Joint], rows: &[Row], duration: i64) {

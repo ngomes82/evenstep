@@ -1,0 +1,3 @@
+interface:
+  display_name: "Evenstep Profiling"
+  short_description: "Compare benchmark runs and identify costly phases"

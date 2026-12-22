@@ -1,0 +1,3 @@
+interface:
+  display_name: "Evenstep Formal Verification"
+  short_description: "Write Rattle contracts and debug AnTT proof goals"

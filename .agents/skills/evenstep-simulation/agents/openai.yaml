@@ -1,0 +1,3 @@
+interface:
+  display_name: "Evenstep Simulation"
+  short_description: "Build, replay, and fork deterministic 2D worlds"

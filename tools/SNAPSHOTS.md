@@ -2,7 +2,7 @@
 
 The simulation writes one **EVSN** file per checkpoint. A file is
 self-contained for a world at a public API boundary. The
-[replay commands](../README.md#save-once-try-two-actions) and the library
+[replay commands](../docs/engine.md#save-once-try-two-actions) and the library
 use the same encoding. Both persistent AABB scenes and rigid scenes support it.
 
 Evenstep v0.8.14 introduced format 2. It preserves the gear ratio and reference

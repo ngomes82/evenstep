@@ -1,9 +1,9 @@
 # Evenstep engineering targets
 
-The reference implementation is a fixed-step, scalar, Q16.16 box simulator.
-Its first contract is replayability. Speed and contact quality are separate
-measurements. The following targets guide future changes. Comparative results
-against other engines are still unmeasured.
+Evenstep uses a fixed 60 Hz step and signed Q16.16 arithmetic on a scalar
+CPU. We check replayability, performance and contact quality separately.
+The following targets guide future changes. We have yet to benchmark
+Evenstep against other engines under matched conditions.
 
 ## What to measure
 
@@ -11,14 +11,15 @@ against other engines are still unmeasured.
 | --- | --- | --- |
 | Time and arithmetic | 60 Hz, signed fixed point, wide intermediate products, RK4 and semi-implicit Euler | Keep integrators replaceable. Measure position, speed and energy error against closed-form motion over long runs. Cover saturation, very small inertia and near-zero angular speed. |
 | Broad phase and queries | Replaceable AABB trees, conservative swept bounds, deterministic ray and box casts, point, disk and rectangle intersections, and an exhaustive replay reference | Compare tree and spatial hash update cost, candidate counts, allocations and memory on sparse, mixed-size, clustered and fast scenes. Measure the benefit of shortening closest-hit traversal as hits arrive. |
-| Geometry and contact caching | Axis-aligned walls, rotating rectangles, four separating axes, clipped one- or two-point contacts, cached impulses | Keep specialized box and circle paths. Evaluate support mapping and distance queries for general convex shapes. Track cache survival, normal continuity and penetration as a box slides past a corner. |
+| Geometry and contact caching | Boxes, circles, capsules, convex polygons, compound bodies and terrain chains. Clipped contacts retain impulses by feature ID. | Measure distance errors on rounded shapes. Track cache survival, normal continuity and penetration as a box slides past a corner or across a terrain seam. |
 | Continuous collision | Swept pair intervals including translation, spin, gravity and torque. Limited islands stop at a safe prefix. | Count missed hits, false hits, impact time error, interval visits and lost simulation time separately. Include very thin targets, grazing motion, full turns, direction reversals and interacting fast pairs. Use analytic time-of-impact fixtures and an independent high-precision oracle for new shape types. |
 | Contact solver | Coupled normal loads and a shared tangent impulse per rigid contact face, warm starting and separate position correction | Compare sustained stacks at equal CPU cost using more solver iterations versus shorter substeps and compliant constraints. Measure overlap, jitter, island sleep time and energy injection. Keep the simple analytic impact cases as hard checks. |
-| Materials and joints | Restitution, angular inertia and two-coefficient Coulomb friction on rigid bodies and walls. [Replay checks](../tests/check_friction.py) cover breakaway, stopping distance and impact momentum. | Measure creep and breakaway on inclines once rotated static surfaces are available. Add joints with limits and motors using the same island graph. Track drift and motor work under mass ratios from 1 to 1000. |
-| Activation and events | Persistent contacts, stable IDs, island sleep and wake, local CCD limits | Profile incremental merges, deferred splits and separate sleeping storage. Require unaffected islands to finish each tick. Add ordered begin, end, impact and sensor events, including contacts that appear and vanish within a tick. |
-| Determinism and rollback | Stable pair traversal and independent process comparisons | Compare every tick across compiler versions, CPU types and worker counts before claiming portability. Snapshot poses, velocities, pending inputs, cached impulses, sleep state and ID allocation. Restore mid-impact sequences and require exact replay of the remaining ticks. |
+| Materials and joints | Restitution, static and dynamic [friction](../tests/check_friction.py), rolling resistance and [joint constraints](engine.md#joints-motors-and-substepping) share the contact solver. | Measure creep and breakaway on inclines. Track drift and motor work under mass ratios from 1 to 1000. |
+| Activation and events | Persistent contacts, stable IDs, island sleep and wake, local CCD limits, contact and impact events | Profile incremental merges, deferred splits and separate sleeping storage. Require unaffected islands to finish each tick. Check event ordering for contacts that appear and vanish within a tick. |
+| Determinism and rollback | Stable pair traversal, independent process comparisons, [snapshots, forks and rewind](engine.md#snapshots-and-rollback) | Compare every tick across compiler versions, CPU types and worker counts before claiming portability. Restore mid-impact sequences and require exact replay of the remaining ticks. |
 | Parallelism and hardware | Scalar CPU, reusable world buffers, inline joint caches and [step profiles](performance.md) | Measure active-array compaction and batching before changing traversal order. Use stable graph coloring for independent constraints. Require identical per-tick state before enabling parallel, SIMD or GPU backends. Measure sustained simulation steps per second and memory per active body. |
-| Library and delivery | Public Rattle target, separate CLI consumer, proof-enabled builds and versioned source and library archives | Track data format and API changes explicitly. Exercise clean downstream builds, supported compiler revisions and replay compatibility. Report which numerical routines have formal contracts separately from the coverage of replay tests. |
+| Formal verification | [Contracts and proofs](verification.md) for arithmetic, bounds, linear CCD, solver operations and loop invariants. CI also checks deliberately incorrect implementations. | Bound residual error after a fixed number of solver iterations. Establish when a rotating sweep can safely exclude a collision. |
+| Library and delivery | Public Rattle target, separate CLI consumer, proof-enabled builds and versioned source and library archives | Track data format and API changes in the [changelog](../CHANGELOG.md). Exercise clean downstream builds, supported compiler revisions and replay compatibility. |
 
 ## Reference points
 

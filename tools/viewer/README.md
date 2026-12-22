@@ -79,7 +79,7 @@ python3 tools/viewer/serve.py --demo branch-point
 Pause at tick 60, just before the impulse. The inspector shows a 16-digit
 state hash for each frame when a scene uses `--hashes`. Compare it with
 `python3 tools/snapshot.py build/base.evs` from the
-[branching example](../../README.md#save-once-try-two-actions). The fast
+[branching example](../../docs/engine.md#save-once-try-two-actions). The fast
 branch uses the same impulse as this demo. At world tick 180 their hashes
 should agree. Timeline scrubbing only changes the displayed frame. Use the
 replay CLI or the Rattle API to restore a checkpoint and change the inputs.
@@ -110,8 +110,8 @@ The inspector counts physical **Impact events** separately from **CCD impacts**.
 The first uses the speed threshold and accepted impulse. The second counts
 sweep work. Set `--impact-threshold 98304` after `--events` to show only
 impacts faster than 1.5 units per second. See the
-[material commands](../../README.md#surface-motion-and-rolling-resistance)
-and [pair rules](../../README.md#pre-solve-rules) for custom scenes.
+[material commands](../../docs/engine.md#surface-motion-and-rolling-resistance)
+and [pair rules](../../docs/engine.md#pre-solve-rules) for custom scenes.
 
 ## Body motion demos
 
@@ -137,7 +137,7 @@ inertia fields show the geometric properties retained across type changes.
 to the displayed center. The arrows show the direction of each force for
 that tick, with length scaled for readability. Yellow velocity vectors
 show the resulting motion. Gravity, impulses and contact reactions are
-separate from the force display. See the [body commands](../../README.md#commands).
+separate from the force display. See the [body commands](../../docs/replay.md#commands).
 
 ## Outline demos
 
@@ -145,7 +145,7 @@ separate from the force display. See the [body commands](../../README.md#command
 python3 tools/viewer/serve.py --demo concave-catcher
 ```
 
-Each scene uses the engine's [ordered outline command](../../README.md#define-an-outline).
+Each scene uses the engine's [ordered outline command](../../docs/engine.md#define-an-outline).
 The server reads the partition from the replay. While the launcher starts,
 the preview uses the supplied half-sizes. Tick zero replaces those boxes
 with the actual shapes.
@@ -198,7 +198,7 @@ compare each impact direction with the terrain arrows.
 | 300 and 320 | Body 2 spawns with capsule C4. Gravity switches on. |
 | 360 and 365 | Both floor segments disappear and a lower rectangular floor arrives. |
 
-Use [runtime edit commands](../../README.md#edit-a-running-world) to write
+Use [runtime edit commands](../../docs/engine.md#edit-a-running-world) to write
 your own timeline. The body menu follows the live body IDs. The collider
 menu lists that body's surviving parts in attachment order.
 
@@ -229,7 +229,7 @@ Event labels such as **C3** identify colliders. The camera, trail,
 velocity arrows and center markers follow the owning body. The preview
 estimates centers from the supplied masses until the replay delivers the
 engine's local transforms and density-derived masses. See
-[Attach a collider](../../README.md#attach-a-collider) for the scene syntax.
+[Attach a collider](../../docs/engine.md#attach-a-collider) for the scene syntax.
 
 ## Polygon demos
 
@@ -270,8 +270,8 @@ a polygon or its rounded margin to select it.
 | **Contact feature IDs** | Numbers beside polygon contact points. Compare IDs within the same pair of colliders as a face slides or tilts. |
 | **Spatial queries** | For `query T distance A B`, a yellow line between the two surface points and the gap in world units on tick `T`. |
 
-See the [polygon scene syntax](../../README.md#define-a-polygon) and
-[distance example](../../README.md#measure-the-gap-between-two-bodies)
+See the [polygon scene syntax](../../docs/engine.md#define-a-polygon) and
+[distance example](../../docs/engine.md#measure-the-gap-between-two-bodies)
 to create your own scene.
 
 ## Joint demos
@@ -327,7 +327,7 @@ over one 60 Hz tick, including all substeps. Stepping the timeline advances
 one whole tick.
 
 The viewer displays angular targets in degrees. Scene files use Q16.16
-radians. See the [joint syntax and example](../../README.md#define-a-joint)
+radians. See the [joint syntax and example](../../docs/engine.md#define-a-joint)
 to build your own mechanism.
 
 ## Try circles, capsules and sensors
@@ -345,7 +345,7 @@ Use `rigid --stats --events` to include impacts, contact transitions and sensor
 overlaps. The viewer shows the latest tick with events for up to 45 ticks.
 Scheduled edits such as the tower's kick also appear here. Step through
 the timeline to distinguish a begin and end in the same tick from a
-persistent overlap. See the [engine guide](../../README.md#shapes-and-filters)
+persistent overlap. See the [engine guide](../../docs/engine.md#shapes-and-filters)
 for the scene syntax.
 
 ## Controls
@@ -418,7 +418,7 @@ identify generated colliders, their owners and which edges are internal.
 For polygon recordings, keep the tick-zero `G` and `V` rows. They carry
 the mass properties, centered vertices and normals used for drawing and
 picking. The viewer reads contact IDs from `K` rows and distance results
-from `A` rows. See the [CSV reference](../../README.md#replay-records)
+from `A` rows. See the [CSV reference](../../docs/replay.md#replay-records)
 for field order.
 
 ```sh

@@ -17,6 +17,8 @@ for the files distributed with a release.
 - Added a [contract inventory](tools/verification.py) and six
   [negative proof checks](tests/check_verification.py) to CI. The
   [verification guide](docs/verification.md) explains the scope of the proofs.
+- Added [agent guidance](AGENTS.md) and [repository skills](README.md#ai-agents)
+  for simulation, formal verification and profiling.
 
 ## v0.8.15 · Performance and profiling
 

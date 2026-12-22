@@ -1,18 +1,18 @@
 # Evenstep
 
-**Evenstep is a deterministic 2D physics library written in [Rattle](https://github.com/anthropics/rattle).**
-Build a world, advance it one tick at a time, and fork it to try different
-inputs from the same state.
+**Evenstep is a deterministic 2D rigid-body physics engine written in [Rattle](https://github.com/anthropics/rattle).**
+Use the library or the headless replay CLI to build a world, advance it
+one tick at a time and try different actions from the same checkpoint.
 
-[Library guide](docs/engine.md) · [Replay CLI](docs/replay.md) · [Viewer](tools/viewer/README.md) · [Verification](docs/verification.md) · [Changelog](CHANGELOG.md)
+[Library guide](docs/engine.md) · [Replay CLI](docs/replay.md) · [Viewer](tools/viewer/README.md) · [AI agents](#ai-agents) · [Verification](docs/verification.md) · [Changelog](CHANGELOG.md)
 
-Evenstep runs headless at 60 Hz. It uses fixed-point arithmetic and stable
-collision ordering so you can compare runs tick by tick. A game can read
-body poses directly, a test can compare state hashes, and an AI agent can
-evaluate several actions from one checkpoint.
+The simulation runs at 60 Hz with fixed-point arithmetic and stable
+collision ordering. Games can read body poses directly. For rollback
+and AI planning, fork a snapshot into independent simulations and compare
+state hashes tick by tick.
 
-Evenstep explores **how to write and maintain formal proofs for real-time
-systems whose state changes every tick**. A single impact can wake a stack,
+Evenstep explores **formal verification of real-time systems whose state
+changes every tick**. A single impact can wake a stack,
 move a platform and break a joint. Which guarantees survive when we change
 the solver, data layout or execution order?
 
@@ -134,6 +134,22 @@ place of `rigid-final` to see every tick.
 The [replay reference](docs/replay.md) explains scene arguments, scheduled
 actions and CSV records. The [snapshot guide](tools/SNAPSHOTS.md) covers
 Python access, JSON export and comparing two checkpoints.
+
+## AI agents
+
+For headless experiments, [save a world once and try two actions](docs/engine.md#save-once-try-two-actions).
+Use [Python observations](tools/SNAPSHOTS.md#python-access) to score each
+rollout and keep the original checkpoint to reproduce it.
+
+For work on the engine, start with [AGENTS.md](AGENTS.md). It maps the
+source files, simulation rules and checks. In Codex, open this repository
+and try one of these prompts. Each skill also works as a standalone guide.
+
+| Skill | Example prompt |
+| --- | --- |
+| [Simulation](.agents/skills/evenstep-simulation/SKILL.md) | `$evenstep-simulation Compare two impulses from the same snapshot and report where the box lands.` |
+| [Formal verification](.agents/skills/evenstep-verification/SKILL.md) | `$evenstep-verification Trace the friction budget from the solver contract to its AnTT proof and negative test.` |
+| [Profiling](.agents/skills/evenstep-profiling/SKILL.md) | `$evenstep-profiling Compare the latest benchmark to baseline v5 and explain the slowest phase in the tower scene.` |
 
 ## Test, verify and profile
 

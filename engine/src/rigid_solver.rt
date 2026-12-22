@@ -2,6 +2,7 @@
 //! friction impulse together so tangential force can redistribute pressure.
 
 use crate::collision::Body;
+use crate::constraints::project_interval;
 use crate::contacts::{Contact, Manifold};
 use crate::dynamics::{Control, velocity};
 use crate::joint::Joint;
@@ -271,7 +272,15 @@ pub(crate) fn initial_slide(bodies: &[Body], spins: &[Spin], c: &Contact) -> boo
     slip(bodies, spins, c, axis, a, b) != 0
 }
 
-fn bounce(speed: i128, e: i32, threshold: i32) -> i128 {
+#[total]
+fn bounce(speed: i128, e: i32, threshold: i32) -> i128
+    ensures separating { pos 0 ≤ℤ speed → result ≡ pos 0 }
+    ensures resting { specs.subtract (pos 0) speed <ℤ threshold → result ≡ pos 0 }
+    ensures impact {
+        speed <ℤ pos 0 → threshold ≤ℤ specs.subtract (pos 0) speed →
+            result ≡ specs.rebound_speed (specs.subtract (pos 0) speed) e
+    }
+{
     let closing = 0i128.saturating_sub(speed);
     if closing > 0 && closing >= threshold as i128 {
         closing.saturating_mul(e as i128) / ONE
@@ -381,12 +390,27 @@ fn apply(bodies: &mut [Body], spins: &mut [Spin], c: &Contact, row: &Row, j: Pai
     }
 }
 
-fn positive(n: i128, d: i128) -> i128 {
-    if n > 0 && d > 0 { n.checked_div(d).expect("effective mass") } else { 0 }
+#[inline]
+#[total]
+fn positive(n: i128, d: i128) -> i128
+    ensures value { result ≡ specs.normal_impulse n d }
+    ensures unilateral { pos 0 ≤ℤ result }
+    ensures inactive { n ≤ℤ pos 0 → result ≡ pos 0 }
+{
+    if n > 0 && d > 0 { n / d } else { 0 }
 }
 
-// Solve K*j >= b, j >= 0, with equality at each loaded point.
-fn normal(row: &Row, x: i128, y: i128, two: bool) -> Pair {
+// Target K*j >= b, j >= 0 with equality at loaded points. The sign
+// guarantee holds even for a singular or saturated effective mass matrix.
+#[total]
+fn normal(row: &Row, x: i128, y: i128, two: bool) -> Pair
+    ensures unilateral { specs.compressive result.0 result.1 }
+    ensures single { two ≡ false → result.1 ≡ pos 0 }
+    ensures inactive { x ≤ℤ pos 0 → y ≤ℤ pos 0 → (result.0 ≡ pos 0) × (result.1 ≡ pos 0) }
+    ensures symmetric {
+        two ≡ true → x ≡ y → row.now.k11 ≡ row.now.k22 → result.0 ≡ result.1
+    }
+{
     if !two {
         return (positive(x, row.k11), 0);
     }
@@ -432,6 +456,18 @@ fn roll_push(bodies: &[Body], spins: &mut [Spin], c: &Contact, delta: i128) {
     }
 }
 
+#[inline]
+#[total]
+fn rolling(previous: i128, stop: i128, cap: i128) -> i128
+    ensures bound { pos 0 ≤ℤ cap → specs.within_budget result cap }
+    ensures free { cap ≡ pos 0 → result ≡ pos 0 }
+    ensures value {
+        result ≡ specs.projected (specs.subtract (pos 0) cap) cap (specs.add previous stop)
+    }
+{
+    project_interval(0i128.saturating_sub(cap), cap, previous.saturating_add(stop))
+}
+
 // One angular constraint per patch. Project the accumulated impulse so
 // extra iterations cannot spend the rolling budget again. Angular impulse
 // carries one more factor of ONE than the normal momentum.
@@ -442,43 +478,78 @@ fn resist(bodies: &[Body], spins: &mut [Spin], c: &Contact, row: &mut Row) {
     let stop = b.saturating_sub(a).saturating_mul(SCALE).saturating_mul(SCALE)
         .checked_div(row.roll_k).expect("angular mass");
     let cap = row.load.0.saturating_add(row.load.1).saturating_mul(c.rolling_resistance as i128);
-    let lower = 0i128.saturating_sub(cap);
-    let trial = row.roll.saturating_add(stop);
-    let next = if trial < lower { lower } else if trial > cap { cap } else { trial };
+    let next = rolling(row.roll, stop, cap);
     roll_push(bodies, spins, c, next.saturating_sub(row.roll));
     row.roll = next;
 }
 
+#[total]
 fn dot(a: Pair, b: Pair) -> i128 {
     a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1))
 }
 
-fn limit(mu: i32, load: Pair) -> i128 {
-    load.0.saturating_add(load.1).saturating_mul(mu as i128) / ONE
+#[total]
+fn limit(mu: i32, load: Pair) -> i128
+    ensures value { result ≡ specs.friction_cap mu load.0 load.1 }
+    ensures nonnegative { pos 0 ≤ℤ result }
+{
+    let cap = load.0.saturating_add(load.1).saturating_mul(mu as i128) / ONE;
+    crate::broad_phase::high(0, cap)
+}
+
+// Convert a trial magnitude back to the signed tangent impulse. Even the
+// largest nonnegative i128 has a representable negative counterpart.
+#[inline]
+#[total]
+fn directed(negative: bool, amount: i128) -> i128
+    requires { pos 0 ≤ℤ amount }
+    ensures bound { specs.within_budget result amount }
+    ensures forward { negative ≡ false → result ≡ amount }
+    ensures reverse { negative ≡ true → result ≡ pos 0 -ℤ amount }
+{
+    if negative { -amount } else { amount }
+}
+
+// The upper midpoint must make progress even for adjacent raw impulses.
+// Keep the previous saturating tie rule at the full i128 range.
+#[inline]
+#[total]
+fn next_trial(lo: i128, hi: i128) -> i128
+    requires { (pos 0 ≤ℤ lo) × (lo <ℤ hi) }
+    ensures progress { (lo <ℤ result) × (result ≤ℤ hi) }
+{
+    lo + (hi - lo).saturating_add(1) / 2
 }
 
 // Eliminate the normal loads at each trial tangent impulse. The remaining
 // slip decreases towards zero at least as fast as the linear inverse mass.
 // Try the flat, evenly supported case first. If a corner lifts or pressure
 // changes the limit, bisect to the last admissible raw impulse quantum.
+#[total]
 fn bounded(row: &Row, rhs: Pair, base: Pair, drive: i128, mu: i32, two: bool)
-           -> (Pair, i128, bool) {
+           -> (Pair, i128, bool)
+    requires initial_load { specs.compressive base.0 base.1 }
+    requires initial_point { two ≡ false → base.1 ≡ pos 0 }
+    ensures unilateral { specs.compressive result.0.0 result.0.1 }
+    ensures single { two ≡ false → result.0.1 ≡ pos 0 }
+    ensures budget { specs.admissible mu result.0.0 result.0.1 result.1 }
+{
     let t = &row.tangent;
     let sign = if drive < 0 { -1i128 } else { 1i128 };
     let speed = drive.saturating_mul(sign);
     let cap = limit(mu, base);
     if t.cross.0 == 0 && (!two || t.cross.1 == 0) {
         let stop = positive(speed, t.k);
-        let z = if stop > cap { cap } else { stop };
-        return (base, sign.saturating_mul(z), stop > cap);
+        let amount = if stop > cap { cap } else { stop };
+        return (base, directed(drive < 0, amount), stop > cap);
     }
     let mut lo = 0i128;
     let mut hi = if t.linear == 0 { cap } else { positive(speed, t.linear) };
     let mut z = if cap < hi { cap } else { hi };
     let mut best = base;
     let mut clipped = false;
-    while hi > lo {
-        let jt = sign.saturating_mul(z);
+    'search: while hi > lo {
+        let jt = directed(drive < 0, z);
         let n = normal(row, rhs.0.saturating_sub(t.cross.0.saturating_mul(jt)),
                        rhs.1.saturating_sub(t.cross.1.saturating_mul(jt)), two);
         let change = (n.0.saturating_sub(base.0), n.1.saturating_sub(base.1));
@@ -486,8 +557,11 @@ fn bounded(row: &Row, rhs: Pair, base: Pair, drive: i128, mu: i32, two: bool)
             .saturating_sub(sign.saturating_mul(dot(t.cross, change)));
         let bound = limit(mu, n);
         if remaining < 0 || z > bound {
-            hi = z.saturating_sub(1);
             clipped = remaining >= 0;
+            // The first probe can be zero. Preserve the last admissible
+            // load and exit instead of representing an empty range by -1.
+            if z == lo { break; }
+            hi = z - 1;
         } else {
             if z == bound || remaining == 0 || remaining < t.linear {
                 return (n, jt, remaining > 0 && remaining >= t.linear);
@@ -495,12 +569,29 @@ fn bounded(row: &Row, rhs: Pair, base: Pair, drive: i128, mu: i32, two: bool)
             best = n;
             lo = z;
         }
-        z = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
+        if hi <= lo { break; }
+        z = next_trial(lo, hi);
     }
-    (best, sign.saturating_mul(lo), clipped)
+    (best, directed(drive < 0, lo), clipped)
 }
 
-fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128, bool) {
+#[total]
+fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128, bool)
+    ensures unilateral { specs.compressive result.0.0 result.0.1 }
+    ensures single { two ≡ false → result.0.1 ≡ pos 0 }
+    ensures sliding {
+        result.2 ≡ true →
+            specs.admissible c.now.friction.dynamic_mu result.0.0 result.0.1 result.1
+    }
+    ensures reattachment {
+        c.now.sliding ≡ true →
+            specs.admissible c.now.friction.dynamic_mu result.0.0 result.0.1 result.1
+    }
+    ensures friction {
+        specs.admissible c.now.friction.static_mu result.0.0 result.0.1 result.1 ⊎
+        specs.admissible c.now.friction.dynamic_mu result.0.0 result.0.1 result.1
+    }
+{
     // Remove the velocity change from this block's accumulated impulses.
     // Other constraints' impulses stay in the right-hand side.
     let t = &row.tangent;
@@ -528,7 +619,11 @@ fn project(row: &Row, c: &Contact, v: Pair, vt: i128, two: bool) -> (Pair, i128,
 
 // Solve j1 + j2 = load, r1*j1 + r2*j2 = torque. Reject tension and
 // pressure outside the clipped face, including an unsupported corner.
-fn pressure(load: i128, torque: i128, r: Pair, two: bool, body: &Body, spin: &Spin) -> Option<Pair> {
+fn pressure(load: i128, torque: i128, r: Pair, two: bool, body: &Body, spin: &Spin) -> Option<Pair>
+    ensures conserved {
+        (p : _) → result ≡ Some p → specs.supports_load load p.0 p.1
+    }
+{
     if load < 0 { return None; }
     let first = r.0.saturating_mul(load);
     if !two || r.0 == r.1 {
@@ -543,13 +638,16 @@ fn pressure(load: i128, torque: i128, r: Pair, two: bool, body: &Body, spin: &Sp
     }
     if offset < 0 || offset > width.saturating_mul(load) { return None; }
     let second = offset.saturating_add(width / 2).checked_div(width)?;
+    // Require the rounded split itself to be admissible before committing
+    // it. A rejected support falls back to the iterative island solver.
+    if second < 0 || second > load { return None; }
     // Never discard a representable spin on a very small body.
     let error = crate::obb::magnitude(offset.saturating_sub(second.saturating_mul(width)));
     if error != 0 && !spin.locks.rotation
         && error.saturating_mul(3).saturating_mul(ONE) >= rotation::shape_moment(body, spin) {
         return None;
     }
-    Some((load.saturating_sub(second), second))
+    Some((load - second, second))
 }
 
 // Eliminate a leaf by transmitting its required vertical impulse and

@@ -13,6 +13,10 @@ MUTATIONS = (
      "position.saturating_add(velocity / 59)"),
     ("world", "overlap", "a.0 < b.1 && b.0 < a.1", "a.0 <= b.1 && b.0 < a.1"),
     ("ccd", "slab_time", "if gap <= 0 { return 0; }", "if gap <= 0 { return 1; }"),
+    ("constraints", "project_interval", "low(hi, high(lo, trial))", "low(hi, low(lo, trial))"),
+    ("rigid_solver", "next_trial", "lo + (hi - lo).saturating_add(1) / 2",
+     "lo + (hi - lo) / 2"),
+    ("rigid_solver", "bounded", "if remaining < 0 || z > bound {", "if remaining < 0 {"),
 )
 
 
@@ -28,12 +32,14 @@ def build(target, expected=None):
     if not run.returncode:
         raise SystemExit(f"Rattle accepted the incorrect implementation of {expected}")
     # A parse error, dependency failure or unrelated proof failure cannot
-    # stand in for rejection of the mutated return value.
+    # stand in for rejection of the mutated return value. An excessive
+    # trial may also fail when it becomes the loop's accepted witness.
     diagnostic = rf"`{re.escape(expected)}` has goals that its tactic doesn't prove"
     match = re.search(diagnostic, run.stdout)
-    if not match or not re.search(r"\bgoal returns\b", run.stdout[match.end():].split("error:", 1)[0]):
-        raise SystemExit(f"Expected an unproved postcondition for {expected}\n{run.stdout}")
-    print(f"Rattle rejected the incorrect return value in {expected}", flush=True)
+    goals = "returns|search-preserved" if expected == "rigid_solver-bounded" else "returns"
+    if not match or not re.search(rf"\bgoal ({goals})\b", run.stdout[match.end():].split("error:", 1)[0]):
+        raise SystemExit(f"Expected a failed proof for {expected}\n{run.stdout}")
+    print(f"Rattle rejected the incorrect implementation of {expected}", flush=True)
 
 
 def check():

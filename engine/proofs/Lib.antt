@@ -2,10 +2,16 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from Rattle.evenstep.crate.needs use world-span-returns-clause-ordered-goal
-from Rattle.evenstep.specs use coordinate, encloses, per_tick, raw, representable, touches
+from Rattle.core.specs.Numbers.Int use quotient
+from Rattle.evenstep.crate.needs use
+    rigid_solver-project-returns-then-base-eq0-clause-friction-goal,
+    rigid_solver-project-returns-then-drive-eq0-clause-friction-goal,
+    world-span-returns-clause-ordered-goal
+from Rattle.evenstep.specs use
+    admissible, coordinate, encloses, per_tick, projected, raw, representable, supports_load, touches
 from RattleIntegers.Integer use negsuc, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from RattleIntegers.Proofs.Integer use integers
+from std.Logic use inr
 from std.Path use refl, ◌≡◌
 
 -- Independent consequences of the specification. A clamp leaves every
@@ -39,3 +45,52 @@ pub padded_contact : (a b c d p q r s : ℤ) →
 padded_contact a b c d p q r s first second hit =
     (grind (integers, first.0, hit.0, second.1),
      grind (integers, second.0, hit.1, first.1))
+
+-- A second projection of an unchanged row cannot spend its budget again.
+-- The bound on differences applies only to projection, with fixed limits.
+pub projection_idempotent : (lo hi x : ℤ) → lo ≤ℤ hi →
+    projected lo hi (projected lo hi x) ≡ projected lo hi x
+projection_idempotent lo hi x ordered = grind integers
+
+pub projection_nonexpansive : (lo hi x y : ℤ) → lo ≤ℤ hi → x ≤ℤ y →
+    (projected lo hi x ≤ℤ projected lo hi y) ×
+    (projected lo hi y -ℤ projected lo hi x ≤ℤ y -ℤ x)
+projection_nonexpansive lo hi x y ordered inputs = grind integers
+
+-- A positive effective mass cannot turn compression into tension. Split
+-- the signs explicitly so the tactic needs no nonlinear division rule.
+pub positive_division : (n d : ℤ) → pos 0 <ℤ n → pos 0 <ℤ d → pos 0 ≤ℤ quotient n d
+positive_division (pos n) (pos d) num den = grind integers
+positive_division (pos n) (negsuc d) num den = grind integers
+positive_division (negsuc n) d num den = grind integers
+
+pub ruleset rigid_solver-positive-default_tactic = (default_tactic, positive_division)
+
+-- A pressure split cannot hide tension by cancelling two opposite loads.
+pub unloaded_support : (a b : ℤ) → supports_load (pos 0) a b →
+    (a ≡ pos 0) × (b ≡ pos 0)
+unloaded_support a b supported = grind integers
+
+-- Recheck the friction law at the boundary where the last point lifts.
+pub unloaded_friction : (mu tangent : ℤ) →
+    admissible mu (pos 0) (pos 0) tangent → tangent ≡ pos 0
+unloaded_friction (pos n) tangent accepted = grind integers
+unloaded_friction (negsuc n) tangent accepted = grind integers
+
+-- The cap is clamped at zero, so a zero tangent fits either friction
+-- budget even when the normal loads are nonzero. For both early returns
+-- explicitly choose the dynamic side of the static-or-dynamic contract.
+zero_tangent : (mu a b : ℤ) → admissible mu a b (pos 0)
+zero_tangent mu a b = grind integers
+
+pub rigid_solver-project-returns-then-base-eq0-clause-friction {𝓁} :
+    rigid_solver-project-returns-then-base-eq0-clause-friction-goal {𝓁}
+rigid_solver-project-returns-then-base-eq0-clause-friction known =
+    inr (zero_tangent known.args.c.now.friction.dynamic_mu
+        known.normal-base.result.0 known.normal-base.result.1)
+
+pub rigid_solver-project-returns-then-drive-eq0-clause-friction {𝓁} :
+    rigid_solver-project-returns-then-drive-eq0-clause-friction-goal {𝓁}
+rigid_solver-project-returns-then-drive-eq0-clause-friction known =
+    inr (zero_tangent known.args.c.now.friction.dynamic_mu
+        known.normal-base.result.0 known.normal-base.result.1)

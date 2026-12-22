@@ -50,7 +50,18 @@ impl Contact {
         if self.wall || states.get(self.a).expect("owner").dynamic() { self.a } else { self.b }
     }
 
-    pub(crate) fn clear(&mut self) {
+    #[total]
+    pub(crate) fn clear(&mut self)
+        ensures normals { (self.new.impulse ≡ pos 0) × (self.new.impulse2 ≡ pos 0) }
+        ensures friction { (self.new.tangent_impulse ≡ pos 0) × (self.new.rolling_impulse ≡ pos 0) }
+        ensures resting { (self.new.solved_load ≡ pos 0) × (self.new.sliding ≡ false) }
+        ensures bodies { (self.new.a ≡ self.old.a) × (self.new.b ≡ self.old.b) }
+        ensures colliders {
+            (self.new.collider_a ≡ self.old.collider_a) × (self.new.collider_b ≡ self.old.collider_b)
+        }
+        ensures geometry { self.new.manifold ≡ self.old.manifold }
+        ensures material { self.new.friction ≡ self.old.friction }
+    {
         self.impulse = 0;
         self.impulse2 = 0;
         self.tangent_impulse = 0;

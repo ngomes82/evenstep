@@ -58,30 +58,54 @@ explains why extra padding cannot separate an overlapping pair.
 | [Bounds](engine/src/broad_phase.rt) and [tree padding](engine/src/tree.rt) | A union encloses both inputs, a translation sweep encloses both endpoints, and predictive padding retains the original bounds. |
 | [Linear CCD](engine/src/ccd.rt) | The slab routine implements integer entry rounding. A positive hit time is within the remaining duration, equals the later axis entry and passes both slab checks. |
 | [Collider IDs](engine/src/collider.rt) and [proxy lanes](engine/proofs/Invariants.antt) | Appending preserves existing parts, lookup reverses the primary-slot offset, and a 32-lane scan emits at most 32 IDs. |
+| [Contact impulses](engine/src/rigid_solver.rt) | Separating and below-threshold contacts get no bounce target. Normal loads stay nonnegative, single-point contacts leave the second load at zero, and accepted stack pressure splits sum to the requested load. |
+| [Friction](engine/src/rigid_solver.rt) | The search terminates and the returned tangent impulse fits the budget of the returned normal loads. Sliding and reattachment use the dynamic limit. Rolling resistance caps the accumulated angular impulse. |
+| [Joint limits and motors](engine/src/joint_solver.rt) | With ordered limits, projected impulses stay in range. Equal limits prescribe the impulse. A nonnegative ramp step moves toward the target without overshooting it. |
+| [Cached contacts](engine/src/contacts.rt) | Clearing a contact resets the impulses, solved load and sliding flag while preserving body and collider IDs, geometry and friction coefficients. |
 
 The `.rt` files bind these rules to the runtime with `requires` and
 `ensures`. Callers must establish the preconditions. Postconditions describe
 what holds on return. `#[total]` additionally asks Rattle to check termination
 and freedom from panics under those preconditions. The build uses the core
 proof tactic alongside the [explicit proofs](engine/proofs/Lib.antt) and
-[loop invariant](engine/proofs/Invariants.antt). For example, the
+[loop invariants](engine/proofs/Invariants.antt). For example, the
 `tick_residual` proof bounds the rounding error in one axis of free
 motion. Before saturation, truncation loses less than one raw unit
 (1/65,536 of a world unit) per tick.
 
+### What can we prove about one solver pass?
+
+Imagine a box resting on two corners. A trial friction impulse can lift
+one corner, changing the normal loads and the friction budget. With a
+coefficient of ½, a total load of 10 permits a tangent impulse of 5. If
+the trial reduces the load to 6, only 3 is admissible. Checking against
+the old load would accept too much friction.
+
+The [search invariant](engine/proofs/Invariants.antt) keeps the accepted
+impulse together with the pair of loads that justifies it. Rejecting a
+trial preserves that pair. The termination proof also accounts for the
+first probe, which can be zero before the search interval starts shrinking.
+
+The [projection proofs](engine/proofs/Lib.antt) cover a different question.
+With fixed limits, projecting a value twice gives the same result as
+projecting it once. Projection also cannot increase the distance between
+two trial values. Other contacts can change the next trial and its limits,
+so convergence of a whole stack remains an open problem.
+
 These guarantees cover individual operations. Proving that every tree
 traversal visits every relevant pair, that CCD never misses an impact or
 that the entire world step is deterministic remains open. Replays still
-exercise those behaviors, including custom integrators, rotating shapes
-and the iterative solver.
+exercise those behaviors, including custom integrators and rotating shapes.
 
 ### Check the proofs
 
 Run from the repository root. The first command builds the library with
 proofs enabled. The second prints the per-module contract inventory.
-The third builds an unchanged temporary copy, then checks that Rattle
-rejects a wrong tick rate, an inclusive penetration test and a delayed
-slab entry. The mounted engine sources stay read-only.
+The third builds an unchanged temporary copy, then checks six deliberately
+incorrect implementations. They change the tick rate, count touching as
+penetration, delay slab entry, reverse a limit comparison, stall the
+friction search on adjacent integers and accept an over-budget impulse.
+The mounted engine sources stay read-only.
 
 ```sh
 docker compose run --rm -T rattle bazel --batch build //evenstep:evenstep
@@ -91,9 +115,11 @@ docker compose run --rm -T rattle python3 -B /tests/check_verification.py
 
 CI publishes the [inventory](tools/verification.py) in the build summary
 and runs the [negative checks](tests/check_verification.py) before packaging.
-The counts show where developers wrote contracts. A successful proof build
-establishes the stated properties. The [replay suite](tests/check-rattle.sh)
-runs with `docker compose run --rm -T rattle`.
+The inventory counts functions with explicit contracts and flags missing
+solver clauses by name. A successful proof build establishes the stated
+properties. The [replay suite](tests/check-rattle.sh) runs with
+`docker compose run --rm -T rattle`, which includes the proof build.
+The inventory and negative checks run separately.
 
 ## v0.8.15 · Performance profiling and memory reuse
 

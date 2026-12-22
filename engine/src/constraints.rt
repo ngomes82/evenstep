@@ -1,9 +1,34 @@
 //! Frictionless projected Gauss-Seidel in momentum units.
 
 use crate::collision::Body;
+use crate::broad_phase::{high, low};
 use crate::contacts::Contact;
 use crate::dynamics::{Control, velocity};
 use crate::integrator::{Integrator, TICK};
+
+// Joint warm starts, servo targets, motor impulses and rolling resistance
+// all project onto a closed interval. Equal endpoints prescribe a value.
+#[inline]
+#[total]
+pub(crate) fn project_interval(lo: i128, hi: i128, trial: i128) -> i128
+    ensures value { result ≡ specs.projected lo hi trial }
+    ensures bounds { lo ≤ℤ hi → (lo ≤ℤ result) × (result ≤ℤ hi) }
+    ensures unchanged { lo ≤ℤ trial → trial ≤ℤ hi → result ≡ trial }
+    ensures pinned { lo ≡ hi → result ≡ lo }
+{
+    low(hi, high(lo, trial))
+}
+
+#[inline]
+#[total]
+fn compress(previous: i128, change: i128) -> i128
+    ensures value { result ≡ specs.compression previous change }
+    ensures unilateral { pos 0 ≤ℤ result }
+    ensures released { previous +ℤ change ≤ℤ pos 0 → result ≡ pos 0 }
+    ensures unloading { pos 0 ≤ℤ previous → change ≤ℤ pos 0 → result ≤ℤ previous }
+{
+    high(0, previous.saturating_add(change))
+}
 
 #[derive(Drop)]
 pub(crate) struct Row {
@@ -117,9 +142,8 @@ pub(crate) fn solve<I: Integrator>(bodies: &[Body], contacts: &mut [Contact],
         for index in active.iter() {
             let c = contacts.get_mut(*index).expect("active contact");
             let old = c.impulse;
-            let total = old.saturating_add(correction(rows.as_slice(), c));
             // Clamp the accumulated impulse. A later pass can release load.
-            c.impulse = if total > 0 { total } else { 0 };
+            c.impulse = compress(old, correction(rows.as_slice(), c));
             if c.impulse == old { continue; }
             changed = true;
             apply(rows.as_mut_slice(), c, c.impulse.saturating_sub(old));

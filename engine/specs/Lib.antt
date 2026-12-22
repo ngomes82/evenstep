@@ -1,6 +1,7 @@
 from Rattle.core.specs.Numbers.Int use Fits, div_euclid, quotient, saturated
 from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from std.Bool use cond
+from std.Path use ◌≡◌
 
 -- A raw coordinate is signed Q16.16. Evaluate the rules over unbounded
 -- integers, specifying exactly which operations saturate along the way.
@@ -94,3 +95,50 @@ entry p v radius span =
 
 abbrev pub inside_at : ℤ → ℤ → ℤ → ℤ → Type 0
 inside_at p v radius time = magnitude (add p (product v time)) ≤ℤ radius
+
+-- Impulses are accumulated over solver passes. Project the total before
+-- taking the difference from the previous pass. This permits unloading.
+abbrev pub projected : ℤ → ℤ → ℤ → ℤ
+projected lo hi trial = lower hi (upper lo trial)
+
+abbrev pub compression : ℤ → ℤ → ℤ
+compression previous change = upper (pos 0) (add previous change)
+
+abbrev pub compressive : ℤ → ℤ → Type 0
+compressive a b = (pos 0 ≤ℤ a) × (pos 0 ≤ℤ b)
+
+abbrev pub normal_impulse : ℤ → ℤ → ℤ
+normal_impulse n d =
+    cond (ltb_ℤ (pos 0) n)
+        (cond (ltb_ℤ (pos 0) d) (quotient n d) (pos 0))
+        (pos 0)
+
+abbrev pub rebound_speed : ℤ → ℤ → ℤ
+rebound_speed closing restitution = quotient (product closing restitution) (pos 65536)
+
+abbrev pub within_budget : ℤ → ℤ → Type 0
+within_budget value cap = (pos 0 -ℤ cap ≤ℤ value) × (value ≤ℤ cap)
+
+-- A patch has one tangential budget shared by its two normal loads.
+-- The coefficient is Q16.16. Saturate the sum and product separately.
+abbrev pub friction_cap : ℤ → ℤ → ℤ → ℤ
+friction_cap mu a b =
+    upper (pos 0) (quotient (product (add a b) mu) (pos 65536))
+
+abbrev pub admissible : ℤ → ℤ → ℤ → ℤ → Type 0
+admissible mu a b tangent = within_budget tangent (friction_cap mu a b)
+
+abbrev pub supports_load : ℤ → ℤ → ℤ → Type 0
+supports_load load a b = compressive a b × (a +ℤ b ≡ load)
+
+-- Convert signed motor effort to momentum for the requested fraction
+-- of a tick. The final per_tick conversion is a separate truncation.
+abbrev pub raw_budget : ℤ → ℤ → ℤ
+raw_budget effort duration =
+    quotient (product (product effort (pos 65536)) duration) (pos 1073741824)
+
+-- A soft row multiplies the accumulated impulse by a Q30 factor before
+-- applying the joint bounds. A rigid row has a factor of 2^30.
+abbrev pub joint_impulse : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+joint_impulse lo hi previous change mix =
+    projected lo hi (quotient (product (add previous change) mix) (pos 1073741824))

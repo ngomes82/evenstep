@@ -1,12 +1,32 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌≤◌
-from Rattle.evenstep.crate.given use tree-impl-ProxyBlock-changes-given
+from Prim.Native.Nat use ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.evenstep.crate.given use rigid_solver-bounded-given, tree-impl-ProxyBlock-changes-given
+from Rattle.evenstep.specs use compressive, friction_cap
+from RattleIntegers.Integer use eqb_ℤ, pos, positive_part, ◌≤ℤ◌
+from std.Bool use cond, false
+from std.Path use ◌≡◌
 
 -- Before lane k, at most k live proxies can have requested an update.
 -- A skipped lane consumes no space and an emitted lane consumes one.
 abbrev pub tree-impl-ProxyBlock-changes {𝓁} : tree-impl-ProxyBlock-changes-given {𝓁, _}
 tree-impl-ProxyBlock-changes = record {
     loop-lane = λ now. (now.count ≤ now.lane) × (now.lane ≤ 32);
+}
+
+-- lo and best are one witness. A failed trial can shrink hi, but cannot
+-- change either the accepted tangent magnitude or its normal loads.
+-- The initial cap can equal lo. In that case the first accepted probe
+-- consumes the extra unit of the measure. Later probes strictly advance.
+abbrev pub rigid_solver-bounded {𝓁} : rigid_solver-bounded-given {𝓁, _}
+rigid_solver-bounded = record {
+    search = λ now.
+        (pos 0 ≤ℤ now.lo) × (now.lo ≤ℤ now.z) × (now.z ≤ℤ now.hi) ×
+        compressive now.best.0 now.best.1 ×
+        (now.two ≡ false → now.best.1 ≡ pos 0) ×
+        (now.lo ≤ℤ friction_cap now.mu now.best.0 now.best.1);
+    search-measure = λ now.
+        2 * (positive_part now.hi - positive_part now.lo) +
+        cond (eqb_ℤ now.z now.lo) 1 0;
 }

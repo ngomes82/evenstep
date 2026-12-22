@@ -3,9 +3,23 @@
 **Same inputs. Same state. Every tick.**
 
 Evenstep is a deterministic 2D physics engine written in
-[Rattle](https://github.com/anthropics/rattle). It runs headless at 60 Hz
-and emits CSV replays. The goal is to compare CPU, SIMD and GPU implementations
-against the same state at every tick.
+[Rattle](https://github.com/anthropics/rattle). It explores **how to write and
+maintain formal proofs for real-time systems whose state changes every tick**.
+A body can wake a stack, hit a moving platform and break a joint, all within
+one step. What can we prove about that step, and which guarantees survive
+when we change the algorithm to make it faster?
+
+The engine runs headless at 60 Hz and emits CSV replays. Fixed-point arithmetic
+gives us precise rules for rounding and overflow. Replays let us compare the
+state at every tick as we change the implementation and, eventually, compare
+CPU, SIMD and GPU backends.
+
+Two of the most interesting questions are still open. With a fixed number
+of solver iterations, how much constraint error can remain in a stack after
+an impact? When a thin box rotates through another body between samples,
+under what conditions can continuous collision detection safely rule out a
+hit? Answering either question takes mathematical work as well as engine
+development. We start with small proofs that later work can build on.
 
 ## Watch a simulation
 
@@ -26,6 +40,60 @@ and click a box to inspect it. Stop the viewer with **Ctrl+C**.
 
 The viewer reads CSV from the replay program and runs outside the physics
 library. It needs only Python 3 and a browser in addition to the replay source.
+
+## v0.8.16 · Formal verification foundations
+
+Consider a box just touching a platform. The broad phase must keep the
+pair as a candidate, while scene validation must allow the box to start
+there. The [interval specifications](engine/specs/Lib.antt) express those
+two rules with inclusive and strict comparisons. The
+[padding proof](engine/proofs/Lib.antt) shows that replacing each interval
+with an enclosing interval preserves contact. Applying it on both axes
+explains why extra padding cannot separate an overlapping pair.
+
+| Area | What the contracts ask Rattle to check |
+| --- | --- |
+| [Fixed-point motion](engine/src/motion.rt) and [conversions](engine/src/obb.rt) | Displacements truncate toward zero before addition. Positions saturate at the signed 32-bit limits. Conversion from sweep coordinates rounds half ties toward positive infinity. |
+| [Built-in integrators](engine/src/integrator.rt) | For constant acceleration, `rk4_axis` and `euler_axis` return the specified full-tick displacement slope and end velocity for the requested duration. |
+| [Bounds](engine/src/broad_phase.rt) and [tree padding](engine/src/tree.rt) | A union encloses both inputs, a translation sweep encloses both endpoints, and predictive padding retains the original bounds. |
+| [Linear CCD](engine/src/ccd.rt) | The slab routine implements integer entry rounding. A positive hit time is within the remaining duration, equals the later axis entry and passes both slab checks. |
+| [Collider IDs](engine/src/collider.rt) and [proxy lanes](engine/proofs/Invariants.antt) | Appending preserves existing parts, lookup reverses the primary-slot offset, and a 32-lane scan emits at most 32 IDs. |
+
+The `.rt` files bind these rules to the runtime with `requires` and
+`ensures`. Callers must establish the preconditions. Postconditions describe
+what holds on return. `#[total]` additionally asks Rattle to check termination
+and freedom from panics under those preconditions. The build uses the core
+proof tactic alongside the [explicit proofs](engine/proofs/Lib.antt) and
+[loop invariant](engine/proofs/Invariants.antt). For example, the
+`tick_residual` proof bounds the rounding error in one axis of free
+motion. Before saturation, truncation loses less than one raw unit
+(1/65,536 of a world unit) per tick.
+
+These guarantees cover individual operations. Proving that every tree
+traversal visits every relevant pair, that CCD never misses an impact or
+that the entire world step is deterministic remains open. Replays still
+exercise those behaviors, including custom integrators, rotating shapes
+and the iterative solver.
+
+### Check the proofs
+
+Run from the repository root. The first command builds the library with
+proofs enabled. The second prints the per-module contract inventory.
+The third builds an unchanged temporary copy, then checks that Rattle
+rejects a wrong tick rate, an inclusive penetration test and a delayed
+slab entry. The mounted engine sources stay read-only.
+
+```sh
+docker compose run --rm -T rattle bazel --batch build //evenstep:evenstep
+python3 tools/verification.py engine
+docker compose run --rm -T rattle python3 -B /tests/check_verification.py
+```
+
+CI publishes the [inventory](tools/verification.py) in the build summary
+and runs the [negative checks](tests/check_verification.py) before packaging.
+The counts show where developers wrote contracts. A successful proof build
+establishes the stated properties. The [replay suite](tests/check-rattle.sh)
+runs with `docker compose run --rm -T rattle`.
 
 ## v0.8.15 · Performance profiling and memory reuse
 
@@ -1299,7 +1367,7 @@ The [workflow](.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. For example, `0.8.15` produces the tag `v0.8.15`. Unchanged versions
+commit. For example, `0.8.16` produces the tag `v0.8.16`. Unchanged versions
 skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and

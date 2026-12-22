@@ -31,7 +31,9 @@ pub fn fall(y: i32, vy: i32, gravity: i32) -> (i32, i32)
 // Require positive overlap across the direction of travel. Sliding along
 // a face must not snag on the next solid sharing that face.
 #[total]
-fn overlaps(center: i32, half: i32, span: (i32, i32)) -> bool {
+fn overlaps(center: i32, half: i32, span: (i32, i32)) -> bool
+    ensures { result ≡ true ↔ specs.penetrates (center -ℤ half) (center +ℤ half) span.0 span.1 }
+{
     (center as i64 + half as i64) > span.0 as i64
         && (center as i64 - half as i64) < span.1 as i64
 }
@@ -72,7 +74,10 @@ pub(crate) fn valid_replacement(body: &Body, solids: &[Aabb]) -> bool {
 // Each hit shortens the remaining segment, so the nearest face wins in
 // either input order. Only narrow a face lying between two i32 positions.
 #[total]
-fn clip(start: i32, speed: i32, half: i32, span: (i32, i32), end: (i32, i32)) -> (i32, i32) {
+fn clip(start: i32, speed: i32, half: i32, span: (i32, i32), end: (i32, i32)) -> (i32, i32)
+    ensures forward { start ≤ℤ end.0 → start ≤ℤ result.0 × result.0 ≤ℤ end.0 }
+    ensures backward { end.0 ≤ℤ start → end.0 ≤ℤ result.0 × result.0 ≤ℤ start }
+{
     let low = span.0 as i64 - half as i64;
     let high = span.1 as i64 + half as i64;
     if speed > 0 && (start as i64) <= low && (end.0 as i64) >= low {

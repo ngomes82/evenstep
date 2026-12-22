@@ -1,12 +1,13 @@
 //! Time of impact along quadratic center and angular trajectories.
 //! Bound the separation over an interval on fixed or interpolated axes.
 
-use crate::broad_phase::{Bounds, BroadPhase, Index, expand, union};
+use crate::broad_phase::{Bounds, BroadPhase, Index, expand, high, union};
 use crate::collision::{Aabb, Body};
 use crate::collider::{Collider, Colliders, ContactPair, Tracker};
 use crate::dynamics::Control;
 use crate::material;
-use crate::obb::{self, Rect, Transform};
+use crate::obb::{self, Rect, Transform, wide};
+use crate::obb::magnitude as abs;
 use crate::polygon::Polygon;
 use crate::profile::{bytes, Refresh, StepStats};
 use crate::terrain::Edge;
@@ -65,8 +66,6 @@ pub(crate) struct Path {
     duration: i64,
 }
 
-fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
-
 fn travel(start: i128, speed: i32, duration: i64) -> i128 {
     let end = start.saturating_add((speed as i128).saturating_mul(duration as i128));
     let low = wide(i32::MIN);
@@ -78,8 +77,6 @@ fn travel(start: i128, speed: i32, duration: i64) -> i128 {
 fn fraction(value: i128, time: i64, duration: i64) -> i128 {
     value.saturating_mul(time as i128).checked_div(duration as i128).expect("positive interval")
 }
-
-fn abs(x: i128) -> i128 { if x < 0 { 0i128.saturating_sub(x) } else { x } }
 
 // Interpolate the integrator's endpoint and initial slope. For constant
 // acceleration RK4 this is x0 + v0*t + a*t²/2, up to fixed-point rounding.
@@ -314,8 +311,11 @@ fn rotating_clear(a0: &Rect, a1: &Rect, b0: &Rect, b1: &Rect,
     clearance > limit.saturating_add(error).saturating_add(cross).saturating_add(shrink)
 }
 
-fn nearest(x: i128) -> i32 {
-    let value = x.saturating_add(UNIT / 2).div_euclid(UNIT);
+#[total]
+fn nearest(x: i128) -> i32
+    ensures { result ≡ specs.coordinate (specs.raw x) }
+{
+    let value = obb::raw(x);
     if value < i32::MIN as i128 { return i32::MIN; }
     if value > i32::MAX as i128 { return i32::MAX; }
     value as i32
@@ -370,14 +370,32 @@ fn linear_box(path: &Path, r: &Rect) -> Option<(i128, i128)> {
     None
 }
 
-// First integer time in one slab, rounded toward the interior. A negative
-// entry certifies separation for the entire remaining flight.
-fn entry(p: i128, v: i128, radius: i128, span: i128) -> i128 {
-    let gap = abs(p).saturating_sub(radius);
+#[inline]
+#[total]
+fn slab_time(gap: i128, closing: i128, span: i128) -> i128
+    ensures { result ≡ specs.slab_time gap closing span }
+{
     if gap <= 0 { return 0; }
-    let closing = if p > 0 { obb::neg(v) } else { v };
     if closing <= 0 || closing.saturating_mul(span) < gap { return -1; }
-    gap.saturating_sub(1).checked_div(closing).expect("closing slab").saturating_add(1)
+    (gap.saturating_sub(1) / closing).saturating_add(1)
+}
+
+// First integer time in one slab, rounded toward the interior.
+#[total]
+fn entry(p: i128, v: i128, radius: i128, span: i128) -> i128
+    ensures { result ≡ specs.entry p v radius span }
+{
+    let gap = abs(p).saturating_sub(radius);
+    let closing = if p > 0 { obb::neg(v) } else { v };
+    slab_time(gap, closing, span)
+}
+
+#[inline]
+#[total]
+fn inside_at(p: i128, v: i128, radius: i128, time: i128) -> bool
+    ensures { result ≡ true ↔ specs.inside_at p v radius time }
+{
+    abs(p.saturating_add(v.saturating_mul(time))) <= radius
 }
 
 // Some(0) certifies a miss. A positive time is a confirmed impact.
@@ -398,20 +416,37 @@ fn linear_time(a: &Path, b: &Path, ra: &Rect, rb: &Rect, dx: i128, dy: i128,
     let vx = if dx == 0 { 0 } else { dx.checked_div(duration)? };
     let vy = if dy == 0 { 0 } else { dy.checked_div(duration)? };
     if abs(vx) > UNIT / 2 || abs(vy) > UNIT / 2 { return None; }
+    linear_slabs(x, y, vx, vy, rx, ry, span)
+}
+
+// Only certify a positive time after rechecking both projected coordinates.
+// The zero sentinel and ambiguous cases have separate runtime handling.
+#[total]
+fn linear_slabs(x: i128, y: i128, vx: i128, vy: i128, rx: i128, ry: i128, span: i64) -> Option<i64>
+    ensures clock { (t : ℤ) → result ≡ Some t → pos 0 ≤ℤ t }
+    ensures limit { (t : ℤ) → result ≡ Some t → pos 0 <ℤ t → t ≤ℤ span }
+    ensures time {
+        (t : ℤ) → result ≡ Some t → pos 0 <ℤ t →
+            t ≡ specs.upper (specs.entry x vx rx span) (specs.entry y vy ry span)
+    }
+    ensures horizontal { (t : ℤ) → result ≡ Some t → pos 0 <ℤ t → specs.inside_at x vx rx t }
+    ensures vertical { (t : ℤ) → result ≡ Some t → pos 0 <ℤ t → specs.inside_at y vy ry t }
+{
+    let duration = span as i128;
     let tx = entry(x, vx, rx, duration);
     let ty = entry(y, vy, ry, duration);
     if tx < 0 || ty < 0 { return Some(0); }
-    let time = if tx > ty { tx } else { ty };
-    if time < 1 || time > i64::MAX as i128 { return None; }
+    let time = high(tx, ty);
+    if time < 1 || time > duration { return None; }
     // If the earlier slab already closed by time - 1, their intervals
     // cannot intersect. A crossing within the final quantum is ambiguous.
     let last = time.saturating_sub(1);
-    if abs(x.saturating_add(vx.saturating_mul(time))) > rx {
-        if tx < time && abs(x.saturating_add(vx.saturating_mul(last))) > rx { return Some(0); }
+    if !inside_at(x, vx, rx, time) {
+        if tx < time && !inside_at(x, vx, rx, last) { return Some(0); }
         return None;
     }
-    if abs(y.saturating_add(vy.saturating_mul(time))) > ry {
-        if ty < time && abs(y.saturating_add(vy.saturating_mul(last))) > ry { return Some(0); }
+    if !inside_at(y, vy, ry, time) {
+        if ty < time && !inside_at(y, vy, ry, last) { return Some(0); }
         return None;
     }
     Some(time as i64)

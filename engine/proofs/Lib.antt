@@ -2,3 +2,40 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.evenstep.crate.needs use world-span-returns-clause-ordered-goal
+from Rattle.evenstep.specs use coordinate, encloses, per_tick, raw, representable, touches
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from std.Path use refl, ◌≡◌
+
+-- Independent consequences of the specification. A clamp leaves every
+-- representable value intact. The discarded part of a 60 Hz displacement
+-- has the velocity's sign (or zero) and is less than one raw unit.
+pub clamp_exact : (x : ℤ) → representable x → coordinate x ≡ x
+clamp_exact x fits = grind integers
+
+pub tick_residual : (v : ℤ) →
+    let r = v -ℤ per_tick v *ℤ pos 60 in
+    (pos 0 ≤ℤ v → (pos 0 ≤ℤ r) × (r <ℤ pos 60)) ×
+    (v <ℤ pos 0 → (pos 0 -ℤ pos 60 <ℤ r) × (r ≤ℤ pos 0))
+tick_residual (pos n) = grind integers
+tick_residual (negsuc n) = grind integers
+
+-- Cross zero at half a raw unit. These equalities reduce by computation.
+pub positive_half : raw (pos 536870912) ≡ pos 1
+positive_half = refl
+
+pub negative_half : raw (negsuc 536870911) ≡ pos 0
+negative_half = refl
+
+-- The runtime widens both i32 operands before forming the endpoints.
+pub world-span-returns-clause-ordered {𝓁} : world-span-returns-clause-ordered-goal {𝓁}
+world-span-returns-clause-ordered known = grind integers
+
+-- Apply once per axis. Any enclosing pair of intervals still intersects
+-- when the originals touch, even at a single shared endpoint.
+pub padded_contact : (a b c d p q r s : ℤ) →
+    encloses p q a b → encloses r s c d → touches a b c d → touches p q r s
+padded_contact a b c d p q r s first second hit =
+    (grind (integers, first.0, hit.0, second.1),
+     grind (integers, second.0, hit.1, first.1))

@@ -2,6 +2,8 @@ load("//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "evenstep",
+    proved = True,
+    proves_on_build = True,
     deps = ["//library/std"],
     visibility = ["//visibility:public"],
 )

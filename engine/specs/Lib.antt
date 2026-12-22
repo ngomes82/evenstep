@@ -1,8 +1,96 @@
-from Rattle.core.specs.Numbers.Int use quotient, saturated
-from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from Rattle.core.specs.Numbers.Int use Fits, div_euclid, quotient, saturated
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from std.Bool use cond
+
+-- A raw coordinate is signed Q16.16. Evaluate the rules over unbounded
+-- integers, specifying exactly which operations saturate along the way.
+abbrev pub coordinate : ℤ → ℤ
+coordinate x = saturated 32 x
+
+abbrev pub representable : ℤ → Type 0
+representable x = Fits 32 x
+
+abbrev pub per_tick : ℤ → ℤ
+per_tick v = quotient v (pos 60)
+
+abbrev pub wide : ℤ → ℤ
+wide x = x *ℤ pos 1073741824
+
+-- Sweep positions have 30 extra bits. Round half ties toward positive
+-- infinity, including at negative positions. Displacements truncate.
+abbrev pub raw : ℤ → ℤ
+raw x = div_euclid (saturated 128 (x +ℤ pos 536870912)) (pos 1073741824)
 
 -- Both arguments are raw signed Q16.16 values. Round the displacement
 -- toward zero before adding it to the position, then clamp to i32.
 abbrev pub advance_axis : ℤ → ℤ → ℤ
 advance_axis position velocity =
-    saturated 32 (position +ℤ quotient velocity (pos 60))
+    coordinate (position +ℤ per_tick velocity)
+
+-- The built-in integrators return a full-tick slope and an end velocity.
+-- A complete tick is exact. The product is saturated for out-of-tick
+-- durations too, so these contracts cover the full signed i64 API.
+abbrev pub scaled : ℤ → ℤ → ℤ
+scaled a t =
+    cond (eqb_ℤ t (pos 1073741824)) a
+        (coordinate (quotient (saturated 64 (a *ℤ t)) (pos 1073741824)))
+
+abbrev pub end_speed : ℤ → ℤ → ℤ → ℤ
+end_speed v a t = advance_axis v (scaled a t)
+
+-- Mean velocity for constant acceleration. Combine the numerator before
+-- division, since separately rounding the velocity and acceleration differs.
+abbrev pub rk4_slope : ℤ → ℤ → ℤ
+rk4_slope v kick =
+    cond (eqb_ℤ kick (pos 0)) (per_tick v)
+        (coordinate (quotient (v *ℤ pos 120 +ℤ kick) (pos 7200)))
+
+abbrev pub lower : ℤ → ℤ → ℤ
+lower a b = cond (ltb_ℤ a b) a b
+
+abbrev pub upper : ℤ → ℤ → ℤ
+upper a b = cond (ltb_ℤ b a) a b
+
+-- Candidate generation includes touching faces. Initial penetration
+-- requires strict overlap. The two policies intentionally differ.
+abbrev pub touches : ℤ → ℤ → ℤ → ℤ → Type 0
+touches a b c d = (a ≤ℤ d) × (c ≤ℤ b)
+
+abbrev pub penetrates : ℤ → ℤ → ℤ → ℤ → Type 0
+penetrates a b c d = (a <ℤ d) × (c <ℤ b)
+
+abbrev pub encloses : ℤ → ℤ → ℤ → ℤ → Type 0
+encloses a b c d = (a ≤ℤ c) × (d ≤ℤ b)
+
+abbrev pub subtract : ℤ → ℤ → ℤ
+subtract a b = saturated 128 (a -ℤ b)
+
+abbrev pub add : ℤ → ℤ → ℤ
+add a b = saturated 128 (a +ℤ b)
+
+abbrev pub product : ℤ → ℤ → ℤ
+product a b = saturated 128 (a *ℤ b)
+
+abbrev pub magnitude : ℤ → ℤ
+magnitude n = cond (ltb_ℤ n (pos 0)) (subtract (pos 0) n) n
+
+-- Integer clock for a linear slab. Zero denotes an initial overlap,
+-- -1 an unreachable plane. For positive gaps and closing speeds use
+-- 1 + floor((gap - 1) / speed), avoiding overflow in gap + speed - 1.
+abbrev pub slab_time : ℤ → ℤ → ℤ → ℤ
+slab_time gap speed span =
+    cond (ltb_ℤ (pos 0) gap)
+        (cond (ltb_ℤ (pos 0) speed)
+            (cond (ltb_ℤ (product speed span) gap)
+                (pos 0 -ℤ pos 1)
+                (add (quotient (subtract gap (pos 1)) speed) (pos 1)))
+            (pos 0 -ℤ pos 1))
+        (pos 0)
+
+abbrev pub entry : ℤ → ℤ → ℤ → ℤ → ℤ
+entry p v radius span =
+    slab_time (subtract (magnitude p) radius)
+        (cond (ltb_ℤ (pos 0) p) (subtract (pos 0) v) v) span
+
+abbrev pub inside_at : ℤ → ℤ → ℤ → ℤ → Type 0
+inside_at p v radius time = magnitude (add p (product v time)) ≤ℤ radius

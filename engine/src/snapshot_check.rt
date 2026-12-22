@@ -1,7 +1,7 @@
 //! Structural checks before a decoded world may be stepped. Never follow
 //! an unchecked index or traverse a potentially cyclic tree recursively.
 
-use crate::broad_phase::{self, Bounds, Exhaustive};
+use crate::broad_phase::{self, Bounds, Exhaustive, contains};
 use crate::collider::Colliders;
 use crate::collision;
 use crate::friction::Friction;
@@ -11,10 +11,6 @@ use crate::snapshot::SnapshotBackend;
 use crate::tree::{DynamicTree, Tree};
 
 const NONE: usize = usize::MAX;
-
-fn contains(a: Bounds, b: Bounds) -> bool {
-    a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
-}
 
 fn tree(t: &Tree, expected: &[Option<Bounds>]) -> Option<()> {
     if t.leaves.len() != expected.len() { return None; }

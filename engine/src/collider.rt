@@ -160,7 +160,11 @@ pub(crate) struct Layout {
     pub inertia: i128,
 }
 
-pub(crate) fn narrow(x: i128) -> Option<i32> {
+#[total]
+pub(crate) fn narrow(x: i128) -> Option<i32>
+    ensures exact { specs.representable x → result ≡ Some x }
+    ensures rejected { ¬ (specs.representable x) → result ≡ None }
+{
     if x < i32::MIN as i128 || x > i32::MAX as i128 { return None; }
     Some(x as i32)
 }
@@ -169,6 +173,24 @@ pub(crate) fn narrow(x: i128) -> Option<i32> {
 fn centroid(sum: i128, mass: i128) -> Option<i32> {
     let bias = if sum < 0 { 0i128.saturating_sub(mass / 2) } else { mass / 2 };
     narrow(sum.saturating_add(bias).checked_div(mass)?)
+}
+
+// Stable IDs use one contiguous namespace. Appending a piece must leave
+// every older element in place, even if the backing allocation moves.
+fn append_part(parts: &mut Vec<Collider>, piece: Collider)
+    ensures contents { parts.new ≡ parts.old ++ [ piece ] }
+    ensures size { length parts.new ≡ length parts.old + 1 }
+{
+    parts.push(piece);
+}
+
+#[inline]
+#[total]
+fn part_index(id: usize, primaries: usize) -> usize
+    requires { primaries ≤ id }
+    ensures { primaries + result ≡ id }
+{
+    id - primaries
 }
 
 impl Colliders {
@@ -225,7 +247,7 @@ impl Colliders {
                     b.mass = piece.mass;
                     b.half_size = piece.size;
                     *root = piece;
-                } else { self.parts.push(piece); }
+                } else { append_part(&mut self.parts, piece); }
             }
         }
         Some(())
@@ -283,27 +305,31 @@ impl Colliders {
     pub fn attach(&mut self, body: usize, mut collider: Collider, center: (i32, i32),
                   angle: i32, half_size: (i32, i32), mass: i32) -> Option<usize> {
         if body >= self.bodies.len() || mass < 0 { return None; }
-        let id = self.slots();
         collider.owner = body;
         collider.offset = center;
         collider.angle = rotation::wrap(angle as i64);
         collider.size = half_size;
         collider.mass = mass;
         collider.resolve()?;
-        self.parts.push(collider);
-        Some(id)
+        Some(self.publish(collider, false))
     }
 
-    pub fn slots(&self) -> usize { self.bodies.len().saturating_add(self.parts.len()) }
+    #[total]
+    pub fn slots(&self) -> usize
+        ensures { result ≡ min (length self.now.bodies + length self.now.parts) (2 ^ usize_bits - 1) }
+    {
+        self.bodies.len().saturating_add(self.parts.len())
+    }
 
     pub fn get(&self, id: usize) -> Option<&Collider> {
-        if id < self.bodies.len() { self.bodies.get(id) }
-        else { self.parts.get(id.saturating_sub(self.bodies.len())) }
+        let n = self.bodies.len();
+        if id < n { self.bodies.get(id) }
+        else { self.parts.get(part_index(id, n)) }
     }
 
     pub fn get_mut(&mut self, id: usize) -> Option<&mut Collider> {
         let n = self.bodies.len();
-        if id < n { self.bodies.get_mut(id) } else { self.parts.get_mut(id.saturating_sub(n)) }
+        if id < n { self.bodies.get_mut(id) } else { self.parts.get_mut(part_index(id, n)) }
     }
 
     pub(crate) fn owner(&self, id: usize) -> usize { self.get(id).expect("collider").owner }
@@ -318,13 +344,17 @@ impl Colliders {
         self.get(self.root(body)).expect("primary").children.len()
     }
 
-    pub(crate) fn publish(&mut self, mut c: Collider, primary: bool) -> usize {
+    pub(crate) fn publish(&mut self, mut c: Collider, primary: bool) -> usize
+        ensures primaries { self.new.bodies ≡ self.old.bodies }
+        ensures appended { length self.new.parts ≡ length self.old.parts + 1 }
+        ensures slot { result ≡ min (length self.old.bodies + length self.old.parts) (2 ^ usize_bits - 1) }
+    {
         let id = self.slots();
         if primary {
             self.roots.push(id);
             c.children.push(id);
         }
-        self.parts.push(c);
+        append_part(&mut self.parts, c);
         id
     }
 

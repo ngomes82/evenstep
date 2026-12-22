@@ -23,27 +23,92 @@ impl<'a> SweepMotion<'a> {
     }
 }
 
-pub(crate) fn low(a: i128, b: i128) -> i128 { if a < b { a } else { b } }
-pub(crate) fn high(a: i128, b: i128) -> i128 { if a > b { a } else { b } }
+#[total]
+pub(crate) fn low(a: i128, b: i128) -> i128
+    ensures value { result ≡ specs.lower a b }
+    ensures bound { (result ≤ℤ a) × (result ≤ℤ b) }
+    ensures sign { pos 0 ≤ℤ a → pos 0 ≤ℤ b → pos 0 ≤ℤ result }
+{
+    if a < b { a } else { b }
+}
 
-pub fn union(a: Bounds, b: Bounds) -> Bounds {
+#[total]
+pub(crate) fn high(a: i128, b: i128) -> i128
+    ensures value { result ≡ specs.upper a b }
+    ensures bound { (a ≤ℤ result) × (b ≤ℤ result) }
+{
+    if a > b { a } else { b }
+}
+
+#[total]
+pub fn union(a: Bounds, b: Bounds) -> Bounds
+    ensures first_x { specs.encloses result.0 result.2 a.0 a.2 }
+    ensures first_y { specs.encloses result.1 result.3 a.1 a.3 }
+    ensures second_x { specs.encloses result.0 result.2 b.0 b.2 }
+    ensures second_y { specs.encloses result.1 result.3 b.1 b.3 }
+    ensures minimum { (result.0 ≡ specs.lower a.0 b.0) × (result.1 ≡ specs.lower a.1 b.1) }
+    ensures maximum { (result.2 ≡ specs.upper a.2 b.2) × (result.3 ≡ specs.upper a.3 b.3) }
+{
     (low(a.0, b.0), low(a.1, b.1), high(a.2, b.2), high(a.3, b.3))
 }
 
-pub fn expand(a: Bounds, x: i128, y: i128) -> Bounds {
-    (a.0.saturating_sub(x), a.1.saturating_sub(y),
-     a.2.saturating_add(x), a.3.saturating_add(y))
+// Break the saturation proof down to one signed endpoint at a time.
+// Negative margins remain legal for callers that shrink a region.
+#[inline]
+#[total]
+pub(crate) fn left_edge(x: i128, pad: i128) -> i128
+    ensures value { result ≡ specs.subtract x pad }
+    ensures outward { pos 0 ≤ℤ pad → result ≤ℤ x }
+{
+    x.saturating_sub(pad)
+}
+
+#[inline]
+#[total]
+pub(crate) fn right_edge(x: i128, pad: i128) -> i128
+    ensures value { result ≡ specs.add x pad }
+    ensures outward { pos 0 ≤ℤ pad → x ≤ℤ result }
+{
+    x.saturating_add(pad)
+}
+
+#[total]
+pub fn expand(a: Bounds, x: i128, y: i128) -> Bounds
+    ensures left { result.0 ≡ specs.subtract a.0 x }
+    ensures bottom { result.1 ≡ specs.subtract a.1 y }
+    ensures right { result.2 ≡ specs.add a.2 x }
+    ensures top { result.3 ≡ specs.add a.3 y }
+    ensures horizontal { pos 0 ≤ℤ x → specs.encloses result.0 result.2 a.0 a.2 }
+    ensures vertical { pos 0 ≤ℤ y → specs.encloses result.1 result.3 a.1 a.3 }
+{
+    (left_edge(a.0, x), left_edge(a.1, y), right_edge(a.2, x), right_edge(a.3, y))
 }
 
 /// Bounding box of a translating region. Both inputs use the guard bits
 /// of Bounds, including the signed translation.
-pub fn swept_bounds(a: Bounds, delta: (i128, i128)) -> Bounds {
+#[total]
+pub fn swept_bounds(a: Bounds, delta: (i128, i128)) -> Bounds
+    ensures start_x { specs.encloses result.0 result.2 a.0 a.2 }
+    ensures start_y { specs.encloses result.1 result.3 a.1 a.3 }
+    ensures end_x { specs.encloses result.0 result.2 (specs.add a.0 delta.0) (specs.add a.2 delta.0) }
+    ensures end_y { specs.encloses result.1 result.3 (specs.add a.1 delta.1) (specs.add a.3 delta.1) }
+{
     union(a, (a.0.saturating_add(delta.0), a.1.saturating_add(delta.1),
               a.2.saturating_add(delta.0), a.3.saturating_add(delta.1)))
 }
 
-pub fn overlaps(a: Bounds, b: Bounds) -> bool {
+#[total]
+pub fn overlaps(a: Bounds, b: Bounds) -> bool
+    ensures { result ≡ true ↔ (specs.touches a.0 a.2 b.0 b.2 × specs.touches a.1 a.3 b.1 b.3) }
+{
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
+}
+
+#[total]
+pub(crate) fn contains(a: Bounds, b: Bounds) -> bool
+    ensures { result ≡ true ↔ (specs.encloses a.0 a.2 b.0 b.2 × specs.encloses a.1 a.3 b.1 b.3) }
+{
+    a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
 }
 
 pub(crate) fn wall_bounds(wall: &crate::collision::Aabb) -> Bounds {

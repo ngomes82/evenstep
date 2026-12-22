@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.evenstep.crate.given use tree-impl-ProxyBlock-changes-given
+
+-- Before lane k, at most k live proxies can have requested an update.
+-- A skipped lane consumes no space and an emitted lane consumes one.
+abbrev pub tree-impl-ProxyBlock-changes {𝓁} : tree-impl-ProxyBlock-changes-given {𝓁, _}
+tree-impl-ProxyBlock-changes = record {
+    loop-lane = λ now. (now.count ≤ now.lane) × (now.lane ≤ 32);
+}

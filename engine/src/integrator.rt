@@ -15,9 +15,48 @@ pub trait Integrator {
     fn independent_axes(&self) -> bool { false }
 }
 
-fn scaled(acceleration: i32, duration: i64) -> i32 {
+#[inline]
+#[total]
+fn scaled(acceleration: i32, duration: i64) -> i32
+    ensures { result ≡ specs.scaled acceleration duration }
+{
     if duration == TICK { return acceleration; }
+    if acceleration == 0 || duration == 0 { return 0; }
     coordinate((acceleration as i64).saturating_mul(duration) / TICK)
+}
+
+// Under constant acceleration, the weighted RK4 numerator reduces to
+// 6*(120*v + kick). Widen before multiplication. Even the extreme signed
+// inputs fit, so no intermediate saturation or rounding is needed here.
+#[inline]
+#[total]
+fn rk4_drift(velocity: i32, kick: i32) -> i32
+    ensures { result ≡ specs.rk4_slope velocity kick }
+{
+    if kick == 0 { return velocity / 60; }
+    coordinate(((velocity as i64) * 120 + kick as i64) / 7200)
+}
+
+/// Fixed-point RK4 for a single axis with constant acceleration.
+#[inline]
+#[total]
+pub fn rk4_axis(velocity: i32, acceleration: i32, duration: i64) -> (i32, i32)
+    ensures displacement { result.0 ≡ specs.rk4_slope velocity (specs.scaled acceleration duration) }
+    ensures speed { result.1 ≡ specs.end_speed velocity acceleration duration }
+{
+    let kick = scaled(acceleration, duration);
+    (rk4_drift(velocity, kick), advance_axis(velocity, kick))
+}
+
+/// Semi-implicit Euler uses the updated speed for the entire drift.
+#[inline]
+#[total]
+pub fn euler_axis(velocity: i32, acceleration: i32, duration: i64) -> (i32, i32)
+    ensures displacement { result.0 ≡ specs.per_tick (specs.end_speed velocity acceleration duration) }
+    ensures speed { result.1 ≡ specs.end_speed velocity acceleration duration }
+{
+    let speed = advance_axis(velocity, scaled(acceleration, duration));
+    (speed / 60, speed)
 }
 
 #[derive(Drop)]
@@ -27,13 +66,7 @@ impl Integrator for Rk4 {
     fn independent_axes(&self) -> bool { true }
 
     fn integrate(&self, _position: i32, velocity: i32, acceleration: i32, duration: i64) -> (i32, i32) {
-        if acceleration == 0 || duration == 0 { return (velocity / 60, velocity); }
-        // For constant acceleration the weighted RK4 numerator is
-        // 6*(120*v + scaled_a). Cancel 6 before the one signed division.
-        let acceleration = scaled(acceleration, duration);
-        let displacement = coordinate((velocity as i64).saturating_mul(120)
-            .saturating_add(acceleration as i64) / 7200);
-        (displacement, advance_axis(velocity, acceleration))
+        rk4_axis(velocity, acceleration, duration)
     }
 }
 
@@ -44,8 +77,6 @@ impl Integrator for SemiImplicitEuler {
     fn independent_axes(&self) -> bool { true }
 
     fn integrate(&self, _position: i32, velocity: i32, acceleration: i32, duration: i64) -> (i32, i32) {
-        if acceleration == 0 || duration == 0 { return (velocity / 60, velocity); }
-        let speed = advance_axis(velocity, scaled(acceleration, duration));
-        (speed / 60, speed)
+        euler_axis(velocity, acceleration, duration)
     }
 }

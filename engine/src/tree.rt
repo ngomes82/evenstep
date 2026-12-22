@@ -1,44 +1,57 @@
 //! Persistent binary AABB trees. Nodes use pool indices, while leaves keep
 //! stable world IDs. A rotation or recycled slot never changes a pair key.
 
-use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Drift, SweepMotion, expand, high, low, overlaps, swept_bounds, union};
+use crate::broad_phase::{Bounds, BroadPhase, BroadPhaseStats, Drift, SweepMotion, contains, expand,
+                         high, left_edge, low, overlaps, right_edge, swept_bounds, union};
 use crate::rotation::UNIT;
 
 const NONE: usize = usize::MAX;
 const LANES: usize = 32;
 
-fn body_margin() -> i128 { UNIT.saturating_mul(4096) }
+#[total]
+fn body_margin() -> i128
+    ensures { result ≡ pos 4398046511104 }
+{
+    UNIT * 4096
+}
 
 // Stagger lookahead by stable slot so similar movers do not all expire
 // together. Bound each extension by shape size and a quarter world unit.
 // An oversized sweep still shrinks under the normal retention rule.
-fn padding(width: i128, delta: i128, spin: i128, horizon: i128) -> (i128, i128) {
-    let cap = low(UNIT.saturating_mul(16384), high(0, width / 4));
+#[total]
+fn padding(width: i128, delta: i128, spin: i128, horizon: i128) -> (i128, i128)
+    ensures left { pos 0 ≤ℤ result.0 × result.0 ≤ℤ pos 17592186044416 }
+    ensures right { pos 0 ≤ℤ result.1 × result.1 ≤ℤ pos 17592186044416 }
+{
+    let cap = low(UNIT * 16384, high(0, width / 4));
     let turn = high(0, spin).saturating_mul(horizon);
     let shift = delta.saturating_mul(horizon);
-    (low(cap, turn.saturating_sub(low(0, shift))),
-     low(cap, turn.saturating_add(high(0, shift))))
+    (low(cap, high(0, turn.saturating_sub(low(0, shift)))),
+     low(cap, high(0, turn.saturating_add(high(0, shift)))))
 }
 
-fn predict(b: Bounds, margin: i128, drift: Drift, id: usize) -> Bounds {
+#[total]
+fn predict(b: Bounds, margin: i128, drift: Drift, id: usize) -> Bounds
+    requires { pos 0 ≤ℤ margin }
+    ensures horizontal { specs.encloses result.0 result.2 b.0 b.2 }
+    ensures vertical { specs.encloses result.1 result.3 b.1 b.3 }
+{
     let fat = expand(b, margin, margin);
     if drift.0 == 0 && drift.1 == 0 && drift.2 == 0 { return fat; }
     let horizon = 3i128.saturating_add((id % 5) as i128);
     let x = padding(b.2.saturating_sub(b.0), drift.0, drift.2, horizon);
     let y = padding(b.3.saturating_sub(b.1), drift.1, drift.2, horizon);
-    (fat.0.saturating_sub(x.0), fat.1.saturating_sub(y.0),
-     fat.2.saturating_add(x.1), fat.3.saturating_add(y.1))
-}
-
-fn contains(a: Bounds, b: Bounds) -> bool {
-    a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3
+    (left_edge(fat.0, x.0), left_edge(fat.1, y.0),
+     right_edge(fat.2, x.1), right_edge(fat.3, y.1))
 }
 
 // Half perimeter has the same ordering as perimeter in two dimensions.
+#[total]
 fn cost(b: Bounds) -> i128 {
     b.2.saturating_sub(b.0).saturating_add(b.3.saturating_sub(b.1))
 }
 
+#[total]
 fn too_large(old: i128, bounds: Bounds, margin: i128) -> bool {
     old > cost(bounds).saturating_add(margin.saturating_mul(4)).saturating_mul(2)
 }
@@ -59,7 +72,10 @@ impl ProxyBlock {
                min_y: [i64::MAX; LANES], max_y: [i64::MIN; LANES] }
     }
 
-    fn store(&mut self, lane: usize, bounds: Option<Bounds>) {
+    #[total]
+    fn store(&mut self, lane: usize, bounds: Option<Bounds>)
+        requires { lane < 32 }
+    {
         let mut x = (i64::MAX, i64::MIN);
         let mut y = (i64::MAX, i64::MIN);
         if let Some(b) = bounds {
@@ -72,40 +88,48 @@ impl ProxyBlock {
                 y = (b.1 as i64, b.3 as i64);
             }
         }
-        *self.min_x.get_mut(lane).expect("X minimum") = x.0;
-        *self.max_x.get_mut(lane).expect("X maximum") = x.1;
-        *self.min_y.get_mut(lane).expect("Y minimum") = y.0;
-        *self.max_y.get_mut(lane).expect("Y maximum") = y.1;
+        self.min_x[lane] = x.0;
+        self.max_x[lane] = x.1;
+        self.min_y[lane] = y.0;
+        self.max_y[lane] = y.1;
     }
 
-    fn x(&self, lane: usize) -> (i128, i128) {
-        (*self.min_x.get(lane).expect("X minimum") as i128,
-         *self.max_x.get(lane).expect("X maximum") as i128)
+    #[total]
+    fn x(&self, lane: usize) -> (i128, i128)
+        requires { lane < 32 }
+    {
+        (self.min_x[lane] as i128, self.max_x[lane] as i128)
     }
 
-    fn y(&self, lane: usize) -> (i128, i128) {
-        (*self.min_y.get(lane).expect("Y minimum") as i128,
-         *self.max_y.get(lane).expect("Y maximum") as i128)
+    #[total]
+    fn y(&self, lane: usize) -> (i128, i128)
+        requires { lane < 32 }
+    {
+        (self.min_y[lane] as i128, self.max_y[lane] as i128)
     }
 
     // Pure read pass. Each block owns its output so future workers can
     // classify ranges without touching the tree or shared counters.
+    #[total]
     fn changes(&self, base: usize, bounds: &[Bounds], live: &[bool],
-               ids: &mut [usize; LANES]) -> usize {
+               ids: &mut [usize; LANES]) -> usize
+        requires { length bounds.now ≤ length live.now }
+        ensures { result ≤ 32 }
+    {
         let mut count = 0usize;
         for lane in 0..LANES {
             let id = base.saturating_add(lane);
             if id >= bounds.len() { break; }
-            if !*live.get(id).expect("proxy mask") { continue; }
-            let b = bounds.get(id).expect("staged bounds");
+            if !live[id] { continue; }
+            let b = &bounds[id];
             let x = self.x(lane);
             if x.0 <= b.0 && x.1 >= b.2 {
                 let y = self.y(lane);
                 if y.0 <= b.1 && y.1 >= b.3
                     && !too_large(cost((x.0, y.0, x.1, y.1)), *b, body_margin()) { continue; }
             }
-            *ids.get_mut(count).expect("changed lane") = id;
-            count = count.saturating_add(1);
+            ids[count] = id;
+            count += 1;
         }
         count
     }
@@ -207,6 +231,7 @@ impl Tree {
 
     fn publish(&mut self, bounds: &[Bounds], live: &[bool], motion: Option<&SweepMotion<'_>>,
                stats: &mut BroadPhaseStats) {
+        assert!(bounds.len() <= live.len());
         self.pack(bounds.len());
         let mut changed = [0usize; LANES];
         for i in 0..self.packed.len() {
@@ -429,7 +454,9 @@ impl Tree {
         self.repair(grand, stats);
     }
 
-    fn update(&mut self, id: usize, bounds: Bounds, margin: i128, drift: Drift, stats: &mut BroadPhaseStats) {
+    fn update(&mut self, id: usize, bounds: Bounds, margin: i128, drift: Drift, stats: &mut BroadPhaseStats)
+        requires { pos 0 ≤ℤ margin }
+    {
         while self.leaves.len() <= id { self.leaves.push(NONE); }
         let leaf = *self.leaves.get(id).expect("proxy slot");
         if leaf == NONE {

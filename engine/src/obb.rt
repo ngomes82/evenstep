@@ -17,9 +17,19 @@ use crate::rotation::{self, ONE, Spin, UNIT};
 
 type V = (i128, i128);
 
-pub(crate) fn neg(x: i128) -> i128 { 0i128.saturating_sub(x) }
+#[total]
+pub(crate) fn neg(x: i128) -> i128
+    ensures { result ≡ specs.subtract (pos 0) x }
+{
+    0i128.saturating_sub(x)
+}
 
-pub(crate) fn magnitude(x: i128) -> i128 { if x < 0 { neg(x) } else { x } }
+#[total]
+pub(crate) fn magnitude(x: i128) -> i128
+    ensures { result ≡ specs.magnitude x }
+{
+    if x < 0 { neg(x) } else { x }
+}
 
 pub(crate) fn add(a: V, b: V) -> V { (a.0.saturating_add(b.0), a.1.saturating_add(b.1)) }
 
@@ -37,11 +47,19 @@ pub(crate) fn dot(a: V, b: V) -> i128 {
     a.0.saturating_mul(b.0).saturating_add(a.1.saturating_mul(b.1)) / UNIT
 }
 
-pub(crate) fn raw(x: i128) -> i128 {
+#[total]
+pub(crate) fn raw(x: i128) -> i128
+    ensures { result ≡ specs.raw x }
+{
     x.saturating_add(UNIT / 2).div_euclid(UNIT)
 }
 
-pub(crate) fn wide(x: i32) -> i128 { (x as i128).saturating_mul(UNIT) }
+#[total]
+pub(crate) fn wide(x: i32) -> i128
+    ensures { result ≡ specs.wide x }
+{
+    (x as i128) * UNIT
+}
 
 #[derive(Drop)]
 pub(crate) struct Rect {

@@ -6,12 +6,18 @@ pub use crate::dynamics::{step, step_with};
 pub use crate::scene::{Settings, World};
 
 #[total]
-pub(crate) fn span(center: i32, half: i32) -> (i64, i64) {
+pub(crate) fn span(center: i32, half: i32) -> (i64, i64)
+    ensures left { result.0 ≡ center -ℤ half }
+    ensures right { result.1 ≡ center +ℤ half }
+    ensures ordered { pos 0 ≤ℤ half → result.0 ≤ℤ result.1 }
+{
     (center as i64 - half as i64, center as i64 + half as i64)
 }
 
 #[total]
-pub(crate) fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+pub(crate) fn overlap(a: (i64, i64), b: (i64, i64)) -> bool
+    ensures { result ≡ true ↔ specs.penetrates a.0 a.1 b.0 b.1 }
+{
     a.0 < b.1 && b.0 < a.1
 }
 
@@ -57,7 +63,9 @@ struct Path {
 }
 
 #[total]
-fn travel(speed: i32) -> i64 {
+fn travel(speed: i32) -> i64
+    ensures { result ≡ specs.per_tick speed }
+{
     (speed / 60) as i64
 }
 

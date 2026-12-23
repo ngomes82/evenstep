@@ -1,9 +1,11 @@
-load("//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library")
 
+# The library is //engine:evenstep in this module, and other modules depend on
+# it as @evenstep//engine:evenstep.
 rattle_library(
     name = "evenstep",
     proved = True,
     proves_on_build = True,
-    deps = ["//library/std"],
+    deps = ["@rattle//library/std"],
     visibility = ["//visibility:public"],
 )

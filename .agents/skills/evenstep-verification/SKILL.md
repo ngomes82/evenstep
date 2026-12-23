@@ -50,7 +50,7 @@ Distinguish a local guarantee from a claim about every world step.
 Run the relevant commands from the repository root.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch build //evenstep:evenstep
+docker compose run --rm -T rattle bazel --batch build //engine:evenstep
 python3 tools/verification.py engine
 docker compose run --rm -T rattle python3 -B /tests/check_verification.py
 docker compose run --rm -T rattle

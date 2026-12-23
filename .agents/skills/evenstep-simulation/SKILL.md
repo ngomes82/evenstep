@@ -30,7 +30,7 @@ mkdir -p build
 snapshots=$(mktemp -d "$PWD/build/evenstep.XXXXXX")
 run_evenstep() {
   docker compose run --rm -T -v "$snapshots:/snapshots" rattle \
-    bazel --batch run //evenstep/replay -- "$@"
+    bazel --batch run //engine/replay -- "$@"
 }
 
 run_evenstep rigid-final --hashes --save 10 /snapshots/start.evs -655360 10 1 \

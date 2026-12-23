@@ -13,8 +13,8 @@ ONE = 65536
 MASK = (1 << 64) - 1
 FORMAT = 2
 SCHEMA = Path(__file__).resolve().parents[1] / "engine/src/snapshot.rt"
-if not SCHEMA.is_file():  # Compose mounts engine/ as the evenstep crate.
-    SCHEMA = Path("/opt/rattle/rattle/evenstep/src/snapshot.rt")
+if not SCHEMA.is_file():  # Compose mounts engine/ at the workspace root.
+    SCHEMA = Path("/opt/rattle/rattle/engine/src/snapshot.rt")
 WIDTH = {"bool": 1, "u8": 1, "u32": 4, "i32": 4, "usize": 8, "u64": 8, "i128": 16}
 BACKENDS = {1: "DynamicTree", 2: "Exhaustive"}
 

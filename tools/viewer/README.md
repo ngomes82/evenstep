@@ -432,7 +432,7 @@ the same geometry to both programs.
 
 ```sh
 set -- scene -642908 240 1 0 327680 0 0 32768 32768 65536 0 -327680 -32768 327680 0
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- "$@" | \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- "$@" | \
   python3 tools/viewer/serve.py --input - -- "$@"
 ```
 

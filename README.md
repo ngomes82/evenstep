@@ -53,10 +53,24 @@ The [viewer guide](tools/viewer/README.md) includes more scenes and controls.
 
 ## Use the library
 
-Extract the **source archive** from [GitHub Releases](https://github.com/ngomes82/evenstep/releases)
-at the root of a Rattle Bazel workspace. Add `"//evenstep"` alongside
-`"//library/std"` in your target's `deps`. The [replay executable](engine/replay/BUILD.bazel)
-uses the same public library.
+Evenstep is a Bazel module for [Rattle](https://github.com/anthropics/rattle),
+served by the community registry [Rattle on Legs](https://rattle.onle.gs/m/evenstep/).
+Three lines in `MODULE.bazel` make the public crate available as
+`@evenstep//engine:evenstep`, together with its specifications and proofs:
+
+```starlark
+bazel_dep(name = "evenstep", version = "0.8.17")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "/path/to/rattle/rattle")
+```
+
+Rattle is in no registry, so that override names a checkout of
+[Rattle 3237c1496](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56)
+whose `./bootstrap.sh` has built `rattle/build/rattle`. Add the registry to
+`.bazelrc` to resolve `evenstep` itself, or attach the release archive with
+`archive_override`. The [library guide](docs/engine.md#use-evenstep-as-a-rattle-library)
+shows both, and the [replay executable](engine/replay/BUILD.bazel) is a
+working consumer.
 
 ### Compare two actions
 
@@ -118,7 +132,7 @@ It prints the final frame as CSV and saves a checkpoint for inspection.
 ```sh
 mkdir -p build
 docker compose run --rm -T -v "$PWD/build:/snapshots" rattle \
-  bazel --batch run //evenstep/replay -- \
+  bazel --batch run //engine/replay -- \
   rigid-final --hashes --save 60 /snapshots/drop.evs -655360 60 1 \
   0 196608 0 0 32768 32768 65536 0 0 0 \
   -327680 -65536 327680 0 at 1 impulse 0 65536 0
@@ -157,7 +171,7 @@ and try one of these prompts. Each skill also works as a standalone guide.
 | --- | --- |
 | Run the Python reference checks | `docker compose run --rm reference` |
 | Build with proofs and run the replay suite | `docker compose run --rm -T rattle` |
-| Build the library and check its proofs | `docker compose run --rm -T rattle bazel --batch build //evenstep:evenstep` |
+| Build the library and check its proofs | `docker compose run --rm -T rattle bazel --batch build //engine:evenstep` |
 | Report explicit contracts by module | `python3 tools/verification.py engine` |
 | Check that incorrect implementations fail verification | `docker compose run --rm -T rattle python3 -B /tests/check_verification.py` |
 | Benchmark a tower settling | `docker compose run --rm -T rattle bash /tests/bench.sh --scene tower --backend tree` |

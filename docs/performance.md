@@ -97,7 +97,7 @@ Place `--profile` first after `rigid`, `rigid-final`, `scene` or
 Python tool for individual JSON rows, or omit it for a summary.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid-final --profile --hashes -642908 180 1 \
   0 262144 0 0 65536 65536 65536 0 0 0 \
   -327680 -65536 327680 0 > fall.csv

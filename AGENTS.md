@@ -31,6 +31,15 @@ Start with the [public exports](engine/src/lib.rt). The library lives in
 | Checkpoints, validation and state hashes | `snapshot.rt`, `snapshot_check.rt` |
 | Work counters and instrumented builds | `profile.rt`, [`tools/profiler/`](tools/profiler/) |
 
+The repository is also a Bazel module. [MODULE.bazel](MODULE.bazel) declares
+`evenstep` and depends on `rattle`, and every BUILD file and script refers to
+it as `//engine:evenstep`, or `@evenstep//engine:evenstep` from another
+module. Load the rules as `@rattle//bazel:rules.bzl` and depend on
+`@rattle//library/std`; that keeps `engine/` building both as this module and
+when Compose mounts it in Rattle's workspace. Keep the `version` in
+`MODULE.bazel` equal to [VERSION](VERSION): the release workflow refuses to
+publish when they disagree.
+
 ## Preserve simulation semantics
 
 - A tick is 1/60 second. Signed Q16.16 uses 65,536 raw units per unit.

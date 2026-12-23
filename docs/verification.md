@@ -74,7 +74,7 @@ friction search on adjacent integers and accept an over-budget impulse.
 The mounted engine sources stay read-only.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch build //evenstep:evenstep
+docker compose run --rm -T rattle bazel --batch build //engine:evenstep
 python3 tools/verification.py engine
 docker compose run --rm -T rattle python3 -B /tests/check_verification.py
 ```
@@ -118,7 +118,7 @@ docker compose run --rm rattle
 ```
 
 Compose mounts [engine/](../engine) read-only as the
-`//evenstep` package inside Rattle's Bazel workspace and retains a local cache.
+`//engine` package inside Rattle's Bazel workspace and retains a local cache.
 
 The [runner](../tests/check-rattle.sh) checks the reference, builds with proofs
 enabled and compares independent runs of the [motion](../tests/check_motion.py),
@@ -177,10 +177,20 @@ The [workflow](../.github/workflows/release.yml) builds and checks every
 push to `main`. Successful runs retain downloadable artifacts for seven
 days. Adding or increasing the repository [VERSION](../VERSION) file in
 `MAJOR.MINOR.PATCH` format also publishes a GitHub release for the pushed
-commit. A version such as `0.8.16` produces the tag `v0.8.16`. Unchanged
-versions skip publishing. Existing tags and published artifacts are never replaced.
-Each release includes a source archive, a Linux x86-64
-archive with the six Rattle library files in `evenstep/lib/`, and
-`SHA256SUMS`. Both archives carry the [MIT license](../LICENSE) as
-`evenstep/LICENSE`. Match precompiled files to the compiler revision and image
-in `evenstep/toolchain.txt`. The source archive is the Bazel dependency.
+commit. A version such as `0.8.17` produces the tag `v0.8.17`. Unchanged
+versions skip publishing. Existing tags and published artifacts are never
+replaced. The workflow refuses to publish unless
+[MODULE.bazel](../MODULE.bazel) declares the same `version`, because a registry
+checks that the archive's module matches the entry.
+
+Each release includes two assets and `SHA256SUMS`:
+
+- `evenstep-0.8.17.tar.gz`, the Bazel module: a plain `git archive` of the
+  tag with the prefix `evenstep-0.8.17/`, so it is the archive a registry can
+  serve and a consumer can attach with `archive_override` or `bazel_dep`.
+- `evenstep-v0.8.17-linux-amd64.tar.gz`, the six Rattle library files in
+  `evenstep/lib/` with the toolchain revision in `evenstep/toolchain.txt`.
+
+Both carry the [MIT license](../LICENSE): the module archive at its root, and
+the binary bundle as `evenstep/LICENSE`. Match precompiled files to the
+compiler revision and image in `evenstep/toolchain.txt`.

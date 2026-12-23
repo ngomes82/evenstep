@@ -1,0 +1,8 @@
+"""The folders that hold no package: replay output and benchmark results."""
+
+ignore_directories([
+    "bazel-*",
+    "benchmarks",
+    "build",
+    "dist",
+])

@@ -13,12 +13,12 @@ class ProfilerTests(unittest.TestCase):
     def test_copy(self):
         source = ROOT / "engine"
         if not (source / "src/lib.rt").is_file():
-            source = Path.cwd() / "evenstep"
+            source = Path.cwd() / "engine"
         before = (source / "src/profile.rt").read_bytes()
         with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "phase_build/evenstep"
+            target = Path(tmp) / "phase_build/engine"
             instrument(source, target)
-            self.assertIn('"//phase_build/evenstep"', (target / "replay/BUILD.bazel").read_text())
+            self.assertIn('"//phase_build/engine:evenstep"', (target / "replay/BUILD.bazel").read_text())
             text = "\n".join(p.read_text(encoding="utf-8") for p in target.rglob("*.rt"))
             self.assertNotIn("// @timer", text)
             self.assertNotIn("// @phase", text)

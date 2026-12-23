@@ -14,7 +14,7 @@ services:
     platform: linux/amd64
     command: ["bash", "/tests/check-rattle.sh"]
     volumes:
-      - ./engine:/opt/rattle/rattle/evenstep:ro
+      - ./engine:/opt/rattle/rattle/engine:ro
       - ./LICENSE:/LICENSE:ro
       - ./tests:/tests:ro
       - ./tools:/tools:ro

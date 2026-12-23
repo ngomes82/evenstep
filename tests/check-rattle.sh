@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the Rattle Bazel workspace with engine/ mounted at ./evenstep.
+# Run from the Rattle Bazel workspace with engine/ mounted at ./engine.
 set -euo pipefail
 tests="$(cd "$(dirname "$0")" && pwd)"
 python3 -B "$tests/test_replay.py"
@@ -8,7 +8,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 # Compile the CLI as a downstream user of the public Evenstep crate.
-bazel --batch run --script_path="$work/run" //evenstep/replay:replay
+bazel --batch run --script_path="$work/run" //engine/replay:replay
 bash "$work/run" > "$work/first.csv"
 bash "$work/run" > "$work/second.csv"
 diff -u "$tests/replay.csv" "$work/first.csv"

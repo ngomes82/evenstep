@@ -19,12 +19,11 @@ one world unit. Time advances in ticks of 1/60 second.
 
 ## Use Evenstep as a Rattle library
 
-Download the source archive from [GitHub Releases](https://github.com/ngomes82/evenstep/releases)
-and extract it at the root of your Rattle Bazel workspace. It creates
-`evenstep/` with source, specifications, proofs and a replay example.
-Add `"//evenstep"` to your target's `deps` alongside `"//library/std"`.
-The [replay target](../engine/replay/BUILD.bazel) imports the public crate
-the same way.
+Evenstep is a Bazel module for Rattle. Depend on it by name and name the
+public crate in `deps`: `@evenstep//engine:evenstep` carries `src/`, `specs/`
+and `proofs/`, and the library is declared `proved = True`, so a build checks
+its proofs before it compiles. The [replay target](../engine/replay/BUILD.bazel)
+is a consumer of the same crate.
 
 ```rust
 use evenstep::{Aabb, Body, Friction, Spin, World};
@@ -43,42 +42,87 @@ Use `World::set_friction(id, material)` for a body and
 loads and wakes affected islands. The setters return `None` for invalid
 IDs and for legacy axis-aligned worlds.
 
-`//evenstep:evenstep` is the library. Use `//evenstep/replay:replay`
-for the CLI. From this repository, build the library with
-`docker compose run --rm rattle bazel --batch build //evenstep`.
-See [builds and release packages](verification.md#builds-and-release-packages)
+### Resolve the module
+
+The [community registry](https://rattle.onle.gs/m/evenstep/) serves `evenstep`,
+so Bazel resolves it by name once two lines are in `.bazelrc`:
+
+```starlark
+# .bazelrc
+common --registry=https://rattle.onle.gs
+common --registry=https://bcr.bazel.build
+```
+
+```starlark
+# MODULE.bazel
+bazel_dep(name = "evenstep", version = "0.8.17")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "/path/to/rattle/rattle")
+```
+
+Rattle publishes no releases, so every Rattle module needs that override.
+The path is the `rattle/` folder of a checkout at `3237c1496` whose
+`./bootstrap.sh` has built `rattle/build/rattle`. A `git_override` works too,
+with `strip_prefix = "rattle"`, if `--@rattle//bazel:rattle` also points at a
+compiler. Then a target that uses the library:
+
+```starlark
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "drop_box",
+    deps = ["@evenstep//engine:evenstep", "@rattle//library/std"],
+)
+```
+
+Without the registry, attach the [release archive](https://github.com/ngomes82/evenstep/releases)
+instead. Pin the hash from `SHA256SUMS` after Bazel prints the one it
+computed on first use.
+
+```starlark
+archive_override(
+    module_name = "evenstep",
+    urls = ["https://github.com/ngomes82/evenstep/releases/download/v0.8.17/evenstep-0.8.17.tar.gz"],
+    strip_prefix = "evenstep-0.8.17",
+)
+```
+
+`@evenstep//engine:evenstep` is the library; inside this repository the same
+target is `//engine:evenstep`. Use `//engine/replay:replay` for the CLI and
+`docker compose run --rm rattle bazel --batch build //engine:evenstep` to
+build and prove the library. See
+[builds and release packages](verification.md#builds-and-release-packages)
 for the compiler and archive layout.
 
 ### Run the README example
 
-From the root of the Rattle Bazel workspace that contains the extracted
-`evenstep/` package, create a sibling package for the
+Create a package in your own module for the
 [two-world example](../README.md#compare-two-actions). The replay's
 [proof setup](../engine/replay/proofs/Lib.antt) selects the standard
 Rattle tactic and can be reused unchanged.
 
 ```sh
 mkdir -p drop_box/src drop_box/proofs
-cp evenstep/replay/proofs/Lib.antt drop_box/proofs/Lib.antt
+cp path/to/evenstep/engine/replay/proofs/Lib.antt drop_box/proofs/Lib.antt
 ```
 
 Save the Rattle example as `drop_box/src/main.rt`. Put this rule in
 `drop_box/BUILD.bazel`.
 
 ```starlark
-load("//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "drop_box",
-    deps = ["//evenstep", "//library/std"],
+    deps = ["@evenstep//engine:evenstep", "@rattle//library/std"],
 )
 ```
 
-Run `bazel --batch run //drop_box:drop_box` from that workspace.
-Alternatively, if you are using the Evenstep repository with Docker
-Compose, create the same package under `build/drop_box/`, copy the proof
-file from `engine/replay/proofs/Lib.antt`, and run this from the repository
-root. Compose already mounts the local library at `//evenstep`.
+Run `bazel --batch run //drop_box:drop_box` from your module.
+Alternatively, create the same package under `build/drop_box/` in this
+repository, copy the proof file from `engine/replay/proofs/Lib.antt`, and run
+the command below from the repository root. Compose mounts the crate as the
+`//engine` package.
 
 ```sh
 docker compose run --rm -T -v "$PWD/build/drop_box:/opt/rattle/rattle/drop_box:ro" \
@@ -119,7 +163,7 @@ This replay starts a box on a stationary platform. The platform travels
 right for 60 ticks, then stops. Friction determines how far the box rides.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid --events --substeps 4 --friction 65536 52429 -642908 180 2 \
   0 0 0 0 196608 16384 65536 0 0 0 \
   0 49152 0 0 32768 32768 65536 0 0 0 \
@@ -283,7 +327,7 @@ Removal or exclusion ends a pair. Switching between solid and sensor
 ends the old pair and begins the new one if still touching.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid --events 0 1 1 \
   -262144 0 31457280 0 65536 65536 65536 0 0 0 \
   -32768 -131072 32768 131072 \
@@ -377,7 +421,7 @@ This example places a rounded square at the origin and a unit disk at
 adds half a unit to every side.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid 0 0 2 \
   0 0 0 0 98304 98304 65536 0 0 0 \
   262144 327680 0 0 65536 65536 65536 0 0 0 \
@@ -436,7 +480,7 @@ In a `rigid` replay, each body row defines its primary collider. Add a
 unit-mass boxes resting on one floor, with a gap between them.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid --events 0 0 1 \
   0 65536 0 0 65536 65536 65536 0 0 0 \
   -327680 -65536 327680 0 \
@@ -532,7 +576,7 @@ its center inertia is 73. The point query misses in the opening. The ray
 enters the solid base once, even though it crosses several pieces.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid 0 0 1 \
   0 0 0 0 196608 163840 786432 0 0 0 \
   outline 0 8 -196608 -131072 196608 -131072 196608 131072 131072 131072 \
@@ -632,7 +676,7 @@ For example, start with an empty world, spawn a disk over a platform,
 add a massless sensor and remove the platform after two seconds.
 
 ```sh
-docker compose run --rm -T rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm -T rattle bazel --batch run //engine/replay -- \
   rigid --events -642908 150 0 \
   chain open 3 -327680 0 0 0 327680 0 \
   at 1 spawn circle -65536 196608 0 0 32768 32768 65536 0 0 0 \
@@ -713,7 +757,7 @@ one unit of downward speed per tick. Sliding friction removes half a
 unit of horizontal speed each tick, bringing the box to rest in four ticks.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats --friction 49152 32768 -3932160 4 1 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid --stats --friction 49152 32768 -3932160 4 1 \
   0 65536 131072 0 65536 65536 65536 0 0 0   -327680 -65536 327680 0
 ```
 
@@ -746,7 +790,7 @@ to zero. Set them initially or with an `at T` edit. The existing `surface`
 command still sets restitution and friction independently.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- \
+docker compose run --rm rattle bazel --batch run //engine/replay -- \
   rigid --stats --events --friction 65536 49152 -642908 180 1 \
   -196608 32768 0 0 32768 32768 65536 0 0 0 \
   -524288 -32768 524288 0 \
@@ -1042,7 +1086,7 @@ travel from `(0, 0)` to `(8, 0)`. The final query lists everything
 within two units of the origin. Inputs use Q16.16, so `65536` is one unit.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid 0 0 1 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid 0 0 1 \
   196608 0 0 0 65536 65536 65536 0 0 0 \
   393216 -65536 458752 65536 \
   query 0 ray-all 0 0 524288 0 \
@@ -1168,7 +1212,7 @@ the temporary container.
 mkdir -p build
 run_evenstep() {
   docker compose run --rm -T -v "$PWD/build:/snapshots" rattle \
-    bazel --batch run //evenstep/replay -- "$@"
+    bazel --batch run //engine/replay -- "$@"
 }
 
 run_evenstep rigid-final --hashes --save 60 /snapshots/base.evs \
@@ -1237,7 +1281,7 @@ rigid replay. The exhaustive backend scans live IDs independently of the
 bounding boxes. This example prints work counts for two separated boxes.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats --broad-phase tree 0 1 2 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid --stats --broad-phase tree 0 1 2 \
   0 0 60 0 65536 65536 65536 0 0 0   262144 0 60 0 65536 65536 65536 0 0 0
 ```
 
@@ -1281,7 +1325,7 @@ world units per tick toward a wall only one raw unit thick. Its elastic
 rebound carries it back past the starting point before the tick ends.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid 0 1 1 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid 0 1 1 \
   0 0 15728640 0 2 100 65536 65536 0 0   65659 -65536 65660 65536
 ```
 
@@ -1304,7 +1348,7 @@ This box rises under downward gravity, hits a ceiling at a quarter tick
 and falls. Its free trajectory would have ended at the starting height.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid --stats -943718400 1 1 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid --stats -943718400 1 1 \
   0 0 0 7864320 64 8 65536 0 0 0   -65536 24584 65536 24585
 ```
 

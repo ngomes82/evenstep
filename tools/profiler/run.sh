@@ -5,7 +5,7 @@ tools="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 echo "Preparing the phase profiler..."
-python3 -B "$tools/instrument.py" evenstep phase_build/evenstep
+python3 -B "$tools/instrument.py" engine phase_build/engine
 
 build() {
     echo "Building $1..."
@@ -14,6 +14,6 @@ build() {
         exit 1
     fi
 }
-build reference //evenstep/replay:replay
-build timed //phase_build/evenstep/replay:replay
+build reference //engine/replay:replay
+build timed //phase_build/engine/replay:replay
 python3 -B "$tools/collect.py" "$work/reference" "$work/timed" "$@"

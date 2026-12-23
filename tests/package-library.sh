@@ -2,7 +2,7 @@
 # Run inside the Compose toolchain. Reserve stdout for the archive.
 set -euo pipefail
 
-bazel --batch build //evenstep:evenstep >&2
+bazel --batch build //engine:evenstep >&2
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/evenstep/lib"
@@ -12,7 +12,7 @@ test -s "$stage/evenstep/LICENSE"
 # The default Rattle library group includes dependencies too. Ship just
 # our crate's interface, layouts, bodies, exports and two object formats.
 for suffix in rti rtc rtb rtg rto rts; do
-    output="bazel-bin/evenstep/evenstep.$suffix"
+    output="bazel-bin/engine/evenstep.$suffix"
     if [[ ! -f "$output" ]]; then
         echo "Missing Rattle output $output" >&2
         exit 1
@@ -24,7 +24,7 @@ test -s "$stage/evenstep/lib/evenstep.rto"
 test -s "$stage/evenstep/lib/evenstep.rts"
 
 {
-    echo "target=//evenstep:evenstep"
+    echo "target=//engine:evenstep"
     echo "version=${3:-local}"
     echo "platform=linux-amd64"
     echo "commit=${1:?expected the Evenstep commit}"

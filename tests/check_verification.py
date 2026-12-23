@@ -47,7 +47,7 @@ def check():
     # the target name so Rattle.evenstep still resolves to the copied crate.
     with tempfile.TemporaryDirectory(prefix="evenstep_proofs_", dir=Path.cwd()) as temp:
         root = Path(temp)
-        shutil.copytree("evenstep", root, dirs_exist_ok=True,
+        shutil.copytree("engine", root, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("replay"))
         target = f"//{root.name}:evenstep"
         print("Checking the unmodified library in the temporary package", flush=True)

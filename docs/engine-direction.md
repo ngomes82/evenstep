@@ -19,7 +19,7 @@ Evenstep against other engines under matched conditions.
 | Determinism and rollback | Stable pair traversal, independent process comparisons, [snapshots, forks and rewind](engine.md#snapshots-and-rollback) | Compare every tick across compiler versions, CPU types and worker counts before claiming portability. Restore mid-impact sequences and require exact replay of the remaining ticks. |
 | Parallelism and hardware | Scalar CPU, reusable world buffers, inline joint caches and [step profiles](performance.md) | Measure active-array compaction and batching before changing traversal order. Use stable graph coloring for independent constraints. Require identical per-tick state before enabling parallel, SIMD or GPU backends. Measure sustained simulation steps per second and memory per active body. |
 | Formal verification | [Contracts and proofs](verification.md) for arithmetic, bounds, linear CCD, solver operations and loop invariants. CI also checks deliberately incorrect implementations. | Bound residual error after a fixed number of solver iterations. Establish when a rotating sweep can safely exclude a collision. |
-| Library and delivery | Public Rattle target, separate CLI consumer, proof-enabled builds and versioned source and library archives | Track data format and API changes in the [changelog](../CHANGELOG.md). Exercise clean downstream builds, supported compiler revisions and replay compatibility. |
+| Library and delivery | Public Rattle target, separate CLI consumer, proof-enabled builds and versioned module and library archives | Track data format and API changes in the [changelog](../CHANGELOG.md). Exercise clean downstream builds, supported compiler revisions and replay compatibility. |
 
 ## Reference points
 

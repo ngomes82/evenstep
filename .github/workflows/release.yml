@@ -32,6 +32,12 @@ jobs:
             echo "::error file=VERSION::Expected a single MAJOR.MINOR.PATCH version"
             exit 1
           }
+          # A registry checks that the archive's module matches its entry, so the
+          # Bazel module has to declare the same version as VERSION.
+          grep -Eq "^[[:space:]]*version = \"$number\",$" MODULE.bazel || {
+            echo "::error file=MODULE.bazel::Expected version = \"$number\", to match VERSION"
+            exit 1
+          }
           previous=""
           if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
             if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
@@ -73,13 +79,17 @@ jobs:
           [[ "$image" == *@sha256:* ]]
           mkdir -p dist
           binary="dist/evenstep-$VERSION-linux-amd64.tar.gz"
-          source="dist/evenstep-$VERSION-source.tar.gz"
+          release="${VERSION#v}"
+          module="dist/evenstep-$release.tar.gz"
           docker compose run --rm -T rattle bash /tests/package-library.sh "$GITHUB_SHA" "$image" "$VERSION" > "$binary"
-          git archive --format=tar.gz --prefix=evenstep/ --add-file=VERSION --add-file=LICENSE "$GITHUB_SHA:engine" > "$source"
+          git archive --format=tar.gz --prefix="evenstep-$release/" "$GITHUB_SHA" > "$module"
           tar -tzf "$binary"
           tar -tzf "$binary" evenstep/LICENSE
-          tar -tzf "$source" evenstep/VERSION evenstep/LICENSE evenstep/BUILD.bazel evenstep/src/lib.rt evenstep/replay/src/main.rt \
-            evenstep/specs/Lib.antt evenstep/proofs/Lib.antt evenstep/proofs/Invariants.antt
+          # The registry compares this archive with git archive of the tag, so it
+          # must be the whole tree, unmodified, with MODULE.bazel at its root.
+          tar -tzf "$module" "evenstep-$release/MODULE.bazel" "evenstep-$release/LICENSE" "evenstep-$release/VERSION" \
+            "evenstep-$release/.bazelrc" "evenstep-$release/REPO.bazel" "evenstep-$release/engine/BUILD.bazel" \
+            "evenstep-$release/engine/src/lib.rt"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -140,5 +150,5 @@ jobs:
           fi
           gh release create "$VERSION" --target "$GITHUB_SHA" --latest="$latest" \
             --title "Evenstep $VERSION" --generate-notes \
-            --notes "Extract the source bundle at the Rattle workspace root and depend on //evenstep. The Linux x86-64 library bundle includes the toolchain revision." \
-            "evenstep-$VERSION-linux-amd64.tar.gz" "evenstep-$VERSION-source.tar.gz" SHA256SUMS
+            --notes "evenstep-${VERSION#v}.tar.gz is the Bazel module for bazel_dep or archive_override. The Linux x86-64 library bundle includes the toolchain revision." \
+            "evenstep-${VERSION#v}.tar.gz" "evenstep-$VERSION-linux-amd64.tar.gz" SHA256SUMS

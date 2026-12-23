@@ -219,7 +219,7 @@ def main():
     else:
         source = "Docker replay"
         command = ["docker", "compose", "run", "--rm", "-T", "rattle", "bazel", "--batch",
-                   "run", "//evenstep/replay", "--", *args]
+                   "run", "//engine/replay", "--", *args]
     meta.update(title=title, source=source)
     session = Session(meta, command, options.input)
     try:

@@ -1,4 +1,5 @@
 .env
+user.bazelrc
 .venv/
 __pycache__/
 *.py[cod]

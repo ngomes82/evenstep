@@ -4,7 +4,7 @@
 
 The replay executable reads a scene and scheduled actions from its command
 line. It writes tagged CSV records to standard output. Run the examples
-from the repository root. The `--` after `//evenstep/replay` separates the
+from the repository root. The `--` after `//engine/replay` separates the
 Bazel options from the replay arguments.
 
 - [Scene format](#scene-format) lists the flags and initial geometry.
@@ -22,7 +22,7 @@ two boxes facing each other.
 The first spins under a one-tick torque, then strikes the second off-center.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- rigid 0 24 2 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- rigid 0 24 2 \
   -131072 32768 393216 0 65536 32768 65536 32768 0 0 \
     65536     0      0 0 32768 65536 65536 32768 0 0 \
   at 1 torque 0 1966080
@@ -264,7 +264,7 @@ normal sign and accumulated impulse. This example removes a supporting
 box after both bodies fall asleep.
 
 ```sh
-docker compose run --rm rattle bazel --batch run //evenstep/replay -- scene -7200 34 2 \
+docker compose run --rm rattle bazel --batch run //engine/replay -- scene -7200 34 2 \
   0 1 0 0 1 1 65536 0   0 3 0 0 1 1 65536 0   -50 -1 50 0   at 32 remove 0
 ```
 

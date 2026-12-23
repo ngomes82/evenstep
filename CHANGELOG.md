@@ -6,6 +6,22 @@ This history follows the project versions in the source tree. See
 [VERSION](VERSION) for this checkout and [release packaging](docs/verification.md#builds-and-release-packages)
 for the files distributed with a release.
 
+## v0.8.17 · Bazel module packaging
+
+- Published Evenstep as a Bazel module. `MODULE.bazel` declares `evenstep`
+  0.8.17 and depends on `rattle`, so another module depends on
+  `@evenstep//engine:evenstep` instead of vendoring a commit. Added `.bazelrc`,
+  `user.bazelrc.example` and `REPO.bazel` for the Rattle override.
+- Link the crate rules and the standard library through `@rattle//...`. The
+  `engine/` package stays reachable as `//engine:evenstep` both inside this module and
+  when mounted in Rattle's workspace, and the replay, profiler, viewer and
+  test scripts follow the new label.
+- Releases add `evenstep-<version>.tar.gz`, a plain `git archive` of the tag
+  that a Bazel registry can serve. The workflow refuses to publish when
+  `MODULE.bazel` and `VERSION` disagree.
+- Released Evenstep under the [MIT license](LICENSE). All release archives
+  include the license.
+
 ## v0.8.16 · Formal verification foundations
 
 - Added mathematical specifications for fixed-point conversion, rounding,
@@ -19,8 +35,6 @@ for the files distributed with a release.
   [verification guide](docs/verification.md) explains the scope of the proofs.
 - Added [agent guidance](AGENTS.md) and [repository skills](README.md#ai-agents)
   for simulation, formal verification and profiling.
-- Released Evenstep under the [MIT license](LICENSE). Both release archives
-  now include the license as `evenstep/LICENSE`.
 
 ## v0.8.15 · Performance and profiling
 

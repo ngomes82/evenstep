@@ -20,14 +20,14 @@ DIRECTIVES = {
 
 
 def instrument(source, destination):
-    # The original //evenstep stays mounted read-only. Keep a stable target
-    # path so the separate build can use Bazel's incremental action cache.
+    # The original //engine:evenstep stays mounted read-only. Keep a stable
+    # target path so the separate build can use Bazel's incremental action cache.
     shutil.copytree(source, destination)
     build = destination / "replay/BUILD.bazel"
     deps = build.read_text(encoding="utf-8")
-    if deps.count('"//evenstep"') != 1:
-        raise ValueError("expected the replay to import //evenstep exactly once")
-    build.write_text(deps.replace('"//evenstep"', '"//phase_build/evenstep"'), encoding="utf-8")
+    if deps.count('"//engine:evenstep"') != 1:
+        raise ValueError("expected the replay to import //engine:evenstep exactly once")
+    build.write_text(deps.replace('"//engine:evenstep"', '"//phase_build/engine:evenstep"'), encoding="utf-8")
     seen = Counter()
     for path in destination.rglob("*.rt"):
         lines = []

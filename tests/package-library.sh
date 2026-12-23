@@ -6,6 +6,8 @@ bazel --batch build //evenstep:evenstep >&2
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/evenstep/lib"
+cp /LICENSE "$stage/evenstep/LICENSE"
+test -s "$stage/evenstep/LICENSE"
 
 # The default Rattle library group includes dependencies too. Ship just
 # our crate's interface, layouts, bodies, exports and two object formats.

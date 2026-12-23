@@ -181,5 +181,6 @@ commit. A version such as `0.8.16` produces the tag `v0.8.16`. Unchanged
 versions skip publishing. Existing tags and published artifacts are never replaced.
 Each release includes a source archive, a Linux x86-64
 archive with the six Rattle library files in `evenstep/lib/`, and
-`SHA256SUMS`. Match precompiled files to the compiler revision and image
+`SHA256SUMS`. Both archives carry the [MIT license](../LICENSE) as
+`evenstep/LICENSE`. Match precompiled files to the compiler revision and image
 in `evenstep/toolchain.txt`. The source archive is the Bazel dependency.

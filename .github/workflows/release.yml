@@ -75,9 +75,10 @@ jobs:
           binary="dist/evenstep-$VERSION-linux-amd64.tar.gz"
           source="dist/evenstep-$VERSION-source.tar.gz"
           docker compose run --rm -T rattle bash /tests/package-library.sh "$GITHUB_SHA" "$image" "$VERSION" > "$binary"
-          git archive --format=tar.gz --prefix=evenstep/ --add-file=VERSION "$GITHUB_SHA:engine" > "$source"
+          git archive --format=tar.gz --prefix=evenstep/ --add-file=VERSION --add-file=LICENSE "$GITHUB_SHA:engine" > "$source"
           tar -tzf "$binary"
-          tar -tzf "$source" evenstep/VERSION evenstep/BUILD.bazel evenstep/src/lib.rt evenstep/replay/src/main.rt \
+          tar -tzf "$binary" evenstep/LICENSE
+          tar -tzf "$source" evenstep/VERSION evenstep/LICENSE evenstep/BUILD.bazel evenstep/src/lib.rt evenstep/replay/src/main.rt \
             evenstep/specs/Lib.antt evenstep/proofs/Lib.antt evenstep/proofs/Invariants.antt
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
 

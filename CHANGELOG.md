@@ -19,6 +19,8 @@ for the files distributed with a release.
   [verification guide](docs/verification.md) explains the scope of the proofs.
 - Added [agent guidance](AGENTS.md) and [repository skills](README.md#ai-agents)
   for simulation, formal verification and profiling.
+- Released Evenstep under the [MIT license](LICENSE). Both release archives
+  now include the license as `evenstep/LICENSE`.
 
 ## v0.8.15 · Performance and profiling
 

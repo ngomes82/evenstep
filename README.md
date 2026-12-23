@@ -189,3 +189,10 @@ future implementations.
 
 Rattle and AnTT are [research previews](https://github.com/anthropics/rattle#security-considerations).
 Use trusted code and a private build cache.
+
+## License
+
+Evenstep is released under the [MIT license](LICENSE). The library, replay
+CLI, viewer, profiler and scripts in this repository share the same terms.
+Rattle and AnTT are separate projects with their own licenses; the pinned
+toolchain and its dependencies keep their own notices.
